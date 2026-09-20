@@ -273,8 +273,9 @@ def is_ime_shape_supported(data_dtype, weight_dtype, out_dtype, m, n, k, mi=8, n
     return (
         data_dtype == weight_dtype == "int8"
         and out_dtype == "int32"
-        and mi in (4, 8)
-        and ni in (4, 8)
+        # 16x16 is deliberately not an inventory candidate: its sixteen
+        # e32,m2 accumulators occupy all 32 vector registers.
+        and (mi, ni) in ((4, 4), (4, 8), (8, 4), (8, 8), (16, 8), (8, 16))
         and k_step > 0
         and k_step % 8 == 0
         and all(

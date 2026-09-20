@@ -85,7 +85,8 @@ def dense_ime_packed_compute(
       KB = KI // 8
 
     This layout keeps every 4xKx4 subtile contiguous, so the same
-    packing can support 4xKx4, 8xKx4, 4xKx8, and 8xKx8 ukernels.
+    packing supports the register-resident IME inventory: 4xKx4, 8xKx4,
+    4xKx8, 8xKx8, 16xKx8, and 8xKx16.
 
     Constant weights:
       With Relay link-params enabled, FoldConstantWeightPacking folds B_pack

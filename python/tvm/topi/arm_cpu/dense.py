@@ -41,10 +41,24 @@ def dense_gemm(cfg, data, weight, bias, out_dtype, transpose_a=False, transpose_
 
 
 @autotvm.register_topi_compute("dense_ime_packed.arm_cpu")
-def dense_ime_packed(cfg, data, weight, bias, out_dtype, MI=4, NI=4, KI=8):
+def dense_ime_packed(cfg, data, weight, bias, out_dtype, MI=8, NI=8, KI=8):
     """TODO."""
     # return dense_ime_packed_compute(cfg, data, weight, bias, out_dtype, MI, NI, KI)
-    return dense_ime_packed_compute(cfg, data, weight, bias, out_dtype)
+    # Keep positional forwarding: the AutoTVM wrapper rejects keyword
+    # arguments even though the underlying compute accepts them.
+    return dense_ime_packed_compute(cfg, data, weight, bias, out_dtype, MI, NI, 512, KI)
+
+
+@autotvm.register_topi_compute("dense_ime_packed_16x8.arm_cpu")
+def dense_ime_packed_16x8(cfg, data, weight, bias, out_dtype):
+    """Explicit experimental 16xKx8 IME packing selected by Relay target lib."""
+    return dense_ime_packed_compute(cfg, data, weight, bias, out_dtype, 16, 8)
+
+
+@autotvm.register_topi_compute("dense_ime_packed_8x16.arm_cpu")
+def dense_ime_packed_8x16(cfg, data, weight, bias, out_dtype):
+    """Explicit experimental 8xKx16 IME packing selected by Relay target lib."""
+    return dense_ime_packed_compute(cfg, data, weight, bias, out_dtype, 8, 16)
 
 
 @autotvm.register_topi_schedule("dense_gemm.arm_cpu")

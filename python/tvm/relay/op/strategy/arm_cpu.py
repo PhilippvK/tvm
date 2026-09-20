@@ -34,6 +34,22 @@ from .generic import *
 
 logger = logging.getLogger("strategy")
 
+_IME_GEMM_LIBS = ("ime_gemm", "ime_gemm_16x8", "ime_gemm_8x16")
+
+
+def _has_ime_gemm(target):
+    """Whether the target enables any supported IME GEMM library variant."""
+    return any(lib in target.libs for lib in _IME_GEMM_LIBS)
+
+
+def _ime_gemm_tile(target):
+    """Return the IME GEMM output tile selected by the target library."""
+    if "ime_gemm_16x8" in target.libs:
+        return (16, 8)
+    if "ime_gemm_8x16" in target.libs:
+        return (8, 16)
+    return (8, 8)
+
 
 @schedule_reduce.register("arm_cpu")
 def schedule_reduce_cpu(attrs, outs, target):
@@ -105,13 +121,13 @@ def _is_simd_aligned(dtype, dimensions, padding=None):
 def _log_ime_fallback(op_name, strategy, inputs, out_type, target):
     """Report unavailable packed IME implementations when strategy.ime debugging is enabled."""
     ime_logger = logging.getLogger("strategy.ime")
-    if "ime_gemm" not in target.libs or not ime_logger.isEnabledFor(logging.DEBUG):
+    if not _has_ime_gemm(target) or not ime_logger.isEnabledFor(logging.DEBUG):
         return
     names = [impl.name for spec in strategy.specializations for impl in spec.implementations]
     if any("ime_packed" in name for name in names):
         return
     ime_logger.debug(
-        "%s: ime_gemm enabled, but no packed IME implementation is applicable; "
+        "%s: an IME GEMM library is enabled, but no packed IME implementation is applicable; "
         "falling back to non-IME implementations %s. "
         "Input shapes=%s, input dtypes=%s, output shape=%s, output dtype=%s",
         op_name,
@@ -234,7 +250,7 @@ def conv2d_strategy_arm_cpu(attrs, inputs, out_type, target):
                 )
             # elif target.features.has_dsp and kernel_layout == "HWOI":
             elif True and kernel_layout == "HWOI":
-                if "ime_gemm" in target.libs:
+                if _has_ime_gemm(target):
                     strategy.add_implementation(
                         wrap_compute_conv2d(
                             topi.nn.conv2d, need_data_layout=True, need_kernel_layout=True
@@ -248,16 +264,20 @@ def conv2d_strategy_arm_cpu(attrs, inputs, out_type, target):
                         wrap_topi_schedule(topi.arm_cpu.schedule_conv2d_nhwc_dsp),
                         name="conv2d_nhwc_dsp.arm_cpu",
                     )
-                print("target.libs", target.libs)
                 batch, oh, ow, oc = out_type.shape
                 kh, kw, _, ic = kernel.shape
-                if "ime_gemm" in target.libs and topi.arm_cpu.is_ime_shape_supported(
-                    data.dtype, kernel.dtype, out_type.dtype, batch * oh * ow, oc, kh * kw * ic
+                ime_tile = _ime_gemm_tile(target)
+                ime_compute = {
+                    (8, 8): topi.arm_cpu.conv2d_nhwc_hwoi_ime_packed,
+                    (16, 8): topi.arm_cpu.conv2d_nhwc_hwoi_ime_packed_16x8,
+                    (8, 16): topi.arm_cpu.conv2d_nhwc_hwoi_ime_packed_8x16,
+                }[ime_tile]
+                if _has_ime_gemm(target) and topi.arm_cpu.is_ime_shape_supported(
+                    data.dtype, kernel.dtype, out_type.dtype, batch * oh * ow, oc, kh * kw * ic, *ime_tile
                 ):
                     # TODO: check is packing required
-                    print("ADDED", "conv2d_nhwc_hwoi_ime_packed.arm_cpu")
                     strategy.add_implementation(
-                        wrap_compute_conv2d(topi.arm_cpu.conv2d_nhwc_hwoi_ime_packed),
+                        wrap_compute_conv2d(ime_compute),
                         naive_schedule,
                         name="conv2d_nhwc_hwoi_ime_packed.arm_cpu",
                         plevel=100,
@@ -739,9 +759,15 @@ def schedule_dense_arm_cpu(attrs, inputs, out_type, target):
         need_auto_scheduler_layout
         or need_meta_schedule_layout
         or (
-            "ime_gemm" in target.libs
+            _has_ime_gemm(target)
             and not topi.arm_cpu.is_ime_shape_supported(
-                data.dtype, weight.dtype, out_type.dtype, data.shape[0], weight.shape[0], data.shape[1]
+                data.dtype,
+                weight.dtype,
+                out_type.dtype,
+                data.shape[0],
+                weight.shape[0],
+                data.shape[1],
+                *_ime_gemm_tile(target),
             )
         )
     ):
@@ -786,17 +812,21 @@ def schedule_dense_arm_cpu(attrs, inputs, out_type, target):
             plevel=11,
         )
     # Register IME only when its default tiles fit without padding.
-    print("target.libs", target.libs)
-    if "ime_gemm" in target.libs:
+    ime_tile = _ime_gemm_tile(target)
+    ime_compute = {
+        (8, 8): topi.arm_cpu.dense_ime_packed,
+        (16, 8): topi.arm_cpu.dense_ime_packed_16x8,
+        (8, 16): topi.arm_cpu.dense_ime_packed_8x16,
+    }[ime_tile]
+    if _has_ime_gemm(target):
         if topi.arm_cpu.is_ime_shape_supported(
-            data.dtype, weight.dtype, out_type.dtype, data.shape[0], weight.shape[0], data.shape[1]
+            data.dtype, weight.dtype, out_type.dtype, data.shape[0], weight.shape[0], data.shape[1], *ime_tile
         ):
             # TODO: check is packing required
-            print("ADDED", "dense_ime_packed.arm_cpu")
             strategy.add_implementation(
                 # wrap_compute_dense(topi.arm_cpu.dense_gemm_ime),
                 wrap_compute_dense(
-                    topi.arm_cpu.dense_ime_packed,
+                    ime_compute,
                     # need_auto_scheduler_layout=need_auto_scheduler_layout,
                     # need_meta_schedule_layout=need_meta_schedule_layout,
                 ),

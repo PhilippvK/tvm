@@ -525,6 +525,22 @@ def conv2d_nhwc_hwoi_ime_packed(cfg, data, kernel, strides, padding, dilation, o
     return conv2d_nhwc_hwoi_ime_packed_compute(cfg, data, kernel, strides, padding, dilation, out_dtype)
 
 
+@autotvm.register_topi_compute("conv2d_nhwc_hwoi_ime_packed_16x8.arm_cpu")
+def conv2d_nhwc_hwoi_ime_packed_16x8(cfg, data, kernel, strides, padding, dilation, out_dtype):
+    """Experimental 16-spatial-position by 8-output-channel IME packing."""
+    return conv2d_nhwc_hwoi_ime_packed_compute(
+        cfg, data, kernel, strides, padding, dilation, out_dtype, MI=16, NI=8
+    )
+
+
+@autotvm.register_topi_compute("conv2d_nhwc_hwoi_ime_packed_8x16.arm_cpu")
+def conv2d_nhwc_hwoi_ime_packed_8x16(cfg, data, kernel, strides, padding, dilation, out_dtype):
+    """Experimental 8-spatial-position by 16-output-channel IME packing."""
+    return conv2d_nhwc_hwoi_ime_packed_compute(
+        cfg, data, kernel, strides, padding, dilation, out_dtype, MI=8, NI=16
+    )
+
+
 @autotvm.register_topi_schedule("conv2d_nhwc_dsp.arm_cpu")
 def schedule_conv2d_nhwc_dsp(cfg, outs):
     """Create schedule for conv2d_nhwc_dsp"""
