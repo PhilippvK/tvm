@@ -34,26 +34,52 @@ from .. import _ffi_api
 _console = Console()
 
 
+def _statistics_columns(console_width: int, has_extras: bool):
+    """Return the statistics columns that fit comfortably in ``console_width``.
+
+    The task name and the result/progress columns are useful on every terminal.
+    The remaining columns are progressively included when there is room for
+    them, instead of squeezing every value into an unreadable cell.
+    """
+    columns = [
+        ("ID", "id"),
+        ("Name", "name"),
+        ("Latency us", "latency_us"),
+        ("Trials", "trials"),
+        ("Done", "done"),
+    ]
+    if console_width >= 70:
+        columns[2:2] = [("Speed GFLOPS", "speed"), ("Errors", "errors")]
+    if console_width >= 105:
+        columns[1:1] = [("Group", "group"), ("FLOP", "flop"), ("Weight", "weight")]
+        columns.insert(-1, ("Weighted us", "weighted_us"))
+    # Extras is often empty.  Do not spend horizontal space on it unless it
+    # carries information, and never let it compete with the task name.
+    if console_width >= 140 and has_extras:
+        columns.insert(1, ("Extras", "extras"))
+        columns.insert(-1, ("Spaces", "spaces"))
+    return columns
+
+
 def rich_print_tuning_statistics(scheduler):
     rows = _ffi_api.TaskSchedulerTaskStats(scheduler)
 
-    table = Table(title="Meta-Schedule Tuning")
-    for col in [
-        "ID",
-        "Extras",
-        "Name",
-        "Group",
-        "FLOP",
-        "Weight",
-        "Speed GFLOPS",
-        "Latency us",
-        "Weighted us",
-        "Trials",
-        "Errors",
-        "Spaces",
-        "Done",
-    ]:
-        table.add_column(col)
+    # Keep the table useful on narrow terminals by retaining the essential
+    # result/progress columns and adding details only when they fit.  Folding
+    # ensures that the selected cells are never silently truncated.
+    columns = _statistics_columns(_console.width, any(str(row["extras"]) for row in rows))
+    table = Table(title="Meta-Schedule Tuning", expand=True)
+    for title, key in columns:
+        table.add_column(
+            title,
+            # Name gets all remaining width and should stay on one line when
+            # the terminal permits it.  Extras, if present, is bounded and
+            # folded instead of consuming that space or being cut off.
+            ratio=1 if key == "name" else None,
+            max_width=24 if key == "extras" else None,
+            no_wrap=key == "name",
+            overflow="fold",
+        )
 
     total_trials = 0
     total_weighted_latency = 0.0
@@ -82,26 +108,31 @@ def rich_print_tuning_statistics(scheduler):
             latency_us = f"{latency_us_f:.4f}"
             weighted_us = f"{weighted_us_f:.4f}"
 
-        table.add_row(
-            str(int(row["id"])),
-            str(row["extras"]),
-            str(row["name"]),
-            str(row["group"]),
-            f"{flop:.0f}",
-            f"{weight:.2f}",
-            speed,
-            latency_us,
-            weighted_us,
-            str(trials),
-            f'{int(row["build_errors"])}/{int(row["run_errors"])}',
-            spaces_str,
-            "Y" if bool(row["done"]) else "",
-        )
+        values = {
+            "id": str(int(row["id"])),
+            "extras": str(row["extras"]),
+            "name": str(row["name"]),
+            "group": str(row["group"]),
+            "flop": f"{flop:.0f}",
+            "weight": f"{weight:.2f}",
+            "speed": speed,
+            "latency_us": latency_us,
+            "weighted_us": weighted_us,
+            "trials": str(trials),
+            "errors": f'{int(row["build_errors"])}/{int(row["run_errors"])}',
+            "spaces": spaces_str,
+            "done": "Y" if bool(row["done"]) else "",
+        }
+        table.add_row(*(values[key] for _, key in columns))
 
+    # Render with Rich, but write through the scheduler logger.  That makes
+    # the exact table available both in the terminal and in its log file.
+    with _console.capture() as capture:
+        _console.print(table)
+        _console.print(f"Total trials: {total_trials}")
+        _console.print(f"Total weighted latency: {total_weighted_latency:.4f} us")
     _console.clear()
-    _console.print(table)
-    _console.print(f"Total trials: {total_trials}")
-    _console.print(f"Total weighted latency: {total_weighted_latency:.4f} us")
+    logger.info("\n%s", capture.get().rstrip())
 
 
 def custom_tune(
