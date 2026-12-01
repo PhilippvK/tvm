@@ -219,7 +219,7 @@ def conv2d_strategy_arm_cpu(attrs, inputs, out_type, target):
                     wrap_topi_schedule(topi.arm_cpu.schedule_conv2d_nhwc_dsp),
                     name="conv2d_nhwc_dsp.arm_cpu",
                 )
-                print("target.libs", target.libs)
+                # print("target.libs", target.libs)
                 if "ime_gemm" in target.libs:
                     # TODO: check if applicable/supported
                     # TODO: check is packing required
@@ -742,7 +742,7 @@ def schedule_dense_arm_cpu(attrs, inputs, out_type, target):
             plevel=11,
         )
     # TODO: check for legal shape and only if gemm/ime enabled!
-    print("target.libs", target.libs)
+    # print("target.libs", target.libs)
     if "ime_gemm" in target.libs:
         if data.dtype in ["int8"] and weight.dtype in ["int8"] and out_type.dtype in ["int32"]:  # TODO
             # TODO: check if applicable/supported

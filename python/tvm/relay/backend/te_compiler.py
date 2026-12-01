@@ -183,8 +183,8 @@ def select_implementation(op, attrs, inputs, out_type, target, use_autotvm=True)
     if len(all_impls) == 0:
         raise RuntimeError(f"No valid {op} implementations for {target}")
 
-    for impl in all_impls:
-        print("impl.name", impl.name)
+    # for impl in all_impls:
+    #     print("impl.name", impl.name)
 
     forced_impl_name = tvm.transform.PassContext.current().config.get(
         "relay.backend.force_op_impl_name", None
