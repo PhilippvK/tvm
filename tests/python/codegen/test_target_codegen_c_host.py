@@ -17,12 +17,85 @@
 
 import tvm
 import tvm.testing
+import pytest
 
 from tvm import te
 from tvm.contrib import utils
 from tvm.script import tir as T, ir as I
 
 import numpy as np
+
+
+@pytest.mark.parametrize("preserve", [None, False, True])
+def test_parallel_loop_preservation(preserve):
+    """Direct C builds default to serial loops, with explicit runtime opt-in."""
+    @T.prim_func
+    def parallel_add(A: T.Buffer((16,), "int32"), B: T.Buffer((16,), "int32")):
+        for i in T.parallel(16):
+            B[i] = A[i] + 1
+
+    config = {} if preserve is None else {"tir.aot_preserve_parallel_for": preserve}
+    with tvm.transform.PassContext(config=config):
+        lib = tvm.build(parallel_add, target="c", name="parallel_add")
+    assert ("TVMBackendParallelLaunch(" in lib.get_source()) == (preserve is True)
+    temp = utils.tempdir()
+    path = temp.relpath("parallel_add.so")
+    lib.export_library(path, cc="gcc")
+    loaded = tvm.runtime.load_module(path)
+    data = np.arange(16, dtype="int32") - 8
+    output = tvm.nd.empty((16,), dtype="int32")
+    loaded["parallel_add"](tvm.nd.array(data), output)
+    np.testing.assert_array_equal(output.numpy(), data + 1)
+
+
+@pytest.mark.parametrize("preserve", [None, False, True])
+def test_aot_parallel_loop_preservation(preserve):
+    """Check AOT serialization itself as well as the downstream C lowering."""
+    from tvm import relay
+
+    @tvm.ir.instrument.pass_instrument
+    class ObserveSerialization:
+        def __init__(self):
+            self.parallel_counts = []
+
+        def run_after_pass(self, mod, info):
+            if info.name != "tir.ConvertForLoopsToSerial":
+                return
+            loops = []
+            for func in mod.functions.values():
+                if isinstance(func, tvm.tir.PrimFunc):
+                    tvm.tir.stmt_functor.post_order_visit(
+                        func.body,
+                        lambda stmt: loops.append(stmt)
+                        if isinstance(stmt, tvm.tir.For) and stmt.kind == tvm.tir.ForKind.PARALLEL
+                        else None,
+                    )
+            self.parallel_counts.append(len(loops))
+
+    data = relay.var("data", shape=(1, 4, 4, 8), dtype="int8")
+    padded = relay.nn.pad(data, ((0, 0), (1, 1), (1, 1), (0, 0)))
+    mod = tvm.IRModule.from_expr(relay.Function([data], padded))
+    config = {"tir.disable_vectorize": True}
+    if preserve is not None:
+        config["tir.aot_preserve_parallel_for"] = preserve
+    observer = ObserveSerialization()
+    with tvm.transform.PassContext(opt_level=3, config=config, instruments=[observer]):
+        factory = relay.build(
+            mod,
+            target="c -device=arm_cpu -num-cores=1",
+            executor=relay.backend.Executor("aot"),
+            runtime=relay.backend.Runtime("crt", {"system-lib": True}),
+        )
+
+    def c_sources(module):
+        result = module.get_source() if module.type_key == "c" else ""
+        return result + "".join(c_sources(child) for child in module.imported_modules)
+
+    assert ("TVMBackendParallelLaunch(" in c_sources(factory.get_lib())) == (preserve is True)
+    if preserve is True:
+        assert not observer.parallel_counts
+    else:
+        assert observer.parallel_counts and all(count == 0 for count in observer.parallel_counts)
 
 
 def test_add():
