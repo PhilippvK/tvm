@@ -156,12 +156,23 @@ class Session:
 
     def __exit__(self, exc_type, exc_value, exc_traceback):
         """Tear down this session and associated RPC session resources."""
-        if not self._exit_called:
-            self._exit_called = True
-            self.transport.__exit__(exc_type, exc_value, exc_traceback)
-            shutdown_func = self._rpc._sess.get_function("CloseRPCConnection")
-            shutdown_func()
-        self._rpc = None
+        try:
+            if not self._exit_called:
+                self._exit_called = True
+                self.transport.__exit__(exc_type, exc_value, exc_traceback)
+                if self._rpc is not None:
+                    shutdown_func = self._rpc._sess.get_function("CloseRPCConnection")
+                    shutdown_func()
+        finally:
+            # Device._rpc_sess owns the client session. Its native endpoint owns
+            # our bound transport/cleanup callbacks, completing a cycle invisible
+            # to Python's collector. Closing transport alone does not release a
+            # weak session-table slot. Drop EVERY Session-owned RPC owner even
+            # when transport shutdown raises; user-held objects remain invalid
+            # after session exit as before.
+            self.device = None
+            self._graph_executor = None
+            self._rpc = None
 
     def _cleanup(self):
         self.__exit__(None, None, None)
