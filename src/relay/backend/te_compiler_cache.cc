@@ -26,6 +26,7 @@
 #include <tvm/meta_schedule/database.h>
 #include <tvm/relay/analysis.h>
 #include <tvm/relay/attrs/device_copy.h>
+#include <tvm/relay/attrs/nn.h>
 #include <tvm/relay/expr.h>
 #include <tvm/relay/expr_functor.h>
 #include <tvm/relay/op.h>
@@ -435,6 +436,30 @@ class LayoutFreeConstantCollector : public StmtVisitor {
   std::unordered_set<const tir::VarNode*> layout_free_buffer_vars_;
 };
 
+// MetaScheduleLayoutRewrite marks the consuming Relay op before FoldConstant
+// packs its weight. A transpose can preserve both rank and element count.
+template <typename AttrType>
+bool HasRewrittenWeight(const Attrs& attrs) {
+  const auto* op_attrs = attrs.as<AttrType>();
+  return op_attrs && !op_attrs->meta_schedule_original_shape.empty();
+}
+
+bool IsRewrittenWeight(const Function& func, const runtime::NDArray& weight) {
+  bool rewritten = false;
+  PostOrderVisit(func->body, [&](const Expr& expr) {
+    const auto* call = expr.as<CallNode>();
+    if (!call || call->args.size() != 2) return;
+    const auto* constant = call->args[1].as<ConstantNode>();
+    if (!constant || !constant->data.same_as(weight)) return;
+    const Attrs& attrs = call->attrs;
+    rewritten |= HasRewrittenWeight<DenseAttrs>(attrs) || HasRewrittenWeight<MatmulAttrs>(attrs) ||
+                 HasRewrittenWeight<BatchMatmulAttrs>(attrs) ||
+                 HasRewrittenWeight<Conv2DAttrs>(attrs) || HasRewrittenWeight<Conv3DAttrs>(attrs) ||
+                 HasRewrittenWeight<Conv2DWinogradAttrs>(attrs);
+  });
+  return rewritten;
+}
+
 using NDArrayMap =
     std::unordered_map<runtime::NDArray, runtime::NDArray, ObjectPtrHash, ObjectPtrEqual>;
 
@@ -583,35 +608,7 @@ class ScheduleBuilder : public ExprVisitor {
                       << "Only one layout-free constant is supported by RewriteLayout for now";
                   auto constant = const_collector.constants[0];
 
-                  auto is_constant_transformed = [index_map](runtime::NDArray c) {
-                    if (c.Shape().size() != index_map->initial_indices.size()) {
-                      return true;
-                    }
-                    size_t src_size_1d = 1;
-                    Array<PrimExpr> orig_shape;
-                    for (size_t i = 0; i < c.Shape().size(); ++i) {
-                      src_size_1d *= c->shape[i];
-                      orig_shape.push_back(PrimExpr(static_cast<int>((c->shape[i]))));
-                    }
-                    arith::Analyzer analyzer;
-                    auto dst_shape = index_map->MapShape(orig_shape, &analyzer);
-                    std::vector<int64_t> dst_shape_int;
-                    size_t dst_size_1d = 1;
-                    for (size_t i = 0; i < dst_shape.size(); ++i) {
-                      dst_size_1d *= dst_shape[i].as<IntImmNode>()->value;
-                    }
-                    return src_size_1d != dst_size_1d;
-                  };
-
-                  if (!is_constant_transformed(constant)) {
-                    // This is the first case, reached during the MetaScheduleLayoutRewrite pass.
-                    //
-                    // A layout-free constant having the same rank as an input to the index map
-                    // is assumed to be transformed by this index map.
-                    // TODO(masahi): If there are multiple layout-free constants in one
-                    // TIR mod (e.g. conv2d -> conv2d fusion), this assumption does not hold.
-                    // We need to determine which constant the given index map acts on.
-                    //
+                  if (!IsRewrittenWeight(relay_func, constant)) {
                     // We know that, during the final compilation, we will query the database
                     // for a subgraph that the tuner has never seen. We workaround this problem
                     // by adding a dummy entry to the database. The dummy entry is carefully
