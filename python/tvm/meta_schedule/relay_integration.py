@@ -111,6 +111,8 @@ def _normalize_params(
         executor = mod.get_attr("executor")
 
     pass_config = dict(pass_config)
+    if transform.PassContext.current().config.get("tir.tflite_double_rounding"):
+        pass_config.setdefault("tir.tflite_double_rounding", True)
     return mod, target, relay_params, pass_config, executor, runtime
 
 

@@ -79,7 +79,7 @@ from . import composite_target, frontends, TVMCException
 from .model import TVMCModel, TVMCPackage
 from .main import register_parser
 from .target import target_from_cli, generate_target_args, reconstruct_target_args
-from .pass_config import parse_configs
+from .pass_config import add_rounding_argument, parse_configs
 from .pass_list import parse_pass_list_str
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
 from .shape_parser import parse_shape_string
@@ -95,6 +95,7 @@ def add_compile_parser(subparsers, _, json_params):
 
     parser = subparsers.add_parser("compile", help="compile a model.")
     parser.set_defaults(func=drive_compile)
+    add_rounding_argument(parser)
     parser.add_argument(
         "--cross-compiler",
         default="",
@@ -365,6 +366,7 @@ def drive_compile(args):
             target_host=None,
             disabled_pass=args.disabled_pass,
             pass_context_configs=args.pass_config,
+            tflite_double_rounding=args.tflite_double_rounding,
             mod_name=args.module_name,
             additional_target_options=additional_targets,
             workspace_pools=(
@@ -418,6 +420,7 @@ def compile_model(
     mixed_precision_acc_type: Optional[str] = None,
     metascheduler_module_equality: str = "structural",
     metascheduler_dispatch: int = 1,
+    tflite_double_rounding: bool = False,
 ):
     """Compile a model from a supported framework into a TVM module.
 
@@ -462,6 +465,8 @@ def compile_model(
     disabled_pass: str, optional
         Comma-separated list of passes which needs to be disabled
         during compilation.
+    tflite_double_rounding : bool, optional
+        Use two-stage rounding for TVM-generated signed Q31 requantization.
     pass_context_configs: list[str], optional
         List of strings containing a set of configurations to be passed to the
         PassContext.
@@ -521,6 +526,8 @@ def compile_model(
     dumps = {}
 
     config = parse_configs(pass_context_configs)
+    if tflite_double_rounding:
+        config["tir.tflite_double_rounding"] = True
     if any(f"tir{i}" in dump_code for i in range(4)) or "tir" in dump_code:
         config, dumps = add_tir_to_dumps(config, dumps, dump_code)
 

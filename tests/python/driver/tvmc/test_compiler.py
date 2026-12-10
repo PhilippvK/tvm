@@ -40,6 +40,19 @@ from tvm.driver.tvmc.model import TVMCPackage
 from tvm.contrib import utils
 
 
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("options, expected", [({}, 59), ({"tflite_double_rounding": True}, 60)])
+def test_tflite_rounding_policy(tmp_path, options, expected):
+    x = relay.var("x", shape=(1,), dtype="int32")
+    expr = relay.fixed_point_multiply(x, 1831844131, -9)
+    model = tvmc.TVMCModel(tvm.IRModule.from_expr(relay.Function([x], expr)), {})
+    package = tvmc.compile(
+        model, target="llvm", package_path=str(tmp_path / "model.tar"), **options
+    )
+    result = tvmc.run(package, device="cpu", inputs={"x": np.array([35713], dtype="int32")})
+    np.testing.assert_array_equal(result.outputs["output_0"], [expected])
+
+
 def test_save_dumps(tmpdir_factory):
     tmpdir = tmpdir_factory.mktemp("data")
     dump_formats = {"relay": "fake relay", "tir": "fake tir", "ll": "fake llvm", "asm": "fake asm"}

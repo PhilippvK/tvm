@@ -46,7 +46,7 @@ from .main import register_parser
 from tvm.driver.tvmc.registry import generate_registry_args, reconstruct_registry_entity
 from .model import TVMCModel
 from .target import target_from_cli, generate_target_args, reconstruct_target_args
-from .pass_config import parse_configs
+from .pass_config import add_rounding_argument, parse_configs
 from .pass_list import parse_pass_list_str
 from .shape_parser import parse_shape_string
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
@@ -58,6 +58,7 @@ logger = logging.getLogger("TVMC")
 
 
 def add_tune_args(parser, micro=False):
+    add_rounding_argument(parser)
     parser.add_argument(
         "--early-stopping",
         type=int,
@@ -442,6 +443,7 @@ def drive_tune(args):
             target_host=args.target_host,
             disabled_pass=args.disabled_pass,
             pass_context_configs=args.pass_config,
+            tflite_double_rounding=args.tflite_double_rounding,
             tuner=args.tuner,
             min_repeat_ms=args.min_repeat_ms,
             early_stopping=args.early_stopping,
@@ -611,6 +613,7 @@ def tune_model(
     build_func: Union[str, Callable] = "default",
     extra_config: Optional[Dict[str, Any]] = None,
     si_prefix: str = "G",
+    tflite_double_rounding: bool = False,
 ):
     """Use tuning to automatically optimize the functions in a model.
 
@@ -647,6 +650,8 @@ def tune_model(
     disabled_pass: str, optional
         Comma-separated list of passes which needs to be disabled
         during compilation.
+    tflite_double_rounding : bool, optional
+        Use two-stage rounding for TVM-generated signed Q31 requantization.
     pass_context_configs: list[str], optional
         List of strings containing a set of configurations to be passed to the
         PassContext.
@@ -758,6 +763,8 @@ def tune_model(
     if extra_config:
         assert isinstance(extra_config, dict)
         config.update(extra_config)
+    if tflite_double_rounding:
+        config["tir.tflite_double_rounding"] = True
 
     with tvm.transform.PassContext(opt_level=opt_level, config=config, disabled_pass=disabled_pass), target:
         if tuning_records is None:
@@ -878,7 +885,6 @@ def tune_model(
                 transform_args=transform_args,
                 hardware_params=hardware_params,
                 include_simple_tasks=include_simple_tasks,
-                extra_config=build_option,
             )
         elif enable_metascheduler:
             tasks = metascheduler_get_tuning_tasks(
@@ -889,7 +895,7 @@ def tune_model(
                 executor=executor,
                 runtime=runtime,
                 opt_level=opt_level,
-                module_equality=module_equality,
+                module_equality=metascheduler_module_equality,
             )
             if prior_records:
                 prior_workloads_path = f"{prior_records}_workload.json"
@@ -898,11 +904,10 @@ def tune_model(
             else:
                 database = "json"
             builder = ms.builder.LocalBuilder(
-                max_workers = None,
-                timeout_sec = timeout,
-                f_build = None,
-                f_export = None,
-                initializer = None
+                timeout_sec=timeout,
+                f_build=(
+                    _build_with_double_rounding if config.get("tir.tflite_double_rounding") else None
+                ),
             )
         else:
             tasks = autotvm_get_tuning_tasks(
@@ -1113,6 +1118,14 @@ def autoscheduler_get_tuning_tasks(
     )
 
     return tasks, task_weights
+
+
+def _build_with_double_rounding(mod, target, params):
+    # LocalBuilder compiles candidates in a fresh worker process.
+    from tvm.meta_schedule.builder.local_builder import default_build
+
+    with tvm.transform.PassContext(config={"tir.tflite_double_rounding": True}):
+        return default_build(mod, target, params)
 
 
 def metascheduler_get_tuning_tasks(
