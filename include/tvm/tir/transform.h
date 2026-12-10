@@ -162,6 +162,9 @@ TVM_DLL Pass UnrollLoop();
  */
 TVM_DLL Pass RemoveNoOp();
 
+/*! \brief Lower signed Q31 scaling using the two TFLite rounding stages. */
+TVM_DLL Pass TFLiteDoubleRounding();
+
 /*!
  * \brief Detect and rewrite unsafe select that contains memory access.
  *

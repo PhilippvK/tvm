@@ -22,7 +22,8 @@ from tvm import te, tir
 
 
 @pytest.mark.parametrize("per_axis", [False, True])
-def test_double_rounding(per_axis):
+@pytest.mark.parametrize("use_option", [False, True])
+def test_double_rounding(per_axis, use_option):
     cases = [(35713, 1831844131, -9), (-35713, 1831844131, -9)]
     for x in (-2147483648, -15, -3, -1, 0, 1, 3, 15, 2147483647):
         for m in (-2147483648, 0, 1 << 30, 2147483647):
@@ -40,7 +41,12 @@ def test_double_rounding(per_axis):
         return tir.q_multiply_shift(x[i], m[i], 31, s[i])
 
     y = te.compute(shape, compute)
-    with tvm.transform.PassContext(config={"tir.add_lower_pass": [(0, tir.transform.TFLiteDoubleRounding())]}):
+    config = (
+        {"tir.tflite_double_rounding": True}
+        if use_option
+        else {"tir.add_lower_pass": [(0, tir.transform.TFLiteDoubleRounding())]}
+    )
+    with tvm.transform.PassContext(config=config):
         fn = tvm.build(te.create_schedule(y.op), [x, m, s, y], target="llvm")
     result = tvm.nd.empty(shape, dtype="int32")
     fn(*(tvm.nd.array(col.copy()) for col in np.array(cases, dtype="int32").T), result)

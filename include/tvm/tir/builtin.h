@@ -104,6 +104,9 @@ TVM_DLL const Op& large_uint_imm();
  */
 TVM_DLL const Op& q_multiply_shift();
 
+/*! \brief Q-number multiplication with independent left and right shifts. */
+TVM_DLL const Op& q_multiply_shift_per_axis();
+
 /*!
  * \brief Returns the address of an element in the buffer (see pseudocode below).
  *
