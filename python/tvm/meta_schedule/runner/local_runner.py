@@ -16,6 +16,7 @@
 # under the License.
 """Local Runner"""
 import logging
+import time
 from contextlib import contextmanager
 from typing import Callable, List, Optional, Union
 import subprocess
@@ -96,6 +97,7 @@ class LocalRunnerFuture(PyRunnerFuture):
 
         """
         super().__init__()
+        self.timestamp = tvm.tir.FloatImm("float64", time.time())
         self.res = res
         self.error_message = error_message
 
@@ -112,7 +114,7 @@ class LocalRunnerFuture(PyRunnerFuture):
         return True
 
     def result(self) -> RunnerResult:
-        return RunnerResult(self.res, self.error_message)
+        return RunnerResult(self.res, self.error_message, self.timestamp)
 
 
 def _worker_func(
