@@ -33,7 +33,7 @@ logger = logging.getLogger("autotvm")
 
 
 # TODO(moreau89) find a more elegant way to lower for VTAs
-def _lower(mod, target, params, opt_level=3):
+def _lower(mod, target, params, opt_level=3, config=None):
     """Helper to lower VTA properly."""
     # pylint: disable=import-outside-toplevel
     from tvm import relay
@@ -42,7 +42,7 @@ def _lower(mod, target, params, opt_level=3):
     if hasattr(target, "device_name") and target.device_name == "vta":
         import vta
 
-        with vta.build_config(opt_level=opt_level, disabled_pass={"AlterOpLayout"}):
+        with vta.build_config(opt_level=opt_level, disabled_pass={"AlterOpLayout"}, config=config or {}):
             mod, _ = relay.optimize(mod, target=target, params=params)
             grc = graph_executor_codegen.GraphExecutorCodegen(None, target)
             grc.codegen(mod, mod["main"])
@@ -50,7 +50,7 @@ def _lower(mod, target, params, opt_level=3):
 
     # Alter op layout code has been written expecting that tuning is applied
     # without it, so we disable AlterOpLayout to maintain that behavior.
-    with tvm.transform.PassContext(opt_level=opt_level, disabled_pass={"AlterOpLayout"}):
+    with tvm.transform.PassContext(opt_level=opt_level, disabled_pass={"AlterOpLayout"}, config=config):
         compiler = relay.vm.VMCompiler()
         if params:
             compiler.set_params(params)
@@ -132,7 +132,12 @@ def extract_from_multiple_program(mods, params, target, target_host=None, ops=No
             ), "only support relay Module or Function to be tuned"
             relay.backend.te_compiler.get().clear()
             # wrap build call in thread to avoid multiprocessing problems
-            build_thread = threading.Thread(target=_lower, args=(mod, target, param))
+            config = {}
+            if tvm.transform.PassContext.current().config.get("tir.tflite_double_rounding"):
+                config["tir.tflite_double_rounding"] = True
+            build_thread = threading.Thread(
+                target=_lower, args=(mod, target, param), kwargs={"config": config}
+            )
             build_thread.start()
             build_thread.join()
             relay.backend.te_compiler.get().clear()

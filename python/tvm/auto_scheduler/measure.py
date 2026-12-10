@@ -605,7 +605,7 @@ class MeasureErrorNo(object):
     UNKNOWN_ERROR = 8  # Unknown error
 
 
-def _local_build_worker(inp_serialized, build_func, verbose):
+def _local_build_worker(inp_serialized, build_func, verbose, pass_config=None):
     tic = time.time()
     inp = MeasureInput.deserialize(inp_serialized)
     task = inp.task
@@ -629,7 +629,10 @@ def _local_build_worker(inp_serialized, build_func, verbose):
         filename = os.path.join(dirname, "tmp_func." + build_func.output_format)
 
         try:
-            with transform.PassContext().current():
+            ctx = transform.PassContext.current()
+            if pass_config:
+                ctx = transform.PassContext(config=pass_config)
+            with ctx:
                 func = build_module.build(sch, args, target=task.target)
             func.export_library(filename, fcompile=build_func)
         # pylint: disable=broad-except
@@ -662,9 +665,7 @@ def local_build_worker(args):
     res : BuildResult
         The build result of this Builder thread.
     """
-    inp, build_func, verbose = args
-
-    return _local_build_worker(inp, build_func, verbose)
+    return _local_build_worker(*args)
 
 
 @tvm._ffi.register_func("auto_scheduler.local_builder.build")
@@ -697,8 +698,11 @@ def local_builder_build(inputs, timeout, n_parallel, build_func="default", verbo
     executor = PopenPoolExecutor(
         n_parallel, timeout, reset_global_scope, (AutotvmGlobalScope.current,)
     )
+    config = {}
+    if transform.PassContext.current().config.get("tir.tflite_double_rounding"):
+        config["tir.tflite_double_rounding"] = True
     tuple_res = executor.map_with_error_catching(
-        local_build_worker, [(i.serialize(), BuildFunc.build_func, verbose) for i in inputs]
+        local_build_worker, [(i.serialize(), BuildFunc.build_func, verbose, config) for i in inputs]
     )
 
     results = []

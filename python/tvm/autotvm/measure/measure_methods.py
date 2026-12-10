@@ -492,7 +492,11 @@ def _build_func_common(measure_input, runtime=None, checks=None, build_option=No
             # pylint: disable=import-outside-toplevel
             import vta
 
-            func = vta.build(s, args, target_host=task.target_host)
+            vta_config = {}
+            if ctx and ctx.config.get("tir.tflite_double_rounding"):
+                vta_config["tir.tflite_double_rounding"] = True
+            with vta.build_config(config=vta_config):
+                func = vta.build(s, args, target_host=task.target_host)
         else:
             current_pass_context: tvm.ir.transform.PassContext = (
                 ctx or tvm.ir.transform.PassContext.current()

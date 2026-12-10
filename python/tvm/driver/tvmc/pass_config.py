@@ -24,6 +24,14 @@ import tvm
 from tvm.driver.tvmc import TVMCException
 
 
+def add_rounding_argument(parser):
+    parser.add_argument(
+        "--tflite-double-rounding",
+        action="store_true",
+        help="Use TFLite double rounding for TVM-generated signed Q31 requantization.",
+    )
+
+
 def load_function(full_name):
     """Dynamic loading a function by the full name.
     Parameters

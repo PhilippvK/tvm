@@ -84,9 +84,7 @@ def build_config(debug_flag=0, **kwargs):
     pass_list.append((3, transform.FoldUopLoop()))
     pass_list.append((3, transform.CPUAccessRewrite()))
     config = {"tir.add_lower_pass": pass_list}
-    if kwargs.get("config"):
-        config.update(kwargs[config])
-        del kwargs["config"]
+    config.update(kwargs.pop("config", {}) or {})
 
     return tvm.transform.PassContext(config=config, **kwargs)
 

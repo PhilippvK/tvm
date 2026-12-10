@@ -47,7 +47,7 @@ from .workload_registry import register_workload_tensors
 logger = logging.getLogger("auto_scheduler")
 
 
-def call_all_topi_funcs(mod, params, target, error_list, opt_level=3):
+def call_all_topi_funcs(mod, params, target, error_list, opt_level=3, extra_config=None):
     """Call all TOPI compute to extract auto_scheduler tasks in a Relay program"""
     # pylint: disable=import-outside-toplevel
     from tvm import relay
@@ -60,6 +60,7 @@ def call_all_topi_funcs(mod, params, target, error_list, opt_level=3):
         opt_level=opt_level,
         config={
             "relay.backend.use_auto_scheduler": True,
+            **(extra_config or {}),
         },
         disabled_pass={"AutoSchedulerLayoutRewrite"},
     ):
@@ -135,8 +136,11 @@ def extract_tasks(
     with env:
         # Wrap build call in a new thread to avoid the conflict
         # between python's multiprocessing and tvm's thread pool
+        config = {}
+        if PassContext.current().config.get("tir.tflite_double_rounding"):
+            config["tir.tflite_double_rounding"] = True
         build_thread = threading.Thread(
-            target=call_all_topi_funcs, args=(mod, params, targets, errors, opt_level)
+            target=call_all_topi_funcs, args=(mod, params, targets, errors, opt_level, config)
         )
         build_thread.start()
         build_thread.join()

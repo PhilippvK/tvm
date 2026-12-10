@@ -397,5 +397,6 @@ def tune_handler(args):
         runtime=runtime,
         build_func=autotvm_build_func,
         extra_config={"tir.disable_vectorize": True},
+        tflite_double_rounding=args.tflite_double_rounding,
         si_prefix="M",  # Display MFLOPS instead of GFLOPS
     )
