@@ -19,3 +19,4 @@
 
 from .function_pass import prim_func_pass, PrimFuncPass
 from .transform import *
+from .tflite_rounding import TFLiteDoubleRounding
