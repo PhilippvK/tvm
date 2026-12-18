@@ -20,6 +20,7 @@ import tvm
 from tvm import auto_scheduler, te
 
 from .. import tag, add
+from ..utils import get_const_tuple
 
 
 def matmul(
