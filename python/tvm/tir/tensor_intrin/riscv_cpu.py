@@ -74,7 +74,7 @@ def rvv_vec_dot_product_kernels(
     @T.prim_func
     def rvv_vec_dot_prod_desc(
         A: T.Buffer((n_elems,), data_dtype, offset_factor=1),
-        B: T.Buffer((n_lanes, n_elems), weight_dtype, offset_factor=1),
+        B: T.Buffer((n_lanes, n_elems), weight_dtype, strides=[T.int32(), 1], offset_factor=1),
         C: T.Buffer((n_lanes,), out_dtype, offset_factor=1),
     ) -> None:
         with T.block("root"):
@@ -106,7 +106,7 @@ def rvv_vec_dot_product_kernels(
     @T.prim_func
     def rvv_vec_dot_prod_impl(
         A: T.Buffer((n_elems,), data_dtype, offset_factor=1),
-        B: T.Buffer((n_lanes, n_elems), weight_dtype, offset_factor=1),
+        B: T.Buffer((n_lanes, n_elems), weight_dtype, strides=[T.int32(), 1], offset_factor=1),
         C: T.Buffer((n_lanes,), out_dtype, offset_factor=1),
     ) -> None:
         with T.block("root"):
@@ -118,12 +118,12 @@ def rvv_vec_dot_product_kernels(
                 "llvm.riscv.vle",
                 T.uint32(3),
                 T.broadcast(T.Cast(data_dtype, 0), T.vscale() * d_dtype_lanes),
-                T.tvm_access_ptr(T.type_annotation(data_dtype), A.data, 0, n_elems, 1),
+                T.tvm_access_ptr(T.type_annotation(data_dtype), A.data, A.elem_offset, n_elems, 1),
                 T.int64(n_elems))
 
             for i in range(n_lanes):
                 with T.block("update"):
-                    T.reads(B[i, 0:n_elems])
+                    T.reads(C[i], B[i, 0:n_elems])
                     T.writes(C[i])
 
                     vec_B_row = T.call_llvm_intrin(
@@ -131,7 +131,8 @@ def rvv_vec_dot_product_kernels(
                         "llvm.riscv.vle",
                         T.uint32(3),
                         T.broadcast(T.Cast(data_dtype, 0), T.vscale() * w_dtype_lanes),
-                        T.tvm_access_ptr(T.type_annotation(weight_dtype), B.data, i * n_elems, n_elems, 1),
+                        T.tvm_access_ptr(T.type_annotation(weight_dtype), B.data,
+                                         B.elem_offset + i * B.strides[0], n_elems, 1),
                         T.int64(n_elems))
 
                     product = T.call_llvm_intrin(
@@ -151,7 +152,7 @@ def rvv_vec_dot_product_kernels(
                         "llvm.riscv.vle",
                         T.uint32(3),
                         T.broadcast(T.Cast(out_dtype, 0), T.vscale() * o_dtype_lanes),
-                        T.tvm_access_ptr(T.type_annotation(out_dtype), C.data, i, 1, 1),
+                        T.tvm_access_ptr(T.type_annotation(out_dtype), C.data, C.elem_offset + i, 1, 1),
                         T.int64(1))
 
                     red_sum = T.call_llvm_intrin(
