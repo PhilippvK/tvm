@@ -298,6 +298,30 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
     }
   }
 
+  // RISC-V VLEN inference below already caches the target machine.
+  // Keep selection local to the target machine. LLVM's command-line options
+  // are process-wide and would also affect host code and other tuning tasks.
+  auto selector = target.Get("global-isel").as<runtime::Int>();
+  auto abort_mode = target.Get("global-isel-abort").as<runtime::Int>();
+  if (selector.defined() || abort_mode.defined()) {
+#if TVM_LLVM_VERSION >= 110
+    ICHECK(selector.defined() && (selector.value()->value == 0 || selector.value()->value == 1))
+        << "global-isel must be 0 or 1";
+    global_isel_ = selector.value()->value;
+    target_options_.EnableGlobalISel = global_isel_;
+    ICHECK(global_isel_ || !abort_mode.defined()) << "global-isel-abort requires global-isel=1";
+    if (global_isel_) {
+      // Prefer diagnosed SelectionDAG fallback over terminating a tuning worker.
+      auto mode = abort_mode.defined() ? abort_mode.value()->value : 2;
+      ICHECK(mode >= 0 && mode <= 2) << "global-isel-abort must be 0, 1 or 2";
+      global_isel_abort_ = mode;
+      target_options_.GlobalISelAbort = static_cast<llvm::GlobalISelAbortMode>(mode);
+    }
+#else
+    LOG(FATAL) << "GlobalISel target options require LLVM 11 or newer";
+#endif
+  }
+
   // RISCV code model & vlen
   auto arch = llvm::Triple(triple_).getArch();
   if (arch == llvm::Triple::riscv32 || arch == llvm::Triple::riscv64) {
@@ -513,6 +537,12 @@ std::string LLVMTargetInfo::str() const {
     os << " -mattr=" << GetTargetFeatureString();
   }
 
+  if (global_isel_ >= 0) {
+    os << " -global-isel=" << global_isel_;
+  }
+  if (global_isel_abort_ >= 0) {
+    os << " -global-isel-abort=" << global_isel_abort_;
+  }
   switch (target_options_.FloatABIType) {
     case llvm::FloatABI::Soft:
       os << " -mfloat-abi=soft";

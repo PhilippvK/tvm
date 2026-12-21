@@ -351,6 +351,9 @@ class LLVMTargetInfo {
   std::vector<std::string> attrs_;
   std::vector<Option> llvm_options_;
   llvm::TargetOptions target_options_;
+  // Preserve explicit selector choices (including zero) in serialized targets.
+  int global_isel_{-1};
+  int global_isel_abort_{-1};
   llvm::FastMathFlags fast_math_flags_;
 #if TVM_LLVM_VERSION <= 170
   llvm::CodeGenOpt::Level opt_level_;

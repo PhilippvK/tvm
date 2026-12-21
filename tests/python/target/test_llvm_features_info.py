@@ -120,3 +120,31 @@ def test_c_target_cpu_features(capfd):
             assert codegen.target_has_features("32bit", target)
             assert codegen.target_has_features("32bit")
     assert "not a recognized processor" not in capfd.readouterr().err
+
+
+@pytest.mark.skipif(
+    LLVM_VERSION < 22 or "riscv32" not in codegen.llvm_get_targets(),
+    reason="Requires RISC-V GlobalISel on LLVM 22+",
+)
+def test_riscv_global_isel():
+    a = tvm.te.placeholder((256,), dtype="int8")
+    b = tvm.te.compute(a.shape, lambda i: a[i] + tvm.tir.const(1, "int8"))
+    func = tvm.te.create_prim_func([a, b])
+
+    def build(options):
+        return tvm.build(func, target=Target("llvm -mtriple=riscv32-unknown-elf -mattr=+m " + options))
+
+    default = build("")
+    assert "global-isel" not in default.get_source("ll")
+    dag = default.get_source("asm")
+    gisel = build("-global-isel=1")
+    assert "-global-isel=1 -global-isel-abort=2" in gisel.get_source("ll")
+    # Exercise emission from serialized metadata, including the early VLEN probe.
+    assert gisel.get_source("asm") != dag
+    assert build("-global-isel=0").get_source("asm") == dag
+    silent = build("-global-isel=1 -global-isel-abort=0")
+    assert "-global-isel-abort=0" in silent.get_source("ll")
+    assert silent.get_source("asm") == gisel.get_source("asm")
+    for options in ("-global-isel=2", "-global-isel=1 -global-isel-abort=3", "-global-isel-abort=1"):
+        with pytest.raises(tvm.error.TVMError, match="global-isel"):
+            build(options)

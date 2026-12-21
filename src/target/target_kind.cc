@@ -269,6 +269,8 @@ TVM_REGISTER_TARGET_KIND("llvm", kDLCPU)
     .add_attr_option<String>("mtriple")
     .add_attr_option<String>("mfloat-abi")
     .add_attr_option<String>("mabi")
+    .add_attr_option<runtime::Int>("global-isel")
+    .add_attr_option<runtime::Int>("global-isel-abort")
     .add_attr_option<runtime::Int>("num-cores")
     // Fast math flags, see https://llvm.org/docs/LangRef.html#fast-math-flags
     .add_attr_option<runtime::Bool>("fast-math")  // implies all the below
@@ -314,9 +316,9 @@ TVM_REGISTER_TARGET_KIND("llvm", kDLCPU)
 // Hence the type is "uint".
 
 TVM_REGISTER_TARGET_KIND("c", kDLCPU)
+    .add_attr_option<String>("mtriple")
     .add_attr_option<String>("mcpu")
     .add_attr_option<String>("march")
-    .add_attr_option<String>("mtriple")
     .add_attr_option<runtime::Int>("num-cores")
     .add_attr_option<runtime::Int>("workspace-byte-alignment")
     .add_attr_option<runtime::Int>("constants-byte-alignment")
