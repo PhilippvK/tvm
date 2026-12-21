@@ -162,7 +162,7 @@ class TuningRecord(Object):
         tuning_record : TuningRecord
             The parsed tuning record.
         """
-        return _ffi_api.TuningRecordFromJSON(json_obj, workload)  # type: ignore # pylint: disable=no-member
+        return _ffi_api.TuningRecordFromJSON(json_obj, workload, False)  # type: ignore # pylint: disable=no-member
 
 
 @register_object("meta_schedule.Database")
