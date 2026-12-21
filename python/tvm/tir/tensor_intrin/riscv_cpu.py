@@ -90,10 +90,8 @@ def rvv_vec_dot_product_kernels(
     # https://llvm.org/docs//RISCV/RISCVVectorExtension.html
     d_dtype_lanes = (64 // DataType(data_dtype).bits) * lmul
     w_dtype_lanes = (64 // DataType(weight_dtype).bits) * lmul
-    # reduction lanes narrows
-    o_dtype_lanes = (64 // DataType(out_dtype).bits) * lmul // n_lanes
-    # data type widening case
-    o_dtype_lanes = max(o_dtype_lanes, 2)
+    # RVV reductions use a single destination register regardless of input LMUL.
+    o_dtype_lanes = 64 // DataType(out_dtype).bits
 
     mask_args = () if data_dtype[0] in ("i", "u") else (T.uint64(7),)
 
@@ -228,12 +226,9 @@ def register_rvv_isa_intrinsics(target: Target, inventory_only=False) -> dict():
 
     kernels_inventory = {}
 
-    # data_dtype = ["uint8", "int8", "float16", "float32"]
-    # weight_dtype = ["int8", "int8", "float16", "float32"]
-    # output_dtype = ["int32", "int32", "float16", "float32"]
-    data_dtype = ["int8"]
-    weight_dtype = ["int8"]
-    output_dtype = ["int32"]
+    data_dtype = ["uint8", "int8", "float16", "float32"]
+    weight_dtype = ["int8", "int8", "float16", "float32"]
+    output_dtype = ["int32", "int32", "float16", "float32"]
 
     iters = 0
     for d_dtype, w_dtype, o_dtype in zip(data_dtype, weight_dtype, output_dtype):
