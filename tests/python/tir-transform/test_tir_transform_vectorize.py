@@ -848,5 +848,26 @@ def test_vectorize_llvm_pure_intrin_fail(extent, vec_str, target):
     assert "Intrinsic does not support vectors" in e_info.value.args[0]
 
 
+def test_scalarize_opaque_let_with_its_consumer():
+    """An opaque let value still refers to the original lane variable."""
+    @I.ir_module
+    class Before:
+        @T.prim_func
+        def main(B: T.Buffer((4,), "int32")):
+            for i in T.vectorized(4):
+                value: T.int32 = T.call_extern("int32", "opaque", i)
+                B[i] = value
+
+    @I.ir_module
+    class After:
+        @T.prim_func
+        def main(B: T.Buffer((4,), "int32")):
+            for i in T.serial(4):
+                value: T.int32 = T.call_extern("int32", "opaque", i)
+                B[i] = value
+
+    tvm.ir.assert_structural_equal(tvm.tir.transform.VectorizeLoop()(Before), After)
+
+
 if __name__ == "__main__":
     tvm.testing.main()
