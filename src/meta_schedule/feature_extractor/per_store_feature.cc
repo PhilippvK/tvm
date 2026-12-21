@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+#include <tvm/target/target.h>
 #include <tvm/tir/transform.h>
 
 #include <cmath>
@@ -51,6 +52,28 @@ using ForBufferMap = std::unordered_map<const ForNode*, std::unordered_map<const
 inline double slog(double x) { return x >= 0 ? std::log2(x + 1) : std::log2(-x + 1); }
 
 namespace utils {
+
+// DataType::bytes() in TVM 0.18 reports the scalar element size. Preserve
+// existing fixed-size features, but account for all lanes in scalable buffers.
+// This is a cost-model estimate based on the configured minimum vector length.
+int64_t StorageBytes(DataType dtype) {
+  if (!dtype.is_scalable_vector()) return dtype.bytes();
+  Target target = Target::Current();
+  std::string triple = target->GetAttr<String>("mtriple").value_or("");
+  int scale_bits = 0;
+  if (triple.rfind("riscv", 0) == 0) {
+    scale_bits = 64;
+  } else if (triple.rfind("aarch64", 0) == 0 || triple.rfind("arm64", 0) == 0) {
+    scale_bits = 128;
+  } else {
+    return dtype.bytes();
+  }
+  static const auto* get_width = runtime::Registry::Get("target.llvm_get_vector_width");
+  if (!get_width || target->kind->name != "llvm") return dtype.bytes();
+  int bits = (*get_width)(target);
+  if (bits <= 0 || bits % scale_bits != 0) return dtype.bytes();
+  return (int64_t{dtype.bits()} * dtype.vscale_factor() * (bits / scale_bits) + 7) / 8;
+}
 
 /*!
  * \brief Get the shape of the buffer
@@ -843,7 +866,7 @@ void Feature::SetRegion(const LoopNest& loop_nest, IntVec* for_touched_bytes,
       feature.access_shape = utils::RelaxAndUnion(feature.multi_indices, &numel, analyzer);
       numel = std::max<int64_t>(0, numel);
       feature.loop_accessed_numel[i][buffer] = numel;
-      touched_bytes += numel * buffer->dtype.bytes();
+      touched_bytes += numel * utils::StorageBytes(buffer->dtype);
       (*buffer_touched_under_loop)[loop][buffer].push_back(numel);
     }
   }
@@ -871,7 +894,7 @@ void Feature::SubFeature::SetStride(const LoopNest& loop_nest, arith::Analyzer* 
     ICHECK_EQ(access_shape.size(), buffer_shape.size());
     for (int i = ndim - 1; i >= 0; --i) {
       if (access_shape[i] == buffer_shape[i]) {
-        num_continuous_bytes = buffer_shape[i] * buffer->dtype.bytes();
+        num_continuous_bytes = buffer_shape[i] * utils::StorageBytes(buffer->dtype);
         break;
       }
     }
@@ -944,7 +967,7 @@ void Feature::SubFeature::SetReuse(const LoopNest& loop_nest, int64_t top_loop_t
           const BufferNode* buffer = iter.first;
           const IntVec& numels = iter.second;
           int64_t numel = std::accumulate(numels.begin(), numels.end(), int64_t(0));
-          reuse_dis_bytes += numel * buffer->dtype.bytes();
+          reuse_dis_bytes += numel * utils::StorageBytes(buffer->dtype);
         }
       }
       break;
@@ -964,7 +987,7 @@ void Feature::SubFeature::SetReuse(const LoopNest& loop_nest, int64_t top_loop_t
         const BufferNode* buffer = iter.first;
         const IntVec& numels = iter.second;
         int64_t numel = std::accumulate(numels.begin(), numels.end(), int64_t(0));
-        reuse_dis_bytes += numel * buffer->dtype.bytes();
+        reuse_dis_bytes += numel * utils::StorageBytes(buffer->dtype);
       }
       reuse_dis_iter /= extent;
       reuse_dis_bytes /= extent;
@@ -974,7 +997,7 @@ void Feature::SubFeature::SetReuse(const LoopNest& loop_nest, int64_t top_loop_t
 }
 
 void Feature::SubFeature::SetFeature(const LoopNest& loop_nest, int64_t cache_line_bytes) {
-  int64_t dtype_bytes = this->buffer->dtype.bytes();
+  int64_t dtype_bytes = utils::StorageBytes(this->buffer->dtype);
   this->stride = this->innermost_stride;
   this->bytes = dtype_bytes * loop_nest.prod;
   if (loop_nest.loops.empty()) {
@@ -1014,7 +1037,7 @@ Feature::Feature(const BufferStoreNode* store, const LoopNest& loop_nest, int64_
   int64_t top_loop_touch_bytes = 0.0;
   if (n_loops > 0) {
     for (const SubFeature& feature : sub_features) {
-      int64_t bytes = feature.buffer->dtype.bytes();
+      int64_t bytes = utils::StorageBytes(feature.buffer->dtype);
       int64_t n_buffer = feature.loop_accessed_numel[0].size();
       top_loop_touch_bytes += bytes * n_buffer;
     }
@@ -1152,7 +1175,7 @@ struct Feature {
     for (int64_t x : shape) {
       numel *= x;
     }
-    alloc_size = numel * buffer->dtype.bytes();
+    alloc_size = numel * utils::StorageBytes(buffer->dtype);
     alloc_prod = numel * loop_nest.prod;
     alloc_outer_prod = loop_nest.prod;
   }
@@ -1371,9 +1394,11 @@ class PerStoreFeatureNode : public FeatureExtractorNode {
     v->Visit("feature_vector_length", &feature_vector_length);
   }
 
-  void ExtractSingle(IRModule mod, bool is_gpu, std::vector<std::vector<double>>* results) {
+  void ExtractSingle(IRModule mod, const Target& target, bool is_gpu,
+                     std::vector<std::vector<double>>* results) {
     static transform::Sequential passes = tir::transform::PassListForPerStoreFeature();
     mod = passes(std::move(mod));
+    With<Target> scope(target);
     std::vector<tir::Feature> features = tir::PerStoreFeatureCollector::Collect(
         is_gpu, this->cache_line_bytes, this->arith_intensity_curve_num_samples, mod);
     int n_features = features.size();
@@ -1399,10 +1424,12 @@ class PerStoreFeatureNode : public FeatureExtractorNode {
     if (extract_workload) {
       feature_group6 = std::make_unique<tir::group6::Feature>(tune_context->mod.value());
     }
-    auto f = [this, is_gpu, &feature_group6, &candidates, &results](int, int task_id) -> void {
+    auto f = [this, is_gpu, &tune_context, &feature_group6, &candidates, &results](
+                 int, int task_id) -> void {
       const auto& candidate = candidates[task_id];
       std::vector<std::vector<double>> features;
-      ExtractSingle(DeepCopyIRModule(candidate->sch->mod()), is_gpu, &features);
+      ExtractSingle(DeepCopyIRModule(candidate->sch->mod()), tune_context->target.value(),
+                    is_gpu, &features);
       if (extract_workload) {
         for (auto& feature : features) {
           feature_group6->Export(&feature);

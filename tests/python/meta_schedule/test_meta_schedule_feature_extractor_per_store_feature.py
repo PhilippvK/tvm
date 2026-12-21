@@ -1632,5 +1632,25 @@ def test_negative_extent():
     assert named_features["B0.unique_bytes"] == 0
 
 
+@pytest.mark.parametrize("bits", [128, 256])
+def test_rvv_scalable_storage_bytes(bits):
+    """Eight int8xvscalex8 elements occupy eight vector registers."""
+    import math
+
+    if not tvm.runtime.enabled("llvm") or "riscv64" not in tvm.target.codegen.llvm_get_targets():
+        pytest.skip("Requires LLVM with RISC-V support")
+    target = tvm.target.Target(
+        f"llvm -mtriple=riscv64-linux-gnu -mcpu=generic-rv64 -mattr=+v,+zvl{bits}b -num-cores=1"
+    )
+    a = te.placeholder((8,), dtype="int8xvscalex8", name="A")
+    b = te.compute((8,), lambda i: a[i], name="B")
+    sch = tir.Schedule(te.create_prim_func([a, b]))
+    ctx = ms.TuneContext(target=target, num_threads=1)
+    extractor = ms.feature_extractor.PerStoreFeature()
+    (features,) = extractor.extract_from(ctx, [ms.MeasureCandidate(sch, [])])
+    named = dict(zip(_feature_names(), features.numpy()[0]))
+    assert_allclose(named["B0.bytes"], math.log2(1 + 8 * (bits // 8)))
+
+
 if __name__ == "__main__":
     tvm.testing.main()
