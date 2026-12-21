@@ -119,6 +119,7 @@ class CodeGenCPU : public CodeGenLLVM {
 
  private:
   // the parallel group information
+  int cpu_policy_threads_{0};
   struct ParallelEnv {
     Var task_id;
     Var num_task;
