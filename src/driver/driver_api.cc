@@ -658,6 +658,7 @@ transform::Sequential HostModulePassManager(IRModule mixed_mod, Target target_ho
 
   host_pass_list.push_back(tir::transform::BindTarget(target_host));
 
+  host_pass_list.push_back(tir::transform::LowerCPUExecutionPolicy());
   host_pass_list.push_back(tir::transform::LowerTVMBuiltin());
   host_pass_list.push_back(tir::transform::LowerCustomDatatypes());
   host_pass_list.push_back(tir::transform::LowerIntrin());

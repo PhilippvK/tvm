@@ -27,6 +27,7 @@
 #include <tvm/tir/stmt_functor.h>
 #include <tvm/tir/transform.h>
 
+#include <limits>
 #include <unordered_set>
 
 #include "ir_utils.h"
@@ -680,6 +681,50 @@ class BuiltinLower : public StmtExprMutator {
 };
 
 namespace transform {
+
+Pass LowerCPUExecutionPolicy() {
+  auto lower = [](PrimFunc func, IRModule, PassContext) -> PrimFunc {
+    auto group = func->GetAttr<Array<Integer>>("tir.cpu_affinity");
+    if (!group.defined() && !func->GetAttr<Array<Integer>>("tir.cpu_policy_cpus").defined()) {
+      return func;
+    }
+    if (auto target = func->GetAttr<Target>(tvm::attr::kTarget)) {
+      ICHECK_EQ(target.value()->kind->name, "llvm") << "CPU affinity requires LLVM";
+    }
+    if (!group.defined()) return func;
+    ICHECK(!func->attrs->dict.count("tir.cpu_policy_threads"))
+        << "Cannot combine CPU affinity with an existing execution policy";
+    Array<PrimExpr> args{StringImm("runtime.BindCPUGroup")};
+    std::unordered_set<int64_t> seen;
+    ICHECK(!group.value().empty()) << "Empty CPU affinity group";
+    for (Integer id : group.value()) {
+      ICHECK_GE(id->value, 0);
+      ICHECK_LE(id->value, std::numeric_limits<int>::max());
+      ICHECK(seen.insert(id->value).second) << "Duplicate CPU ID " << id;
+      args.push_back(id);
+    }
+    Stmt bind = Evaluate(Call(DataType::Int(32), builtin::tvm_call_packed(), args));
+    Stmt body = func->body;
+    // Keep scheduled roots visible to Relax and subsequent TIR passes.
+    if (auto* root = body.as<BlockRealizeNode>()) {
+      Block block = root->block;
+      Stmt inner = SeqStmt::Flatten(bind, block->body);
+      block.CopyOnWrite()->body = inner;
+      body = BlockRealize(root->iter_values, root->predicate, block, root->span);
+    } else {
+      body = SeqStmt::Flatten(bind, body);
+    }
+    func.CopyOnWrite()->body = body;
+    func = WithoutAttr(std::move(func), "tir.cpu_affinity");
+    func = WithAttr(std::move(func), "tir.cpu_policy_cpus", group.value());
+    func = WithAttr(std::move(func), "tir.cpu_policy_threads", Integer(group.value().size()));
+    return WithAttr(std::move(func), "tir.cpu_policy_prepared", Integer(1));
+  };
+  return CreatePrimFuncPass(lower, 0, "tir.LowerCPUExecutionPolicy", {});
+}
+
+TVM_REGISTER_GLOBAL("tir.transform.LowerCPUExecutionPolicy")
+    .set_body_typed(LowerCPUExecutionPolicy);
 
 Pass LowerTVMBuiltin() {
   auto pass_func = [](PrimFunc func, IRModule m, PassContext ctx) {

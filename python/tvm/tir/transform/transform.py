@@ -608,6 +608,14 @@ def LowerWarpMemory():
     return _ffi_api.LowerWarpMemory()  # type: ignore
 
 
+def LowerCPUExecutionPolicy():
+    """Lower ordered CPU affinity groups to a runtime call and a launch count.
+
+    This pass runs automatically during tvm.build, after scheduling.
+    """
+    return _ffi_api.LowerCPUExecutionPolicy()
+
+
 def LowerTVMBuiltin():
     """Lower tvm builtin intrinsics.
 

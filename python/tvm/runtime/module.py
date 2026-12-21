@@ -736,6 +736,11 @@ def enabled(target):
     return _ffi_api.RuntimeEnabled(target)
 
 
+def reset_cpu_affinity():
+    """Restore the calling TVM pool's CPU masks from before its first affinity group."""
+    _ffi_api.ResetCPUAffinity()
+
+
 def num_threads() -> int:
     """Get the number of threads in use by the TVM runtime.
 

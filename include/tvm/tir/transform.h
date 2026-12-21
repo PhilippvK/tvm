@@ -351,6 +351,9 @@ static constexpr const char* kDisableLowerTVMBuiltin = "disable_lower_builtin";
  */
 TVM_DLL Pass LowerTVMBuiltin();
 
+/*! \brief Bind the ordered CPU group before executing an annotated PrimFunc. */
+TVM_DLL Pass LowerCPUExecutionPolicy();
+
 /*!
  * \brief Lower the target specific function intrinsics in each of the function.
  *

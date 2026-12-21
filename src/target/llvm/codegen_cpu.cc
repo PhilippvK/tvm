@@ -230,11 +230,21 @@ llvm::DISubprogram* CodeGenCPU::CreateDebugFunction(const GlobalVar& gvar, const
 
 void CodeGenCPU::AddFunction(const GlobalVar& gvar, const PrimFunc& func) {
   cpu_policy_threads_ = 0;
+  cpu_policy_cpus_.clear();
   if (auto threads = func->GetAttr<IntImm>("tir.cpu_policy_threads")) {
     ICHECK(llvm_target_->GetTargetTriple().find("linux") != std::string::npos)
         << "CPU execution policy prototype requires Linux";
     auto count = threads.value()->value;
-    ICHECK(count == 4 || count == 8);
+    if (auto cpus = func->GetAttr<Array<Integer>>("tir.cpu_policy_cpus")) {
+      ICHECK_GT(count, 0);
+      ICHECK_EQ(cpus.value().size(), static_cast<size_t>(count));
+      for (Integer cpu : cpus.value()) {
+        cpu_policy_cpus_.push_back(ConstInt32(cpu->value));
+      }
+    } else {
+      // Compatibility with kernels lowered by the original X60 policy pass.
+      ICHECK(count == 4 || count == 8);
+    }
     auto prepared = func->GetAttr<IntImm>("tir.cpu_policy_prepared");
     ICHECK(prepared.defined() && prepared.value()->value == 1)
         << "CPU execution policy requires the policy initialization lowering pass";
@@ -683,7 +693,14 @@ void CodeGenCPU::CreateParallelLaunch(const Stmt& body, int num_task, std::strin
   if (cpu_policy_threads_) {
     auto cpu_type = llvm::FunctionType::get(t_int32_, {}, false);
     auto cpu = builder_->CreateCall(module_->getOrInsertFunction("sched_getcpu", cpu_type), {});
-    auto valid = builder_->CreateICmpULT(cpu, ConstInt32(cpu_policy_threads_));
+    llvm::Value* valid;
+    if (cpu_policy_cpus_.empty()) {
+      valid = builder_->CreateICmpULT(cpu, ConstInt32(cpu_policy_threads_));
+    } else {
+      auto expected =
+          builder_->CreateExtractElement(llvm::ConstantVector::get(cpu_policy_cpus_), task_id);
+      valid = builder_->CreateICmpEQ(cpu, expected);
+    }
     auto ok = llvm::BasicBlock::Create(*llvm_target_->GetContext(), "cpu_policy_ok", function_);
     auto fail = llvm::BasicBlock::Create(*llvm_target_->GetContext(), "cpu_policy_fail", function_);
     builder_->CreateCondBr(valid, ok, fail);

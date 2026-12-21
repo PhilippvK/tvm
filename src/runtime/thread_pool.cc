@@ -32,6 +32,9 @@
 #if TVM_THREADPOOL_USE_OPENMP
 #include <omp.h>
 #endif
+#if defined(__linux__) && !TVM_THREADPOOL_USE_OPENMP
+#include <sched.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -113,9 +116,9 @@ class ParallelLauncher {
   }
   // Signal that one job has finished.
   void SignalJobError(int task_id) {
-    num_pending_.fetch_sub(1);
     par_errors_[task_id] = TVMGetLastError();
     has_error_.store(true);
+    num_pending_.fetch_sub(1);
   }
   // Signal that one job has finished.
   void SignalJobFinish() { num_pending_.fetch_sub(1); }
@@ -275,6 +278,7 @@ class ThreadPool {
   }
 
   void Reset() {
+    ResetCPUAffinity();
     for (std::unique_ptr<SpscTaskQueue>& q : queues_) {
       q->SignalForKill();
     }
@@ -310,7 +314,7 @@ class ThreadPool {
       if ((*tsk.launcher->flambda)(0, penv, cdata) == 0) {
         tsk.launcher->SignalJobFinish();
       } else {
-        tsk.launcher->SignalJobError(tsk.task_id);
+        tsk.launcher->SignalJobError(0);
       }
     }
     int res = launcher->WaitForJobs();
@@ -321,6 +325,7 @@ class ThreadPool {
 
   void UpdateWorkerConfiguration(threading::ThreadGroup::AffinityMode mode, int nthreads,
                                  const std::vector<unsigned int>& cpus) {
+    ResetCPUAffinity();
     // this will also reset the affinity of the ThreadGroup
     // may use less than the MaxConcurrency number of workers
     num_workers_used_ = threads_->Configure(mode, nthreads, exclude_worker0_, cpus);
@@ -330,6 +335,89 @@ class ThreadPool {
   }
 
   int32_t NumThreads() const { return num_workers_used_; }
+
+#if defined(__linux__) && !TVM_THREADPOOL_USE_OPENMP
+  // Each callback changes only its own mask. Never throw across a worker boundary.
+  struct AffinityChange {
+    std::vector<cpu_set_t> before;
+    std::vector<cpu_set_t> after;
+    std::atomic<int> failed{-1};
+
+    static int Apply(int tid, TVMParallelGroupEnv*, void* data) {
+      auto* change = static_cast<AffinityChange*>(data);
+      auto& before = change->before[tid];
+      const auto& after = change->after[tid];
+      if (sched_getaffinity(0, sizeof(before), &before) != 0) {
+        CPU_ZERO(&before);
+        change->failed.store(tid);
+      } else if (!CPU_EQUAL(&before, &after)) {
+        cpu_set_t actual;
+        if (sched_setaffinity(0, sizeof(after), &after) != 0 ||
+            sched_getaffinity(0, sizeof(actual), &actual) != 0 || !CPU_EQUAL(&actual, &after)) {
+          change->failed.store(tid);
+        }
+      }
+      return 0;
+    }
+
+    static int Rollback(int tid, TVMParallelGroupEnv*, void* data) {
+      auto* change = static_cast<AffinityChange*>(data);
+      const auto& before = change->before[tid];
+      if (CPU_COUNT(&before) && sched_setaffinity(0, sizeof(before), &before) != 0) {
+        change->failed.store(tid);
+      }
+      return 0;
+    }
+  };
+
+  void BindCPUGroup(TVMArgs args) {
+    ICHECK(exclude_worker0_) << "CPU affinity requires the caller to participate as worker 0";
+    ICHECK_LE(args.size(), num_workers_) << "Insufficient pool capacity; increase TVM_NUM_THREADS";
+    ICHECK_LE(args.size(), threading::MaxConcurrency()) << "CPU group exceeds current concurrency";
+    // A group may include little cores outside the default big-core subset.
+    // Restore workers no longer participating to their original masks.
+    AffinityChange change;
+    change.after = original_masks_;
+    change.after.resize(std::max(original_masks_.size(), static_cast<size_t>(args.size())));
+    change.before.resize(change.after.size());
+    cpu_set_t used;
+    CPU_ZERO(&used);
+    for (int i = 0; i < args.size(); ++i) {
+      int id = args[i];
+      ICHECK_GE(id, 0);
+      ICHECK_LT(id, CPU_SETSIZE);
+      ICHECK(!CPU_ISSET(id, &used)) << "Duplicate CPU ID " << id;
+      CPU_SET(id, &used);
+      CPU_ZERO(&change.after[i]);
+      CPU_SET(id, &change.after[i]);
+    }
+    const int count = static_cast<int>(change.after.size());
+    if (!count) return;
+    const int previous = num_workers_used_;
+    num_workers_used_ = std::max(previous, count);
+    Launch(AffinityChange::Apply, &change, count, 1);
+    int failed = change.failed.exchange(-1);
+    if (failed >= 0) {
+      Launch(AffinityChange::Rollback, &change, count, 1);
+      num_workers_used_ = previous;
+      ICHECK_EQ(change.failed.load(), -1) << "Failed to restore CPU affinity";
+      LOG(FATAL) << "Cannot set CPU affinity for worker " << failed;
+    }
+    if (original_masks_.empty()) original_workers_ = previous;
+    for (size_t i = 0; i < original_masks_.size(); ++i) {
+      change.before[i] = original_masks_[i];
+    }
+    change.before.resize(args.size());
+    original_masks_ = std::move(change.before);
+    if (original_masks_.empty()) num_workers_used_ = original_workers_;
+  }
+#endif
+
+  void ResetCPUAffinity() {
+#if defined(__linux__) && !TVM_THREADPOOL_USE_OPENMP
+    if (!original_masks_.empty()) BindCPUGroup(TVMArgs(nullptr, nullptr, 0));
+#endif
+  }
 
  private:
   // Shared initialization code
@@ -364,6 +452,10 @@ class ThreadPool {
       }
     }
   }
+#if defined(__linux__) && !TVM_THREADPOOL_USE_OPENMP
+  std::vector<cpu_set_t> original_masks_;
+  int original_workers_{0};
+#endif
   int num_workers_;
   // number of workers used (can be restricted with affinity pref)
   int num_workers_used_;
@@ -390,6 +482,19 @@ TVM_REGISTER_GLOBAL("runtime.config_threadpool").set_body([](TVMArgs args, TVMRe
     }
   }
   threading::Configure(mode, nthreads, cpus);
+});
+
+TVM_REGISTER_GLOBAL("runtime.BindCPUGroup").set_body([](TVMArgs args, TVMRetValue*) {
+#if defined(__linux__) && !TVM_THREADPOOL_USE_OPENMP
+  ICHECK_GT(args.size(), 0);
+  ThreadPool::ThreadLocal()->BindCPUGroup(args);
+#else
+  LOG(FATAL) << "CPU affinity requires Linux and the native TVM thread pool";
+#endif
+});
+
+TVM_REGISTER_GLOBAL("runtime.ResetCPUAffinity").set_body_typed([]() {
+  ThreadPool::ThreadLocal()->ResetCPUAffinity();
 });
 
 TVM_REGISTER_GLOBAL("runtime.NumThreads").set_body_typed([]() -> int32_t {
@@ -478,8 +583,7 @@ int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_ta
     TVMParallelGroupEnv env;
     env.num_task = 1;
     env.sync_handle = &sync_counter;
-    (*flambda)(0, &env, cdata);
-    return 0;
+    return (*flambda)(0, &env, cdata);
   } else {
 #if !TVM_THREADPOOL_USE_OPENMP
     int res = tvm::runtime::ThreadPool::ThreadLocal()->Launch(flambda, cdata, num_task, 1);

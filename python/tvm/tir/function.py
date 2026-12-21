@@ -93,6 +93,38 @@ class PrimFunc(BaseFunc, Scriptable):
             span,
         )  # type: ignore
 
+    def with_cpu_affinity(self, cpu_ids):
+        """Return a PrimFunc with one parallel task per ordered Linux CPU ID.
+
+        LLVM CPU targets only. Use with TVM's native thread pool and set
+        TVM_NUM_THREADS to at least the largest group size before startup.
+        Task i runs on cpu_ids[i]. The calling thread participates as task 0.
+        Bindings persist across calls until changed or explicitly restored
+        with tvm.runtime.reset_cpu_affinity() on the same thread.
+        Unannotated calls share those bindings. Parallel barriers and OpenMP
+        pools are unsupported. The function must already contain parallel
+        work for the additional workers to participate.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            # Set TVM_NUM_THREADS=8 before starting Python.
+            small = tvm.build(func.with_cpu_affinity(range(4)), target="llvm")
+            large = tvm.build(func.with_cpu_affinity(range(8)), target="llvm")
+            try:
+                small(*args)
+                large(*args)
+            finally:
+                tvm.runtime.reset_cpu_affinity()
+        """
+        ids = list(cpu_ids)
+        if not ids or any(type(cpu) is not int or not 0 <= cpu < 2**31 for cpu in ids):
+            raise ValueError("Expected a nonempty sequence of nonnegative int32 CPU IDs")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate CPU IDs in affinity group")
+        return self.with_attr("tir.cpu_affinity", ids)
+
     def with_body(self, new_body, span=None):
         """Create a new PrimFunc with the same set signatures but a new body.
 
