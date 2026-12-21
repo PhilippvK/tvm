@@ -116,7 +116,11 @@ ObjectRef TuningRecordNode::AsJSON() const {
 }
 
 bool TuningRecordNode::IsValid() const {
-  if (!GetNumValidInstructions(trace->insts, /*remove_postproc*/ true)) {
+  // An unchanged kernel (e.g. a reshape) can finish search with just
+  // EnterPostproc. Its measured identity schedule is replayable. Keep rejecting
+  // empty traces and require a successful measurement below.
+  const bool identity = trace->insts.size() == 1 && trace->insts[0]->kind->IsPostproc();
+  if (!identity && !GetNumValidInstructions(trace->insts, /*remove_postproc*/ true)) {
     return false;
   }
   if (run_secs.defined()) {

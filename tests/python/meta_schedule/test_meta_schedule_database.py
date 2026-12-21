@@ -306,6 +306,27 @@ def test_meta_schedule_database_missing():
         assert len(ret) == 0
 
 
+@pytest.mark.parametrize("kind", ["json", "memory"])
+def test_measured_identity_schedule(kind, tmp_path):
+    """An unchanged measured kernel remains available for strict dispatch."""
+    db = _create_tmp_database(str(tmp_path)) if kind == "json" else ms.database.MemoryDatabase()
+    workload = db.commit_workload(Matmul)
+    sch = Schedule(Matmul)
+    db.commit_tuning_record(TuningRecord(Schedule(Matmul).trace, workload, [0.1]))
+    sch.enter_postproc()
+    db.commit_tuning_record(TuningRecord(sch.trace, workload, [1e10]))
+    assert not db.get_top_k(workload, 2)
+    db.commit_tuning_record(TuningRecord(sch.trace, workload, [0.2]))
+    assert len(db.get_top_k(workload, 3)) == 1
+    pruned = ms.database.MemoryDatabase()
+    db.dump_pruned(pruned)
+    records = pruned.get_all_tuning_records()
+    assert len(records) == 1
+    replay = Schedule(Matmul)
+    records[0].trace.apply_to_schedule(replay, remove_postproc=False)
+    tvm.ir.assert_structural_equal(replay.mod, Matmul)
+
+
 def test_meta_schedule_database_sorting():
     mod: IRModule = Matmul
     with tempfile.TemporaryDirectory() as tmpdir:
