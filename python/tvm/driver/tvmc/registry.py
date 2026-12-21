@@ -25,9 +25,10 @@ from tvm.driver.tvmc import TVMCException
 # distinguish from runtime.BoxInt.
 INTERNAL_TO_NATIVE_TYPE = {
     "runtime.String": str,
-    "runtime.BoxBool": bool,
+    "runtime.BoxBool": lambda x: bool(int(x)) if x.isdigit() and len(x) == 1 else (x.lower() in ["true", "t", "on", "yes", "y"]),
     "runtime.BoxFloat": float,
     "runtime.BoxInt": int,
+    "IntImm": int,
     "Array": str,
 }
 INTERNAL_TO_HELP = {
@@ -35,6 +36,7 @@ INTERNAL_TO_HELP = {
     "runtime.BoxBool": " bool",
     "runtime.BoxInt": " int",
     "runtime.BoxFloat": " float",
+    "IntImm": " int",
     "Array": " options",
 }
 
@@ -48,7 +50,7 @@ def _generate_registry_option_args(parser, registry, name):
                 type=INTERNAL_TO_NATIVE_TYPE[option_type],
                 help=(
                     f"{registry.flag_registry_name.title()} "
-                    + "{name} {option_name}{INTERNAL_TO_HELP[option_type]}"
+                    + f"{name} {option_name}{INTERNAL_TO_HELP[option_type]}"
                 ),
             )
 

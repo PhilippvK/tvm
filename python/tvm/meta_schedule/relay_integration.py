@@ -34,7 +34,7 @@ from tvm.target import Target
 
 from .builder import Builder
 from .cost_model import CostModel
-from .database import Database
+from .database import Database, MemoryDatabase
 from .extracted_task import ExtractedTask
 from .logging import get_loggers_from_work_dir
 from .measure_callback import MeasureCallback
@@ -273,9 +273,10 @@ def tune_relay(
     seed: Optional[int] = None,
     module_equality: str = "structural",
     num_tuning_cores: Union[Literal["physical", "logical"], int] = "physical",
-    opt_level: int = 3,
     disabled_pass: Optional[Union[List[str], Set[str], Tuple[str]]] = None,
     instruments: Optional[Sequence[PassInstrument]] = None,
+    opt_level: int = 3,
+    pass_config: Mapping[str, Any] = MappingProxyType({}),
 ) -> Database:
     """Tune a Relay program.
 
@@ -344,6 +345,7 @@ def tune_relay(
             params,
             opt_level=opt_level,
             module_equality=module_equality,
+            pass_config=pass_config,
             disabled_pass=disabled_pass,
             instruments=instruments,
         ),
@@ -353,21 +355,28 @@ def tune_relay(
         seed=seed,
         num_tuning_cores=num_tuning_cores,
     )
-    return tune_tasks(
-        tasks=tasks,
-        task_weights=task_weights,
-        work_dir=work_dir,
-        max_trials_global=max_trials_global,
-        max_trials_per_task=max_trials_per_task,
-        num_trials_per_iter=num_trials_per_iter,
-        builder=builder,
-        runner=runner,
-        database=database,
-        cost_model=cost_model,
-        measure_callbacks=measure_callbacks,
-        task_scheduler=task_scheduler,
-        module_equality=module_equality,
-    )
+    pass_config = dict(pass_config)
+    with transform.PassContext(
+        opt_level=opt_level,
+        config=pass_config,
+        disabled_pass=disabled_pass,
+        instruments=instruments,
+    ):
+        return tune_tasks(
+            tasks=tasks,
+            task_weights=task_weights,
+            work_dir=work_dir,
+            max_trials_global=max_trials_global,
+            max_trials_per_task=max_trials_per_task,
+            num_trials_per_iter=num_trials_per_iter,
+            builder=builder,
+            runner=runner,
+            database=database,
+            cost_model=cost_model,
+            measure_callbacks=measure_callbacks,
+            task_scheduler=task_scheduler,
+            module_equality=module_equality,
+        )
 
 
 def compile_relay(
@@ -430,7 +439,10 @@ def compile_relay(
     mod, target, params, pass_config, executor, runtime = _normalize_params(
         mod, target, params, pass_config, executor, runtime
     )
-    pass_config.setdefault("relay.backend.use_meta_schedule_dispatch", True)
+    if database is None:
+        database = MemoryDatabase()
+    else:
+        pass_config.setdefault("relay.backend.use_meta_schedule_dispatch", True)
     with Profiler.timeit("PostTuningCompilation"):
         with target, _autotvm_silencer(), database:
             with transform.PassContext(

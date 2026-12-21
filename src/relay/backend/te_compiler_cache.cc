@@ -622,7 +622,7 @@ class ScheduleBuilder : public ExprVisitor {
                     auto workload_dummy =
                         database_.value()->CommitWorkload(backend::PrimFuncToIRModule(f_dummy));
                     TuningRecord rec_dummy(record->trace, workload_dummy, record->run_secs,
-                                           record->target, record->args_info);
+                                           record->target, record->args_info, record->timestamp);
                     database_.value()->CommitTuningRecord(rec_dummy);
                   } else {
                     // The constant is already transformed, so this is the second case, reached
@@ -668,9 +668,12 @@ class ScheduleBuilder : public ExprVisitor {
             prim_func = WithAttrs(prim_func, relay_func->attrs->dict);
           } else {
             int dispatch = backend::UseMetaScheduleDispatch();
+            // (dispatch & 1): controls whether to hide the warning for missing TIR
             // (dispatch & 2): controls whether to print TVMScript for missing TIR
             // (dispatch & 4): controls whether to raise fatal errors for missing TIR
-            if (dispatch & 2) {
+            if (dispatch & 1) {
+              // ignore
+            } else if (dispatch & 2) {
               LOG(WARNING) << "Cannot find workload: " << prim_fn_var->name_hint << "\n"
                            << f.value();
             } else {

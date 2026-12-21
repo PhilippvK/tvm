@@ -30,15 +30,10 @@ from tvm.driver.tvmc.composite_target import get_codegen_by_target, get_codegen_
 from tvm.ir.attrs import make_node, _ffi_api as attrs_api
 from tvm.ir.transform import PassContext
 from tvm.target import Target, TargetKind
+from .registry import INTERNAL_TO_NATIVE_TYPE, INTERNAL_TO_HELP
 
 # pylint: disable=invalid-name
 logger = logging.getLogger("TVMC")
-
-# We can't tell the type inside an Array but all current options are strings so
-# it can default to that. Bool is used alongside Integer but aren't distinguished
-# between as both are represented by IntImm
-INTERNAL_TO_NATIVE_TYPE = {"runtime.String": str, "IntImm": int, "Array": str}
-INTERNAL_TO_HELP = {"runtime.String": " string", "IntImm": "", "Array": " options"}
 
 
 def _valid_target_kinds():
@@ -85,23 +80,27 @@ def _generate_codegen_args(parser, codegen_name):
 
                     if codegen["pass_default"] is False:
                         default_value = None
+                    help_str = f"target codegen {codegen_name} {field.description}{INTERNAL_TO_HELP[tvm_type]}"
 
                     target_group.add_argument(
                         f"--target-{codegen_name}-{target_option}",
                         type=python_type,
-                        help=field.description,
+                        help=help_str,
                         default=default_value,
                     )
 
 
-def generate_target_args(parser):
+def generate_target_args(parser, micro=False):
     """Walks through the TargetKind registry and generates arguments for each Target's options"""
     parser.add_argument(
         "--target",
         help="compilation target as plain string, inline JSON or path to a JSON file",
         required=False,
     )
+    MICRO_TARGET_KINDS = ["c", "llvm"]
     for target_kind in _valid_target_kinds():
+        if micro and target_kind not in MICRO_TARGET_KINDS:
+            continue
         _generate_target_kind_args(parser, target_kind)
     for codegen_name in get_codegen_names():
         _generate_codegen_args(parser, codegen_name)
@@ -112,9 +111,10 @@ def _reconstruct_target_kind_args(args, kind_name):
     for target_option, target_type in TargetKind.options_from_name(kind_name).items():
         if target_type in INTERNAL_TO_NATIVE_TYPE:
             var_name = f"target_{kind_name.replace('-', '_')}_{target_option.replace('-', '_')}"
-            option_value = getattr(args, var_name)
-            if option_value is not None:
-                kind_options[target_option] = getattr(args, var_name)
+            if hasattr(args, var_name):
+                option_value = getattr(args, var_name)
+                if option_value is not None:
+                    kind_options[target_option] = getattr(args, var_name)
     return kind_options
 
 
@@ -130,9 +130,7 @@ def _reconstruct_codegen_args(args, codegen_name):
             for tvm_type in INTERNAL_TO_NATIVE_TYPE:
                 if field.type_info.startswith(tvm_type):
                     target_option = field.name
-                    var_name = (
-                        f"target_{codegen_name.replace('-', '_')}_{target_option.replace('-', '_')}"
-                    )
+                    var_name = f"target_{codegen_name.replace('-', '_')}_{target_option.replace('-', '_')}"
                     option_value = getattr(args, var_name)
                     if option_value is not None:
                         codegen_options[target_option] = option_value
@@ -166,16 +164,13 @@ def validate_targets(parse_targets, additional_target_options=None):
 
     if targets[-1] not in tvm_target_kinds:
         tvm_target_names = ", ".join(tvm_target_kinds)
-        raise TVMCException(
-            f"The last target needs to be a TVM target. Choices: {tvm_target_names}"
-        )
+        raise TVMCException(f"The last target needs to be a TVM target. Choices: {tvm_target_names}")
 
     tvm_targets = [t for t in targets if t in _valid_target_kinds()]
     if len(tvm_targets) > 2:
         verbose_tvm_targets = ", ".join(tvm_targets)
         raise TVMCException(
-            "Only two of the following targets can be used at a time. "
-            f"Found: {verbose_tvm_targets}."
+            "Only two of the following targets can be used at a time. " f"Found: {verbose_tvm_targets}."
         )
 
     if additional_target_options is not None:
@@ -183,8 +178,7 @@ def validate_targets(parse_targets, additional_target_options=None):
             if not any([target for target in parse_targets if target["name"] == target_name]):
                 first_option = list(additional_target_options[target_name].keys())[0]
                 raise TVMCException(
-                    f"Passed --target-{target_name}-{first_option}"
-                    f" but did not specify {target_name} target"
+                    f"Passed --target-{target_name}-{first_option}" f" but did not specify {target_name} target"
                 )
 
 
@@ -330,9 +324,7 @@ def parse_target(target):
 
             opts[opt_name] = opt_value
 
-        codegens.append(
-            {"name": name, "opts": opts, "raw": raw_target, "is_tvm_target": is_tvm_target}
-        )
+        codegens.append({"name": name, "opts": opts, "raw": raw_target, "is_tvm_target": is_tvm_target})
 
     return codegens
 
@@ -402,9 +394,7 @@ def target_from_cli(target, additional_target_options=None):
 
         validate_targets(parsed_targets, additional_target_options)
         tvm_targets = [
-            _combine_target_options(t, additional_target_options)
-            for t in parsed_targets
-            if t["is_tvm_target"]
+            _combine_target_options(t, additional_target_options) for t in parsed_targets if t["is_tvm_target"]
         ]
 
         # Validated target strings have 1 or 2 tvm targets, otherwise
@@ -418,9 +408,7 @@ def target_from_cli(target, additional_target_options=None):
             target_host = _recombobulate_target(tvm_targets[1])
 
         extra_targets = [
-            _combine_target_options(t, additional_target_options)
-            for t in parsed_targets
-            if not t["is_tvm_target"]
+            _combine_target_options(t, additional_target_options) for t in parsed_targets if not t["is_tvm_target"]
         ]
 
     return tvm.target.Target(target, host=target_host), extra_targets

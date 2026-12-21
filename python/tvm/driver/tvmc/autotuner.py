@@ -21,8 +21,11 @@ Provides support to auto-tuning networks using AutoTVM.
 import os.path
 import logging
 import time
+import tempfile
+import shutil
 from copy import deepcopy
-from typing import Any, Optional, Dict, List, Union
+from pathlib import Path
+from typing import Any, Optional, Dict, List, Union, Callable
 
 from urllib.parse import urlparse
 
@@ -33,26 +36,28 @@ from tvm.autotvm.tuner import GATuner
 from tvm.autotvm.tuner import GridSearchTuner
 from tvm.autotvm.tuner import RandomTuner
 from tvm.autotvm.tuner import XGBTuner
+from tvm import meta_schedule as ms
 from tvm.target import Target
+from tvm.relay.backend import Executor, Runtime
+from tvm.tir.tensor_intrin.riscv_cpu import *
 
 from . import TVMCException, composite_target, frontends
 from .main import register_parser
+from tvm.driver.tvmc.registry import generate_registry_args, reconstruct_registry_entity
 from .model import TVMCModel
 from .target import target_from_cli, generate_target_args, reconstruct_target_args
+from .pass_config import parse_configs
+from .pass_list import parse_pass_list_str
 from .shape_parser import parse_shape_string
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
+from .compiler import OptionallyDisableLegalize
 
 
 # pylint: disable=invalid-name
 logger = logging.getLogger("TVMC")
 
 
-@register_parser
-def add_tune_parser(subparsers, _, json_params):
-    """Include parser for 'tune' subcommand"""
-
-    parser = subparsers.add_parser("tune", help="auto-tune a model")
-    parser.set_defaults(func=drive_tune)
+def add_tune_args(parser, micro=False):
     parser.add_argument(
         "--early-stopping",
         type=int,
@@ -74,8 +79,14 @@ def add_tune_parser(subparsers, _, json_params):
         help="specify input model format",
     )
     parser.add_argument(
+        "--disabled-pass",
+        help="disable specific passes, comma-separated list of pass names.",
+        type=parse_pass_list_str,
+        default="",
+    )
+    parser.add_argument(
         "--number",
-        default=10,
+        default=1 if micro else 10,
         type=int,
         help="number of runs a single repeat is made of. "
         "The final number of tuning executions is: "
@@ -87,10 +98,30 @@ def add_tune_parser(subparsers, _, json_params):
         required=True,
         help="output file to store the tuning records for the tuning process",
     )
+    parser.add_argument(
+        "--pass-config",
+        action="append",
+        metavar=("name=value"),
+        help="configurations to be used at compile time. This option can be provided multiple "
+        "times, each one to set one configuration value, "
+        "e.g. '--pass-config relay.backend.use_auto_scheduler=0', "
+        "e.g. '--pass-config tir.add_lower_pass=opt_level1,pass1,opt_level2,pass2'.",
+    )
+    parser.add_argument(
+        "-O",
+        "--opt-level",
+        default=3,
+        type=int,
+        choices=range(0, 4),
+        metavar="[0-3]",
+        help="specify which optimization level to use. Defaults to '3'.",
+    )
+    generate_registry_args(parser, Executor, "graph")
+    generate_registry_args(parser, Runtime, "cpp")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity.")
     parser.add_argument(
         "--parallel",
-        default=4,
+        default=1 if micro else 4,
         type=int,
         help="the maximum number of parallel devices to use when tuning",
     )
@@ -100,18 +131,20 @@ def add_tune_parser(subparsers, _, json_params):
         default=1,
         help="how many times to repeat each measurement",
     )
-    parser.add_argument(
-        "--rpc-key",
-        help="the RPC tracker key of the target device. "
-        "Required when --rpc-tracker is provided.",
-    )
-    parser.add_argument(
-        "--rpc-tracker",
-        help="hostname (required) and port (optional, defaults to 9090) of the RPC tracker, "
-        "e.g. '192.168.0.100:9999'",
-    )
+    if not micro:  # TODO: support micro rpc tuning
+        parser.add_argument(
+            "--rpc-key",
+            help="the RPC tracker key of the target device. "
+            "Required when --rpc-tracker is provided.",
+        )
+        parser.add_argument(
+            "--rpc-tracker",
+            help="hostname (required) and port (optional, defaults to 9090) of the RPC tracker, "
+            "e.g. '192.168.0.100:9999'",
+        )
 
-    generate_target_args(parser)
+    generate_target_args(parser, micro=micro)
+
     parser.add_argument(
         "--target-host",
         help="the host compilation target.",
@@ -125,88 +158,180 @@ def add_tune_parser(subparsers, _, json_params):
         help="the maximum number of tuning trials to perform",
     )
     parser.add_argument(
+        "--trials-single",
+        type=int,
+        default=None,
+        help="the maximum number of tuning trials to perform per task (MS only)",
+    )
+    parser.add_argument(
         "--tuning-records",
         metavar="PATH",
         help="path to an auto-tuning log file by AutoTVM.",
     )
+    parser.add_argument(
+        "--disable-legalize",
+        action="store_true",
+        help="TODO",
+    )
     generate_transform_args(parser)
-    parser.add_argument(
-        "--enable-autoscheduler",
-        help="enable tuning the graph through the AutoScheduler tuner",
-        action="store_true",
-    )
-    parser.add_argument(
-        "--tasks",
-        default="all",
-        help="which tasks should be tuned, i.e. 0 0,2 3-5 all list",
-    )
+    if not micro:
+        parser.add_argument(
+            "--enable-autoscheduler",
+            help="enable tuning the graph through the AutoScheduler tuner",
+            action="store_true",
+        )
+        parser.add_argument(
+            "--tasks",
+            default="all",
+            help="which tasks should be tuned, i.e. 0 0,2 3-5 all list",
+        )
+        parser.add_argument(
+            "--enable-metascheduler",
+            help="enable tuning the graph through the MetaScheduler tuner",
+            action="store_true",
+        )
 
-    auto_scheduler_group = parser.add_argument_group(
-        "AutoScheduler options",
-        "AutoScheduler options, used when --enable-autoscheduler is provided",
-    )
+        auto_scheduler_group = parser.add_argument_group(
+            "AutoScheduler options",
+            "AutoScheduler options, used when --enable-autoscheduler is provided",
+        )
 
-    auto_scheduler_group.add_argument(
-        "--cache-line-bytes",
+        auto_scheduler_group.add_argument(
+            "--cache-line-bytes",
+            type=int,
+            help="the size of cache line in bytes. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--num-cores",
+            type=int,
+            help="the number of device cores. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--vector-unit-bytes",
+            type=int,
+            help="the width of vector units in bytes. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--max-shared-memory-per-block",
+            type=int,
+            help="the max shared memory per block in bytes. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--max-local-memory-per-block",
+            type=int,
+            help="the max local memory per block in bytes. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--max-threads-per-block",
+            type=int,
+            help="the max number of threads per block. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--max-vthread-extent",
+            type=int,
+            help="the max vthread extent. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--warp-size",
+            type=int,
+            help="the thread numbers of a warp. "
+            "If not specified, it will be autoset for the current machine.",
+        )
+        auto_scheduler_group.add_argument(
+            "--include-simple-tasks",
+            help="whether to extract simple tasks that do not include complicated ops",
+            action="store_true",
+        )
+        auto_scheduler_group.add_argument(
+            "--log-estimated-latency",
+            help="whether to log the estimated latency to the file after tuning a task",
+            action="store_true",
+        )
+        auto_scheduler_group.add_argument(
+            "--autoscheduler-strategy",
+            choices=["gradient", "round-robin"],
+            default="gradient",
+            help="",
+        )
+        auto_scheduler_group.add_argument(
+            "--autoscheduler-policy",
+            choices=["sketch"],
+            default="sketch",
+            type=str,
+            help="",
+        )
+        auto_scheduler_group.add_argument(
+            "--autoscheduler-model",
+            choices=["xgb", "random"],
+            default="xgb",
+            type=str,
+            help="",
+        )
+    meta_scheduler_group = parser.add_argument_group(
+        "MetaScheduler options",
+        "MetaScheduler options, used when --enable-metascheduler is provided",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-space",
+        choices=["post-order-apply"],  # union is not really useful here
+        default="post-order-apply",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-rules",
+        default="from-target",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-postprocs",
+        default="from-target",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-mutator-probs",
+        default="from-target",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-model",
+        choices=["xgb", "mlp", "random"],
+        default="xgb",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-strategy",
+        choices=["evolutionary", "replay_trace", "replay_func"],
+        default="evolutionary",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-scheduler",
+        choices=["gradient", "round-robin"],
+        default="gradient",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-module-equality",
+        choices=["structural", "ignore-ndarray", "anchor-block"],
+        default="structural",
+        help="",
+    )
+    meta_scheduler_group.add_argument(
+        "--metascheduler-dispatch",
         type=int,
-        help="the size of cache line in bytes. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--num-cores",
-        type=int,
-        help="the number of device cores. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--vector-unit-bytes",
-        type=int,
-        help="the width of vector units in bytes. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--max-shared-memory-per-block",
-        type=int,
-        help="the max shared memory per block in bytes. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--max-local-memory-per-block",
-        type=int,
-        help="the max local memory per block in bytes. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--max-threads-per-block",
-        type=int,
-        help="the max number of threads per block. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--max-vthread-extent",
-        type=int,
-        help="the max vthread extent. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--warp-size",
-        type=int,
-        help="the thread numbers of a warp. "
-        "If not specified, it will be autoset for the current machine.",
-    )
-    auto_scheduler_group.add_argument(
-        "--include-simple-tasks",
-        help="whether to extract simple tasks that do not include complicated ops",
-        action="store_true",
-    )
-    auto_scheduler_group.add_argument(
-        "--log-estimated-latency",
-        help="whether to log the estimated latency to the file after tuning a task",
-        action="store_true",
+        default=1,
+        help="TODO",
     )
     autotvm_group = parser.add_argument_group(
         "AutoTVM options",
-        "AutoTVM options, used when the AutoScheduler is not enabled",
+        "AutoTVM options, used when the AutoScheduler or MetaScheduler is not enabled",
     )
     autotvm_group.add_argument(
         "--tuner",
@@ -240,6 +365,16 @@ def add_tune_parser(subparsers, _, json_params):
         '"input_name:[dim1,dim2,...,dimn] input_name2:[dim1,dim2]"',
         type=parse_shape_string,
     )
+
+
+@register_parser
+def add_tune_parser(subparsers, _, json_params):
+    """Include parser for 'tune' subcommand"""
+
+    parser = subparsers.add_parser("tune", help="auto-tune a model")
+    parser.set_defaults(func=drive_tune)
+
+    add_tune_args(parser)
 
     for one_entry in json_params:
         parser.set_defaults(**one_entry)
@@ -289,31 +424,50 @@ def drive_tune(args):
 
     transform_args = parse_graph_transform_args(args)
 
-    tune_model(
-        tvmc_model,
-        args.target,
-        tuning_records=args.output,
-        prior_records=args.tuning_records,
-        enable_autoscheduler=args.enable_autoscheduler,
-        rpc_key=args.rpc_key,
-        hostname=rpc_hostname,
-        port=rpc_port,
-        trials=args.trials,
-        target_host=args.target_host,
-        tuner=args.tuner,
-        min_repeat_ms=args.min_repeat_ms,
-        early_stopping=args.early_stopping,
-        timeout=args.timeout,
-        repeat=args.repeat,
-        number=args.number,
-        parallel=args.parallel,
-        hardware_params=hardware_params,
-        include_simple_tasks=args.include_simple_tasks,
-        log_estimated_latency=args.log_estimated_latency,
-        additional_target_options=reconstruct_target_args(args),
-        tasks_filter=args.tasks,
-        **transform_args,
-    )
+    with OptionallyDisableLegalize(args.disable_legalize):
+        tune_model(
+            tvmc_model,
+            args.target,
+            opt_level=args.opt_level,
+            tuning_records=args.output,
+            executor=reconstruct_registry_entity(args, Executor),
+            runtime=reconstruct_registry_entity(args, Runtime),
+            prior_records=args.tuning_records,
+            enable_autoscheduler=args.enable_autoscheduler,
+            enable_metascheduler=args.enable_metascheduler,
+            rpc_key=args.rpc_key,
+            hostname=rpc_hostname,
+            port=rpc_port,
+            trials=args.trials,
+            target_host=args.target_host,
+            disabled_pass=args.disabled_pass,
+            pass_context_configs=args.pass_config,
+            tuner=args.tuner,
+            min_repeat_ms=args.min_repeat_ms,
+            early_stopping=args.early_stopping,
+            timeout=args.timeout,
+            repeat=args.repeat,
+            number=args.number,
+            parallel=args.parallel,
+            hardware_params=hardware_params,
+            include_simple_tasks=args.include_simple_tasks,
+            log_estimated_latency=args.log_estimated_latency,
+            autoscheduler_strategy=args.autoscheduler_strategy,
+            autoscheduler_policy=args.autoscheduler_policy,
+            autoscheduler_model=args.autoscheduler_model,
+            metascheduler_space=args.metascheduler_space,
+            metascheduler_rules=args.metascheduler_rules,
+            metascheduler_postprocs=args.metascheduler_postprocs,
+            metascheduler_mutator_probs=args.metascheduler_mutator_probs,
+            metascheduler_model=args.metascheduler_model,
+            metascheduler_strategy=args.metascheduler_strategy,
+            metascheduler_scheduler=args.metascheduler_scheduler,
+            metascheduler_module_equality=args.metascheduler_module_equality,
+            metascheduler_dispatch=args.metascheduler_dispatch,
+            additional_target_options=reconstruct_target_args(args),
+            tasks_filter=args.tasks,
+            **transform_args,
+        )
 
 
 def filter_tasks(
@@ -408,14 +562,21 @@ def gen_task_list(
 def tune_model(
     tvmc_model: TVMCModel,
     target: str,
+    opt_level: int = 3,
+    executor: Optional[Executor] = Executor("graph"),
+    runtime: Optional[Runtime] = Runtime("cpp"),
     tuning_records: Optional[str] = None,
     prior_records: Optional[str] = None,
     enable_autoscheduler: bool = False,
+    enable_metascheduler: bool = False,
     rpc_key: Optional[str] = None,
     hostname: Optional[str] = None,
     port: Optional[Union[int, str]] = 9090,
     trials: int = 10000,
+    trials_single: Optional[int] = None,
     target_host: Optional[str] = None,
+    disabled_pass: Optional[str] = None,
+    pass_context_configs: Optional[List[str]] = None,
     tuner: str = "xgb",
     min_repeat_ms: Optional[int] = None,
     early_stopping: Optional[int] = None,
@@ -426,6 +587,18 @@ def tune_model(
     hardware_params: Optional[HardwareParams] = None,
     include_simple_tasks: bool = False,
     log_estimated_latency: bool = False,
+    autoscheduler_strategy: Optional[str] = None,
+    autoscheduler_policy: Optional[str] = None,
+    autoscheduler_model: Optional[str] = "xgb",
+    metascheduler_space: str = "post-order-apply",
+    metascheduler_rules: str = "from-target",
+    metascheduler_postprocs: str = "from-target",
+    metascheduler_mutator_probs: str = "from-target",
+    metascheduler_model: str = "xgb",
+    metascheduler_strategy: str = "evolutionaly_search",
+    metascheduler_scheduler: str = "gradient",
+    metascheduler_module_equality: str = "structural",
+    metascheduler_dispatch: int = 1,
     additional_target_options: Optional[Dict[str, Dict[str, Any]]] = None,
     tasks_filter: str = "all",
     desired_layout: Optional[str] = None,
@@ -434,6 +607,10 @@ def tune_model(
     mixed_precision_ops: Optional[List[str]] = None,
     mixed_precision_calculation_type: Optional[str] = None,
     mixed_precision_acc_type: Optional[str] = None,
+    module_loader: Optional[Callable] = None,
+    build_func: Union[str, Callable] = "default",
+    extra_config: Optional[Dict[str, Any]] = None,
+    si_prefix: str = "G",
 ):
     """Use tuning to automatically optimize the functions in a model.
 
@@ -443,6 +620,12 @@ def tune_model(
         The model to be optimized.
     target : str
         Compilation target as plain string, inline JSON or path to a JSON file.
+    opt_level : int
+        TODO
+    executor : str
+        TODO
+    runtime : str
+        Runtime to be used for building programs, defaults to C++ runtime.
     tuning_records: str, optional
         The path to a file that tuning results will be saved to. If not specified,
         a temporary file will be used.
@@ -452,17 +635,28 @@ def tune_model(
     enable_autoscheduler : bool, optional
         When true, use autoscheduling rather than autotvm. This should produce
         faster kernels for compatible model-target pairs.
+    enable_metascheduler : bool, optional
+        When true, use metascheduling rather than autotvm. This should produce
+        faster kernels for compatible model-target pairs.
     rpc_key : str, optional
         The RPC tracker key of the target device. Required when rpc_tracker is provided.
     hostname : str, optional
         The IP address of an RPC tracker, used when benchmarking remotely.
     port : int or str, optional
         The port of the RPC tracker to connect to. Defaults to 9090.
+    disabled_pass: str, optional
+        Comma-separated list of passes which needs to be disabled
+        during compilation.
+    pass_context_configs: list[str], optional
+        List of strings containing a set of configurations to be passed to the
+        PassContext.
     trials : int, optional
         The number of schedules to try out for the entire model. Note that the default
         value is chosen as a decent average for most models, but larger models may need
         more trials to reach a good result while smaller models will converge with fewer
         trials.
+    trials_single : int, optional
+        The number of schedules to try out for the each task.
     tuner : str, optional
         The type of tuner to use when tuning with autotvm. Can be one of
         "ga", "gridsearch", "random", "xgb", "xgb_knob", "xgb_itervar", "xgb_curve",
@@ -488,6 +682,30 @@ def tune_model(
         the autoscheduler.
     log_estimated_latency : bool, optional
         If using the autoscheduler, write the estimated latency at each step of tuning to file.
+    autoscheduler_strategy: str, optional
+        TODO
+    autoscheduler_policy: str, optional
+        TODO
+    autoscheduler_model: str, optional
+        TODO
+    metascheduler_space: str
+        TODO
+    metascheduler_rules: str
+        TODO
+    metascheduler_postprocs: str
+        TODO
+    metascheduler_mutator_probs: str
+        TODO
+    metascheduler_model: str
+        TODO
+    metascheduler_strategy: str
+        TODO
+    metascheduler_scheduler: str
+        TODO
+    metascheduler_module_equality: str
+        TODO
+    metascheduler_dispatch: int
+        TODO
     additional_target_options: Optional[Dict[str, Dict[str, Any]]]
         Additional target options in a dictionary to combine with initial Target arguments
     tasks_filter : str, optional
@@ -507,12 +725,21 @@ def tune_model(
         The calculation dtype to be used while mixed precision.
     mixed_precision_acc_type: str
         The accumulation data type to be used while mixed precision.
+    module_loader : TODO, optional
+        Can be supplied to allow tuning on MicroTVM devices.
+    build_func : TODO, optional
+        Specify a custom build_funtion for the tuning process.
+    extra_config : dict, optional
+        Config which will be applied  to PassContext for task extraction and tuning.
+    si_prefix : str
+        SI prefix for FLOPS. Only used by AutoTVM.
 
     Returns
     -------
     tuning_records : str
         The path to the produced tuning log file.
     """
+    config = parse_configs(pass_context_configs)
     transform_args = parse_graph_transform_args(locals())
     target, extra_targets = target_from_cli(target, additional_target_options)
     target, target_host = Target.canon_target_and_host(target, target_host)
@@ -521,7 +748,18 @@ def tune_model(
     mod = deepcopy(tvmc_model.mod)
     params = tvmc_model.params
 
-    with tvm.transform.PassContext(opt_level=3):
+    if enable_autoscheduler and enable_metascheduler:
+        raise TVMCException(
+            "Autoscheduler and Metascheduler can not be enabled at the same time."
+        )
+    if enable_metascheduler:
+        config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
+
+    if extra_config:
+        assert isinstance(extra_config, dict)
+        config.update(extra_config)
+
+    with tvm.transform.PassContext(opt_level=opt_level, config=config, disabled_pass=disabled_pass), target:
         if tuning_records is None:
             tuning_records = tvmc_model.default_tuning_records_path()
 
@@ -537,6 +775,17 @@ def tune_model(
             min_repeat_ms = 0 if target.keys[0] == "cpu" else 1000
             logger.info("Default --min-repeat-ms for this target is %s", min_repeat_ms)
 
+        runner_args = dict(
+            number=number,
+            repeat=repeat,
+            timeout=timeout,
+            min_repeat_ms=min_repeat_ms,
+        )
+
+        if not enable_autoscheduler:
+            # TODO(PhilippvK): Update when AutoScheduler is supported by MicroTVM
+            runner_args["module_loader"] = module_loader
+
         if rpc_key:
             if hostname is None or port is None:
                 raise TVMCException(
@@ -547,35 +796,77 @@ def tune_model(
 
             logger.info("Tuning will be performed on device %s at %s:%d.", rpc_key, hostname, port)
 
-            runner_ctor = auto_scheduler.RPCRunner if enable_autoscheduler else autotvm.RPCRunner
-            runner = runner_ctor(
+            rpc_args = dict(
                 key=rpc_key,
                 host=hostname,
                 port=port,
-                number=number,
-                repeat=repeat,
-                n_parallel=parallel,
-                timeout=timeout,
-                min_repeat_ms=min_repeat_ms,
+                n_parallel=parallel,  # not supported by LocalRunner
             )
+
+
+            if enable_autoscheduler:
+                runner_ctor = auto_scheduler.RPCRunner
+            elif enable_metascheduler:
+                runner_ctor = ms.runner.RPCRunner
+            else:
+                runner_ctor = autotvm.RPCRunner
+
+            if enable_metascheduler:
+                rpc_config = ms.runner.RPCConfig(
+                    tracker_host=hostname,
+                    tracker_port=port,
+                    tracker_key=rpc_key,
+                    session_priority=1,
+                    session_timeout_sec=100,
+                )
+                evaluator_config = ms.runner.EvaluatorConfig(
+                    number=number,
+                    repeat=repeat,
+                    min_repeat_ms=min_repeat_ms,
+                    # enable_cpu_cache_flush=False,
+                )
+                runner = runner_ctor(rpc_config, evaluator_config)
+            else:
+                runner = runner_ctor(
+                    **rpc_args,
+                    number=number,
+                    repeat=repeat,
+                    timeout=timeout,
+                    min_repeat_ms=min_repeat_ms,
+                )
+
         else:
             logger.info("Starting localhost tuning.")
-            runner_ctor = (
-                auto_scheduler.LocalRPCMeasureContext
-                if enable_autoscheduler
-                else autotvm.LocalRunner
-            )
-            local_server = runner_ctor(
-                number=number,
-                repeat=repeat,
-                timeout=timeout,
-                min_repeat_ms=min_repeat_ms,
-            )
+            if enable_autoscheduler:
+                runner_ctor = auto_scheduler.LocalRPCMeasureContext
+            elif enable_metascheduler:
+                runner_ctor = ms.runner.LocalRunner
+            else:
+                runner_ctor = autotvm.LocalRunner
+
+            if enable_metascheduler:
+                evaluator_config = ms.runner.EvaluatorConfig(
+                    number=number,
+                    repeat=repeat,
+                    min_repeat_ms=min_repeat_ms,
+                    # enable_cpu_cache_flush=False,
+                )
+                local_server = runner_ctor(timeout_sec=timeout, evaluator_config=evaluator_config
+                )
+            else:
+                local_server = runner_ctor(
+                    number=number,
+                    repeat=repeat,
+                    timeout=timeout,
+                    min_repeat_ms=min_repeat_ms,
+                )
 
             # For autoscheduling on some devices, we need to maintain a
             # LocalRPCMeasureContext object.
             if enable_autoscheduler:
                 runner = local_server.runner
+            elif enable_metascheduler:
+                runner = local_server
             else:
                 runner = local_server
 
@@ -587,6 +878,31 @@ def tune_model(
                 transform_args=transform_args,
                 hardware_params=hardware_params,
                 include_simple_tasks=include_simple_tasks,
+                extra_config=build_option,
+            )
+        elif enable_metascheduler:
+            tasks = metascheduler_get_tuning_tasks(
+                mod=mod,
+                params=params,
+                target=target,
+                transform_args=transform_args,
+                executor=executor,
+                runtime=runtime,
+                opt_level=opt_level,
+                module_equality=module_equality,
+            )
+            if prior_records:
+                prior_workloads_path = f"{prior_records}_workload.json"
+                prior_records_path = f"{prior_records}_tuning_record.json"
+                database = ms.database.JSONDatabase(path_workload=prior_workloads_path, path_tuning_record=prior_records_path)
+            else:
+                database = "json"
+            builder = ms.builder.LocalBuilder(
+                max_workers = None,
+                timeout_sec = timeout,
+                f_build = None,
+                f_export = None,
+                initializer = None
             )
         else:
             tasks = autotvm_get_tuning_tasks(
@@ -598,6 +914,8 @@ def tune_model(
 
         # Filter extracted tasks by provided user expression
         if tasks_filter:
+            # if enable_metascheduler:
+            #     raise NotImplementedError
             tasks, do_list = filter_tasks(tasks, tasks_filter)
             if do_list:
                 print(gen_task_list(tasks, enable_autoscheduler))
@@ -609,6 +927,7 @@ def tune_model(
             logger.info("Selected %s tasks for tuning.", len(tasks))
 
         if enable_autoscheduler:
+            assert trials_single is None, "--trials-single is only supported by MS"
             # Create the autoscheduler tuning options
             tuning_options = auto_scheduler.TuningOptions(
                 num_measure_trials=trials,
@@ -620,21 +939,81 @@ def tune_model(
             logger.info("Autoscheduling with configuration: %s", tuning_options)
 
             # Schedule the tasks (i.e., produce a schedule for each task)
-            schedule_tasks(tasks, weights, tuning_options, prior_records, log_estimated_latency)
+            schedule_tasks(
+                tasks,
+                weights,
+                tuning_options,
+                prior_records,
+                log_estimated_latency,
+                strategy=autoscheduler_strategy,
+                policy=autoscheduler_policy,
+                model_type=autoscheduler_model,
+            )
+        elif enable_metascheduler:
+            tuning_options = {
+                "trials": trials,
+                "max_trials_per_task": trials_single,
+                "num_trials_per_iter": max(parallel, 5),
+                "space": metascheduler_space,
+                "strategy": metascheduler_strategy,
+                "builder": builder,
+                "runner": runner,
+                "cost_model": metascheduler_model,
+                "scheduler": metascheduler_scheduler,
+                "rules": metascheduler_rules,
+                "postprocs": metascheduler_postprocs,
+                "probs": metascheduler_mutator_probs,
+                "module_equality": metascheduler_module_equality,
+            }
+            logger.info("Metascheduling with configuration: %s", tuning_options)
+            with tempfile.TemporaryDirectory() as work_dir:
+                if prior_records:
+                    # Copy prior records to work_dir
+                    prior_workloads_path = f"{prior_records}_workload.json"
+                    prior_records_path = f"{prior_records}_tuning_record.json"
+                    database_workload_path = str(Path(work_dir) / "database_workload.json")
+                    database_records_path = str(Path(work_dir) / "database_tuning_record.json")
+                    shutil.copyfile(prior_workloads_path, database_workload_path)
+                    shutil.copyfile(prior_records_path, database_records_path)
+                    database = ms.database.JSONDatabase(
+                        path_workload=database_workload_path, path_tuning_record=database_records_path
+                    )
+                else:
+                    database = "json"
+                database_ = schedule_tasks_ms(
+                    tasks,
+                    work_dir,
+                    database=database,
+                    **tuning_options,
+                )
+                # Copy new records to desired destination
+                workloads_path = f"{tuning_records}_workload.json"
+                records_path = f"{tuning_records}_tuning_record.json"
+                logs_path = Path(records_path).parent / "logs"
+                shutil.copyfile(database_.path_tuning_record, records_path)
+                shutil.copyfile(database_.path_workload, workloads_path)
+                shutil.copytree(Path(work_dir) / "logs", logs_path)
         else:
+            assert trials_single is None, "--trials-single is only supported by MS"
             # In autotvm, trials is specified per task. We can convert the per-model input
             # provided to per-task trials by dividing by the number of tasks.
             trials = int(max(1, trials / max(len(tasks), 1)))
             logger.info("Autotuning with %d trials per task.", trials)
 
+            builder = autotvm.LocalBuilder(
+                n_parallel=max(parallel, 5),
+                do_fork=True,
+                build_func=build_func,
+                runtime=runtime,
+            )
+
             tuning_options = {
                 "tuner": tuner,
                 "trials": trials,
                 "early_stopping": early_stopping,
-                "measure_option": autotvm.measure_option(
-                    builder=autotvm.LocalBuilder(build_func="default"), runner=runner
-                ),
+                "measure_option": autotvm.measure_option(builder=builder, runner=runner),
                 "tuning_records": prior_records,
+                "si_prefix": si_prefix,
             }
             logger.info("Autotuning with configuration: %s", tuning_options)
 
@@ -664,6 +1043,8 @@ def autotvm_get_tuning_tasks(
         The compilation target for the host.
     transform_args: dict, optional
         Graph transformation arguments that are applied to the relay module.
+    extra_config : TODO, optional
+        TODO
 
     Returns
     -------
@@ -672,13 +1053,15 @@ def autotvm_get_tuning_tasks(
     """
     target, target_host = Target.canon_target_and_host(target, target_host)
 
-    mod = apply_graph_transforms(mod, transform_args)
+    with ms.relay_integration._autotvm_silencer():
 
-    tasks = autotvm.task.extract_from_program(
-        mod["main"],
-        target=target,
-        params=params,
-    )
+        mod = apply_graph_transforms(mod, transform_args)
+
+        tasks = autotvm.task.extract_from_program(
+            mod["main"],
+            target=target,
+            params=params,
+        )
 
     return tasks
 
@@ -732,12 +1115,64 @@ def autoscheduler_get_tuning_tasks(
     return tasks, task_weights
 
 
+def metascheduler_get_tuning_tasks(
+    mod: tvm.IRModule,
+    params: Optional[Dict[str, tvm.nd.NDArray]],
+    target: Union[Target, str],
+    target_host: Optional[str] = None,
+    transform_args: Optional[Dict[str, Any]] = None,
+    executor: Optional[Executor] = Executor("graph"),
+    runtime: Optional[Runtime] = Runtime("cpp"),
+    module_equality: str = "structural",
+    opt_level: int = 3,
+):
+    """Get the autoscheduler tuning tasks for a given relay module.
+
+    Parameters
+    ----------
+    mod : tvm.IRModule
+        The relay module from which to extract tuning tasks.
+    params : dict
+        The params for the relay module.
+    target : tvm.target.Target
+        The compilation target.
+    target_host : str, optional
+        The compilation target for the host.
+    transform_args: dict, optional
+        Graph transformation arguments that are applied to the relay module.
+
+    Returns
+    -------
+    tasks : List[ms.ExtractedTask]
+        list of tasks to be tuned
+    """
+    target, target_host = Target.canon_target_and_host(target, target_host)
+
+    mod = apply_graph_transforms(mod, transform_args)
+
+    # Extract the tasks
+    tasks = ms.relay_integration.extract_tasks(
+        mod["main"],
+        target,
+        params,
+        opt_level=opt_level,
+        executor=executor,
+        runtime=runtime,
+        module_equality=module_equality,
+    )
+
+    return tasks
+
+
 def schedule_tasks(
     tasks: List[auto_scheduler.SearchTask],
     task_weights: List[float],
     tuning_options: auto_scheduler.TuningOptions,
     prior_records: Optional[str] = None,
     log_estimated_latency: bool = False,
+    strategy: str = "gradient",
+    policy: str = "sketch",
+    model_type: str = "xgb",
 ):
     """Generate the schedules for the different tasks (i.e., subgraphs) contained in the module.
     Store the schedules in a json file that will be used later by the compiler.
@@ -754,6 +1189,10 @@ def schedule_tasks(
         The json file used to preload the autoscheduler
     log_estimated_latency : bool, optional
         If true, writes the estimated runtime of the model during each step of tuning to file.
+    strategy : TODO
+        TODO
+    policy : TODO
+        TODO
     """
     if not log_estimated_latency:
         callbacks = [auto_scheduler.task_scheduler.PrintTableInfo()]
@@ -765,11 +1204,100 @@ def schedule_tasks(
 
     # Create the scheduler
     tuner = auto_scheduler.TaskScheduler(
-        tasks, task_weights, load_log_file=prior_records, callbacks=callbacks
+        tasks, task_weights, load_log_file=prior_records, callbacks=callbacks, strategy=strategy
     )
 
     # Tune the tasks
-    tuner.tune(tuning_options)
+    search_policy = search_policy if policy == "default" else f"{policy}.{model_type}"
+    tuner.tune(
+        tuning_options,
+        search_policy=search_policy,
+    )
+
+
+def schedule_tasks_ms(
+    tasks: List[ms.ExtractedTask],
+    work_dir: str,
+    trials: int,
+    max_trials_per_task: Optional[int] = None,
+    num_trials_per_iter: int = 64,
+    space: ms.SpaceGenerator.SpaceGeneratorType = "post-order-apply",
+    strategy: ms.SearchStrategy.SearchStrategyType = "evolutionary",
+    database="json",  # TODO
+    builder="local",  # TODO
+    runner="local",  # TODO
+    cost_model="xgb",
+    scheduler="gradient",
+    rules="from-target",
+    postprocs="from-target",
+    probs="from-target",
+    module_equality="structural",
+    executor: Optional[Executor] = Executor("graph"),
+    runtime: Optional[Runtime] = Runtime("cpp"),
+):
+    """TODO
+
+    Parameters
+    ----------
+    tasks : list
+        A list of meta_schedule.ExtractedTask to tune.
+    trials : int
+        The number of schedules to try out for the entire model.
+    max_trials_per_task : int
+        The number of schedules to try for each task.
+    num_trials_per_iter : int
+        How many trials to submit in parallel.
+    work_dir : TODO
+        TODO
+    space ; TODO
+        TODO
+    strategy : TODO
+        TODO
+    database : TODO
+        TODO
+    cost_model : TODO
+    rules : TODO
+    postprocs : TODO
+    probs : TODO
+    TODO
+    """
+
+    # space = "post-order-apply"  # TODO
+    # strategy = "evolutionary"  # TODO
+    callbacks = "default"  # TODO
+    scheduler = "gradient"  # TODO
+
+    # rules = "from-target"
+    # postprocs = "from-target"
+    # probs = "from_target"
+
+    space = ms.space_generator.SpaceGenerator.create(space, sch_rules=rules, postprocs=postprocs, mutator_probs=probs)
+
+    with ms.relay_integration._autotvm_silencer():
+        tasks, task_weights = ms.relay_integration.extracted_tasks_to_tune_contexts(
+            tasks,
+            work_dir,
+            space=space,
+            strategy=strategy,
+            num_tuning_cores="logical",  # TODO: expose
+        )
+
+        database = ms.tune.tune_tasks(
+            tasks=tasks,
+            task_weights=task_weights,
+            work_dir=work_dir,
+            max_trials_global=trials,
+            max_trials_per_task=max_trials_per_task,
+            num_trials_per_iter=num_trials_per_iter,
+            builder=builder,
+            runner=runner,
+            database=database,
+            cost_model=cost_model,
+            measure_callbacks=callbacks,
+            task_scheduler=scheduler,
+            module_equality=module_equality,
+        )
+    return database
 
 
 def tune_tasks(
@@ -780,6 +1308,7 @@ def tune_tasks(
     trials: int,
     early_stopping: Optional[int] = None,
     tuning_records: Optional[str] = None,
+    si_prefix: str = "G",
 ):
     """Tune a list of tasks and output the history to a log file.
 
@@ -801,6 +1330,8 @@ def tune_tasks(
     tuning_records: str, optional
         Path to the file produced by the tuning, to be used during
         tuning.
+    si_prefix : str
+        SI prefix for FLOPS.
     """
     if not tasks:
         logger.warning("there were no tasks found to be tuned")
@@ -810,7 +1341,7 @@ def tune_tasks(
         early_stopping = trials
 
     for i, tsk in enumerate(tasks):
-        prefix = "[Task %2d/%2d] " % (i + 1, len(tasks))
+        prefix = "\n[Task %2d/%2d] " % (i + 1, len(tasks))
 
         # Create a tuner
         if tuner == "xgb":
@@ -858,7 +1389,8 @@ def tune_tasks(
             early_stopping=early_stopping,
             measure_option=measure_option,
             callbacks=[
-                autotvm.callback.progress_bar(min(trials, len(tsk.config_space)), prefix=prefix),
+                autotvm.callback.progress_bar(min(trials, len(tsk.config_space)), prefix=prefix, si_prefix=si_prefix),
                 autotvm.callback.log_to_file(log_file),
             ],
+            si_prefix=si_prefix,
         )

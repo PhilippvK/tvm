@@ -15,6 +15,41 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=unused-argument
+import tempfile
+
+# import tarfile
+import subprocess
+
+from anytree import Node
+from anytree import RenderTree
+
+
+class Context:
+    def __init__(self) -> None:
+        self.nodes = [Node("Tree", start=-1, stop=-1, handle=None, global_vars=[])]
+        self.parent_stack = [0]
+        self.layer = 0
+
+    @property
+    def parent(self):
+        return self.nodes[self.parent_stack[-1]]
+
+    @property
+    def tree(self):
+        return self.nodes[0]
+
+    def push(self, node):
+        self.layer += 1
+        self.parent_stack.append(len(self.nodes))
+        self.nodes.append(node)
+
+    def pop(self):
+        self.layer -= 1
+        return self.parent_stack.pop()
+
+
+context = Context()
+
 """
 Provides support to compile networks both AOT and JIT.
 """
@@ -31,12 +66,14 @@ import tvm
 from tvm import autotvm, auto_scheduler
 from tvm import relay
 from tvm.driver.tvmc.registry import generate_registry_args, reconstruct_registry_entity
-from tvm.ir.instrument import PassInstrument, PassTimingInstrument, PassPrintingInstrument
+from tvm.ir.instrument import PassInstrument, PassTimingInstrument, PassPrintingInstrument, pass_instrument
 from tvm.ir.memory_pools import WorkspaceMemoryPools
 from tvm.target import Target
 from tvm.relay.backend import Executor, Runtime
 from tvm.relay.analysis.operations_distribution import analyze_operations_distribution
 from tvm.relay.transform.suffixes import tag_suffixes
+from tvm import meta_schedule as ms
+from tvm.meta_schedule.database.db_utils import load_ms_db_wrapper
 
 from . import composite_target, frontends, TVMCException
 from .model import TVMCModel, TVMCPackage
@@ -122,6 +159,24 @@ def add_compile_parser(subparsers, _, json_params):
         help="path to an auto-tuning log file by AutoTVM. If not presented, "
         "the fallback/tophub configs will be used.",
     )
+    parser.add_argument(
+        "--ms-db",
+        metavar="PATH",
+        default="",
+        help="TODO",
+    )
+    parser.add_argument(
+        "--metascheduler-module-equality",
+        choices=["structural", "ignore-ndarray", "anchor-block"],
+        default="structural",
+        help="TODO",
+    )
+    parser.add_argument(
+        "--metascheduler-dispatch",
+        type=int,
+        default=1,
+        help="TODO",
+    )
     generate_registry_args(parser, Executor, "graph")
     generate_registry_args(parser, Runtime, "cpp")
 
@@ -158,6 +213,21 @@ def add_compile_parser(subparsers, _, json_params):
         help="The output module name. Defaults to 'default'.",
     )
     parser.add_argument(
+        "--disable-legalize",
+        action="store_true",
+        help="TODO",
+    )
+    parser.add_argument(
+        "--print-pass-tree",
+        action="store_true",
+        help="TODO",
+    )
+    parser.add_argument(
+        "--dump-pass-diff",
+        action="store_true",
+        help="TODO",
+    )
+    parser.add_argument(
         "--print-pass-times",
         action="store_true",
         help="print compilation time per pass",
@@ -178,6 +248,73 @@ def add_compile_parser(subparsers, _, json_params):
         parser.set_defaults(**one_entry)
 
     generate_workspace_pools_args(parser)
+
+
+from contextlib import contextmanager, nullcontext
+
+
+@contextmanager
+def OptionallyDisableLegalize(disable_legalize):
+    if not disable_legalize:
+        yield nullcontext()
+        return
+    from tvm.relay.testing.temp_op_attr import TempOpAttr
+
+    def do_not_legalize(attrs, inputs, types):
+        return None
+
+    with TempOpAttr("qnn.dense", "FTVMQnnLegalize", do_not_legalize) as denseCtx:
+        with TempOpAttr("qnn.conv2d", "FTVMQnnLegalize", do_not_legalize) as convCtx:
+            yield (denseCtx, convCtx)
+
+
+@pass_instrument
+class PassTreeInstrument:
+    def __init__(self):
+        self.dumps = {}
+        self.count_before = {}
+        self.count_after = {}
+        self.count_total = 0
+
+    def run_before_pass(self, mod, info):
+        handle = mod.handle
+        g = dict(mod.global_var_map_)
+        g_ = list(g.keys())
+        if info.name in self.count_before:
+            self.count_before[info.name] += 1
+        else:
+            self.count_before[info.name] = 1
+        self.count_total += 1
+        s = str(mod)
+        key = f"pass_{self.count_total-1}_{info.name}_x"
+        assert key not in self.dumps
+        self.dumps[key] = s
+        context.push(
+            Node(info.name, parent=context.parent, key=key, start=self.count_total - 1, handle=handle, global_vars=g_)
+        )
+
+    def run_after_pass(self, mod, info):
+        if info.name in self.count_after:
+            self.count_after[info.name] += 1
+        else:
+            self.count_after[info.name] = 1
+        self.count_total += 1
+        s = str(mod)
+        key = f"pass_{self.count_total-1}_{info.name}_y"
+        key_ = context.parent.key
+        context.parent.stop = self.count_total - 1
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            tmpdirname = Path(tmpdirname)
+            with open(tmpdirname / key_, "w") as f:
+                f.write(self.dumps[key_])
+            with open(tmpdirname / key, "w") as f:
+                f.write(s)
+            args = ["git", "diff", "--no-index", key_, key]
+            out = subprocess.run(args, check=False, stdout=subprocess.PIPE, cwd=tmpdirname).stdout
+            self.dumps[key + ".diff"] = out.decode("utf-8")
+        assert key not in self.dumps
+        self.dumps[key] = s
+        context.pop()
 
 
 def drive_compile(args):
@@ -210,32 +347,38 @@ def drive_compile(args):
     workspace_pools_target, extra_targets = target_from_cli(args.target, additional_targets)
     transform_args = parse_graph_transform_args(args)
 
-    compile_model(
-        tvmc_model,
-        args.target,
-        opt_level=args.opt_level,
-        executor=reconstruct_registry_entity(args, Executor),
-        runtime=reconstruct_registry_entity(args, Runtime),
-        tuning_records=args.tuning_records,
-        package_path=args.output,
-        cross=args.cross_compiler,
-        cross_options=args.cross_compiler_options,
-        output_format=args.output_format,
-        dump_code=dump_code,
-        dump_offloads=dump_offloads,
-        target_host=None,
-        disabled_pass=args.disabled_pass,
-        pass_context_configs=args.pass_config,
-        mod_name=args.module_name,
-        additional_target_options=additional_targets,
-        workspace_pools=(
-            workspace_pools_recombobulate(args, [workspace_pools_target], extra_targets)
-        ),
-        print_pass_times=args.print_pass_times,
-        print_ir_before=args.print_ir_before,
-        print_ir_after=args.print_ir_after,
-        **transform_args,
-    )
+    with OptionallyDisableLegalize(args.disable_legalize):
+        compile_model(
+            tvmc_model,
+            args.target,
+            opt_level=args.opt_level,
+            executor=reconstruct_registry_entity(args, Executor),
+            runtime=reconstruct_registry_entity(args, Runtime),
+            tuning_records=args.tuning_records,
+            ms_db=args.ms_db,
+            package_path=args.output,
+            cross=args.cross_compiler,
+            cross_options=args.cross_compiler_options,
+            output_format=args.output_format,
+            dump_code=dump_code,
+            dump_offloads=dump_offloads,
+            target_host=None,
+            disabled_pass=args.disabled_pass,
+            pass_context_configs=args.pass_config,
+            mod_name=args.module_name,
+            additional_target_options=additional_targets,
+            workspace_pools=(
+                workspace_pools_recombobulate(args, [workspace_pools_target], extra_targets)
+            ),
+            print_pass_tree=args.print_pass_tree,
+            dump_pass_diff=args.dump_pass_diff,
+            print_pass_times=args.print_pass_times,
+            print_ir_before=args.print_ir_before,
+            print_ir_after=args.print_ir_after,
+            metascheduler_module_equality=args.metascheduler_module_equality,
+            metascheduler_dispatch=args.metascheduler_dispatch,
+            **transform_args,
+        )
 
     return 0
 
@@ -247,6 +390,7 @@ def compile_model(
     executor: Optional[Executor] = Executor("graph"),
     runtime: Optional[Runtime] = Runtime("cpp"),
     tuning_records: Optional[str] = None,
+    ms_db: Optional[str] = None,
     package_path: Optional[str] = None,
     cross: Optional[Union[str, Callable]] = None,
     cross_options: Optional[str] = None,
@@ -260,6 +404,8 @@ def compile_model(
     use_vm: bool = False,
     mod_name: Optional[str] = "default",
     workspace_pools: Optional[WorkspaceMemoryPools] = None,
+    print_pass_tree: bool = False,
+    dump_pass_diff: bool = False,
     print_pass_times: bool = False,
     print_ir_before: Optional[List[str]] = None,
     print_ir_after: Optional[List[str]] = None,
@@ -270,6 +416,8 @@ def compile_model(
     mixed_precision_ops: Optional[List[str]] = None,
     mixed_precision_calculation_type: Optional[str] = None,
     mixed_precision_acc_type: Optional[str] = None,
+    metascheduler_module_equality: str = "structural",
+    metascheduler_dispatch: int = 1,
 ):
     """Compile a model from a supported framework into a TVM module.
 
@@ -289,6 +437,8 @@ def compile_model(
     tuning_records : str
         A path to tuning records produced using tvmc.tune. When provided,
         compilation will use more optimized kernels leading to better results.
+    ms_db : str
+        TODO.
     package_path : str, optional
         The path to export the compiled model to. If not provided it will
         be saved in a temporary directory.
@@ -324,6 +474,10 @@ def compile_model(
     workspace_pools: WorkspaceMemoryPools, optional
         Specification of WorkspacePoolInfo objects to be used as workspace memory in the
         compilation.
+    print_pass_tree: bool
+        TODO
+    dump_pass_diff: bool
+        TODO
     print_pass_times: bool
         To enable printing a breakdown of compilation times by pass. Disabled by default.
     print_ir_before: list[str], optional
@@ -347,6 +501,10 @@ def compile_model(
         The calculation dtype to be used while mixed precision. Set to "float16" by default.
     mixed_precision_acc_type: str
         The accumulation data type to be used while mixed precision. Set to "float16" by default.
+    metascheduler_module_equality: str
+        TODO
+    metascheduler_dispatch: int
+        TODO
 
     Returns
     -------
@@ -363,8 +521,8 @@ def compile_model(
     dumps = {}
 
     config = parse_configs(pass_context_configs)
-    if "tir" in dump_code:
-        config, dumps = add_tir_to_dumps(config, dumps)
+    if any(f"tir{i}" in dump_code for i in range(4)) or "tir" in dump_code:
+        config, dumps = add_tir_to_dumps(config, dumps, dump_code)
 
     initial_relay = None
     if dump_offloads != "":
@@ -385,6 +543,10 @@ def compile_model(
         if codegen["config_key"] is not None:
             config[codegen["config_key"]] = codegen_from_cli["opts"]
 
+    if print_pass_tree or dump_pass_diff:
+        pass_tree_inst = PassTreeInstrument()
+        instruments = [pass_tree_inst] if instruments is None else [pass_tree_inst] + instruments
+
     if print_pass_times:
         timing_inst = PassTimingInstrument()
         instruments = [timing_inst] if instruments is None else [timing_inst] + instruments
@@ -395,6 +557,11 @@ def compile_model(
         )
         instruments = [print_ir_instr] if instruments is None else [print_ir_instr] + instruments
 
+    if ms_db is None or len(ms_db) == 0:
+        ms_db = ms.database.MemoryDatabase()
+    else:
+        config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
+        ms_db = load_ms_db_wrapper(ms_db)
     with tvm.transform.PassContext(
         opt_level=opt_level,
         config=config,
@@ -403,6 +570,7 @@ def compile_model(
     ):
         transform_args = parse_graph_transform_args(locals())
         mod = apply_graph_transforms(mod, transform_args)
+        mod = tvm.relay.transform.InferType()(mod)
 
         for partition_function, opts in zip(partition_functions, partition_opts):
             mod = partition_function(mod, params, mod_name=mod_name, **opts)
@@ -449,46 +617,79 @@ def compile_model(
                     )
         else:
             logger.debug("building relay graph (no tuning records provided)")
-            graph_module = build(
-                mod,
-                tvm_target=tvm_target,
-                executor=executor,
-                runtime=runtime,
-                params=params,
-                use_vm=use_vm,
-                mod_name=mod_name,
-                workspace_pools=workspace_pools,
-            )
+            assert ms_db is not None
+            with ms_db:
+                graph_module = build(
+                    mod,
+                    tvm_target=tvm_target,
+                    executor=executor,
+                    runtime=runtime,
+                    params=params,
+                    use_vm=use_vm,
+                    mod_name=mod_name,
+                    workspace_pools=workspace_pools,
+                )
+    dso_modules = graph_module.get_lib()._collect_dso_modules()
 
-        # Generate output dump files with sources
-        for source_type in dump_code:
-            if source_type == "relay":
-                dumps[source_type] = str(mod)
-            elif source_type == "tir":
-                dumps[source_type] = "\n".join(dumps[source_type])
-            else:
-                lib = graph_module.lib if use_vm else graph_module.get_lib()
-                # TODO lib.get_source call have inconsistent behavior for unsupported
-                #      formats (@leandron).
-                dumps[source_type] = lib.get_source(source_type)
-                for smod in lib.imported_modules:
-                    dumps[smod.type_key] = smod.get_source()
+    # Generate output dump files with sources
+    for source_type in dump_code:
+        if source_type == "relay0":
+            dumps[source_type] = str(initial_relay)
+        elif source_type == "relay":
+            dumps[source_type] = str(mod)
+        elif "tir" in source_type:
+            dumps[source_type] = "\n".join(dumps[source_type])
+        elif source_type == "dso":
+            dso_modules = graph_module.get_lib()._collect_dso_modules()
+            for i, dso in enumerate(dso_modules):
+                dso_src = dso.get_source()
+                dumps[f"dso{i}"] = dso_src
+        else:
+            lib = graph_module.lib if use_vm else graph_module.get_lib()
+            # TODO lib.get_source call have inconsistent behavior for unsupported
+            #      formats (@leandron).
+            dumps[source_type] = lib.get_source(source_type)
+            for smod in lib.imported_modules:
+                dumps[smod.type_key] = smod.get_source()
 
-        # Create a new tvmc model package object from the graph definition.
-        package_path = tvmc_model.export_package(
-            graph_module, package_path, cross, cross_options, output_format
-        )
+    if dump_pass_diff:
+        new_dumps = instruments[0].dumps
+        dumps.update(new_dumps)
 
-        # Write dumps to file.
-        if dumps:
-            save_dumps(package_path, dumps)
+    # Write dumps to file.
+    if dumps:
+        save_dumps(str(package_path), dumps)
 
-        # Print compilation times per pass
-        if print_pass_times:
-            print("Compilation time breakdown by pass:")
-            print(timing_inst.render())
+    if print_pass_tree:
+        print("============================")
+        text = ""
+        for pre, fill, node in RenderTree(context.tree):
+            gvars = ",".join(node.global_vars)
+            LIMIT = 40
+            gvars = gvars.replace("tvmgen_default_", "")
+            if len(gvars) > LIMIT:
+                gvars = gvars[: LIMIT - 3] + "..."
+            if len(node.global_vars) > 0:
+                gvars = gvars + f" (#={len(node.global_vars)})"
+            print("%s%s [%d..%d] %s" % (pre, node.name, node.start, node.stop, gvars))
+        print("============================")
 
-        return TVMCPackage(package_path)
+
+    # Write dumps to file.
+    if dumps:
+        save_dumps(str(package_path), dumps)
+
+    # Create a new tvmc model package object from the graph definition.
+    package_path = tvmc_model.export_package(
+        graph_module, package_path, cross, cross_options, output_format
+    )
+
+    # Print compilation times per pass
+    if print_pass_times:
+        print("Compilation time breakdown by pass:")
+        print(timing_inst.render())
+
+    return TVMCPackage(package_path)
 
 
 def build(
@@ -538,21 +739,40 @@ def build(
     )
 
 
-def add_tir_to_dumps(config, dumps):
+
+def add_tir_to_dumps(config, dumps, dump_code):
     """
     Creates a debug pass that dumps TIR functions as a list of strings.
     """
-    key = "tir"
-    phase = 3  # final TIR phase before codegen
-    dumps[key] = []
+    def get_dump_tir_pass(phase):
+        if phase is None:
+            key = "tir"
+            phase = 3
+        else:
+            key = "tir" + str(phase)
 
-    @tvm.tir.transform.prim_func_pass(opt_level=0)
-    def _dump_tir_pass(tir_func, _, __):
-        dumps[key].append(str(tir_func))
-        return tir_func
+        @tvm.tir.transform.prim_func_pass(opt_level=0)
+        def _dump_tir_pass(tir_func, _, __):
+            nonlocal key
+            if key in dumps:
+                dumps[key].append(str(tir_func))
+            else:
+                dumps[key] = [str(tir_func)]
+            return tir_func
+
+        return [phase, _dump_tir_pass]
 
     tir_lower_passes = config.get("tir.add_lower_pass", [])
-    tir_lower_passes.append((phase, _dump_tir_pass))
+    if "tir0" in dump_code:
+        tir_lower_passes.append(get_dump_tir_pass(0))
+    if "tir1" in dump_code:
+        tir_lower_passes.append(get_dump_tir_pass(1))
+    if "tir2" in dump_code:
+        tir_lower_passes.append(get_dump_tir_pass(2))
+    if "tir3" in dump_code:
+        tir_lower_passes.append(get_dump_tir_pass(3))
+    if "tir" in dump_code:
+        tir_lower_passes.append(get_dump_tir_pass(None))
     config["tir.add_lower_pass"] = tir_lower_passes
 
     return config, dumps
@@ -574,7 +794,7 @@ def save_dumps(module_name: str, dumps: Dict[str, str], dump_root: str = "."):
     """
 
     for dump_format in dumps:
-        dump_name = module_name + "." + dump_format
+        dump_name = str(module_name) + "." + dump_format
         with open(Path(dump_root, dump_name), "w") as f:
             f.write(dumps[dump_format])
 

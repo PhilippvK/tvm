@@ -53,6 +53,18 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
+#if TVM_LLVM_VERSION >= 190
+#include <llvm/TargetParser/RISCVISAInfo.h>
+#else
+#if TVM_LLVM_VERSION >= 140
+#include <llvm/Support/RISCVISAInfo.h>
+#endif
+#endif
+#if TVM_LLVM_VERSION >= 160
+#include <llvm/TargetParser/RISCVTargetParser.h>
+#else
+#include <llvm/Support/TargetParser.h>
+#endif
 #include <tvm/runtime/container/array.h>
 #include <tvm/runtime/container/map.h>
 #include <tvm/runtime/container/optional.h>
@@ -232,7 +244,8 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
   }
 
   if (const auto& v = Downcast<Optional<Array<String>>>(target.Get("cl-opt"))) {
-    llvm::StringMap<llvm::cl::Option*>& options = llvm::cl::getRegisteredOptions();
+    // llvm::StringMap<llvm::cl::Option*>& options = llvm::cl::getRegisteredOptions();
+    auto& options = llvm::cl::getRegisteredOptions();
     bool parse_error = false;
     for (const String& s : v.value()) {
       Option opt = ParseOptionString(s);
@@ -240,7 +253,11 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
         parse_error = true;
         continue;
       }
+#if TVM_LLVM_VERSION >= 220
+      if (options.find(opt.name) != options.end()) {
+#else
       if (options.count(opt.name)) {
+#endif
         llvm_options_.push_back(opt);
       } else {
         // Flag an error, but don't abort. LLVM flags may change, and this would
@@ -273,10 +290,52 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
     }
   }
 
-  // RISCV code model
+  // TVM & LLVM vector width options
+  if (const auto& w = Downcast<Optional<Integer>>(target.Get("vector-width"))) {
+    vector_width_ = w.value()->value;
+    if ((vector_width_ <= 0) || (vector_width_ > 65536)) {
+      LOG(FATAL) << "Invalid -vector-width value: " << vector_width_;
+    }
+  }
+
+  // RISCV code model & vlen
   auto arch = llvm::Triple(triple_).getArch();
   if (arch == llvm::Triple::riscv32 || arch == llvm::Triple::riscv64) {
+    // code model
     code_model_ = llvm::CodeModel::Medium;
+#if TVM_LLVM_VERSION >= 140
+    // VLEN inference
+    int min_vlen = 0;
+    for (const auto& attr : attrs_) {
+      if (attr.rfind("+zvl") == 0) {
+          size_t end_pos = attr.find("b");
+          auto min_vlen_str = attr.substr(4, end_pos - 4);
+          int min_vlen_ = std::stoi(min_vlen_str);
+          if (min_vlen_ > min_vlen) min_vlen = min_vlen_;
+      }
+    }
+    if (min_vlen > 0 && (vector_width_ == 0)) vector_width_ = min_vlen;
+    const auto* mci = GetOrCreateTargetMachine(false)->getMCSubtargetInfo();
+    const auto cpu_name = mci->getCPU();
+    const auto m_arch = llvm::RISCV::getMArchFromMcpu(cpu_name);
+    auto ISAInfo =
+        llvm::RISCVISAInfo::parseArchString(m_arch, /*EnableExperimentalExtensions=*/true);
+    // infer VLEN from LLVM or via options
+    if (!llvm::errorToBool(ISAInfo.takeError()) && (vector_width_ == 0)) {
+      vector_width_ = (*ISAInfo)->getMinVLen();
+    }
+#endif
+    if (vector_width_ > 0) {
+      // push cl-opt to LLVM
+      llvm_options_.push_back(
+          ParseOptionString("-riscv-v-vector-bits-min:int=" + std::to_string(vector_width_)));
+      llvm_options_.push_back(
+          ParseOptionString("-riscv-v-vector-bits-max:int=" + std::to_string(vector_width_)));
+    } else {
+      // fallback default (codegen will warn)
+      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-min:int=256"));
+      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-max:int=256"));
+    }
   }
 
   // Target options
@@ -286,7 +345,9 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
   // In clang, these are fed from LangOpts which describe language specific features
   // TODO(AndrewZhaoLuo): figure out how these relate to fast math flags
   target_options_.AllowFPOpFusion = llvm::FPOpFusion::Fast;
+#if TVM_LLVM_VERSION < 220
   target_options_.UnsafeFPMath = false;
+#endif
   target_options_.NoInfsFPMath = false;
   target_options_.NoNaNsFPMath = true;
   target_options_.FloatABIType = float_abi;
@@ -382,9 +443,16 @@ LLVMTargetInfo::~LLVMTargetInfo() = default;
 static const llvm::Target* CreateLLVMTargetInstance(const std::string triple,
                                                     const bool allow_missing = true) {
   std::string error;
+#if TVM_LLVM_VERSION >= 220
+  llvm::Triple triple_obj(triple);
+#endif
   // create LLVM instance
   // required mimimum: llvm::InitializeAllTargets()
+#if TVM_LLVM_VERSION >= 220
+  const llvm::Target* llvm_instance = llvm::TargetRegistry::lookupTarget(triple_obj, error);
+#else
   const llvm::Target* llvm_instance = llvm::TargetRegistry::lookupTarget(triple, error);
+#endif
   if (!allow_missing && !llvm_instance) {
     ICHECK(llvm_instance) << "LLVM instance error: `" << error << "`";
   }
@@ -402,8 +470,14 @@ static std::unique_ptr<llvm::TargetMachine> CreateLLVMTargetMachine(
 #else
     const llvm::CodeGenOptLevel& opt_level = llvm::CodeGenOptLevel(0)) {
 #endif
+#if TVM_LLVM_VERSION >= 220
+  llvm::Triple triple_obj(triple);
+  llvm::TargetMachine* tm = llvm_instance->createTargetMachine(
+      triple_obj, cpu, features, target_options, reloc_model, code_model, opt_level);
+#else
   llvm::TargetMachine* tm = llvm_instance->createTargetMachine(
       triple, cpu, features, target_options, reloc_model, code_model, opt_level);
+#endif
   ICHECK(tm != nullptr);
 
   return std::unique_ptr<llvm::TargetMachine>(tm);
@@ -784,8 +858,22 @@ bool LLVMTargetInfo::MatchesGlobalState() const {
 }
 
 void LLVMTargetInfo::GetOptionValue(LLVMTargetInfo::Option* opt) const {
-  llvm::StringMap<llvm::cl::Option*>& options = llvm::cl::getRegisteredOptions();
-  llvm::cl::Option* base_op = options[opt->name];
+  auto& options = llvm::cl::getRegisteredOptions();
+  llvm::cl::Option* base_op = nullptr;
+#if TVM_LLVM_VERSION >= 220
+  auto it = options.find(opt->name);
+  if (it != options.end()) {
+    base_op = it->second;
+  }
+#else
+  if (options.count(opt->name)) {
+    base_op = options[opt->name];
+  }
+#endif
+  if (base_op == nullptr) {
+    opt->type = Option::OptType::Invalid;
+    return;
+  }
 
   if (opt->type == Option::OptType::Bool) {
     auto* bool_op = static_cast<llvm::cl::opt<bool>*>(base_op);
@@ -928,7 +1016,11 @@ std::string LLVMTarget::GetTargetMetadata(const llvm::Module& module) {
       return meta.str();
     }
   }
+#if TVM_LLVM_VERSION >= 210
+  return "llvm -mtriple " + module.getTargetTriple().str();
+#else
   return "llvm -mtriple " + module.getTargetTriple();
+#endif
 }
 
 void LLVMTarget::SetTargetMetadata(llvm::Module* module) const {
@@ -937,7 +1029,7 @@ void LLVMTarget::SetTargetMetadata(llvm::Module* module) const {
 }
 
 bool LLVMTarget::ApplyLLVMOptions(bool apply_otherwise_revert, bool dry_run) {
-  llvm::StringMap<llvm::cl::Option*>& options = llvm::cl::getRegisteredOptions();
+  auto& options = llvm::cl::getRegisteredOptions();
   bool changed = false;
 
 #define HANDLE_OPTION_VALUE(option, new_val, saved_val)                  \
@@ -957,7 +1049,20 @@ bool LLVMTarget::ApplyLLVMOptions(bool apply_otherwise_revert, bool dry_run) {
     const Option& new_opt = new_options[i];
     const Option& saved_opt = saved_llvm_options_[i];
 
-    llvm::cl::Option* base_op = options[new_opt.name];
+    llvm::cl::Option* base_op = nullptr;
+#if TVM_LLVM_VERSION >= 220
+    auto it = options.find(new_opt.name);
+    if (it != options.end()) {
+      base_op = it->second;
+    }
+#else
+    if (options.count(new_opt.name)) {
+      base_op = options[new_opt.name];
+    }
+#endif
+    if (base_op == nullptr) {
+      LOG(FATAL) << "LLVM option not found: " << new_opt.name;
+    }
 
     if (new_opt.type == Option::OptType::Bool) {
       auto* bool_op = static_cast<llvm::cl::opt<bool>*>(base_op);

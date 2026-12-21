@@ -531,12 +531,12 @@ class CodeGenCMSISNN : public codegen::CodeGenCHost {
   void EmitErrorCheck() {
     auto emit_error = [&](std::string error) {
       if (this->debug_last_error) {
-        stream << "TVMAPISetLastError(\"" << error << "\"); ";
+        stream << "TVMAPISetLastError(\"" << error << "\");\n";
       }
     };
 
     PrintIndent();
-    stream << "switch (!status) {\n";
+    stream << "switch (status) {\n";
     PrintIndent();
     stream << "case ARM_CMSIS_NN_SUCCESS: break;\n";
     PrintIndent();
@@ -546,6 +546,13 @@ class CodeGenCMSISNN : public codegen::CodeGenCHost {
     PrintIndent();
     stream << "case ARM_CMSIS_NN_NO_IMPL_ERROR: ";
     emit_error("ARM_CMSIS_NN_NO_IMPL_ERROR");
+    PrintIndent();
+    stream << "case ARM_CMSIS_NN_FAILURE: ";
+    emit_error("ARM_CMSIS_NN_FAILURE");
+    stream << "return -1;\n";
+    PrintIndent();
+    stream << "default: ";
+    emit_error("Unexpected CMSIS-NN status");
     stream << "return -1;\n";
     PrintIndent();
     stream << "}\n";

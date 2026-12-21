@@ -72,13 +72,14 @@ Workload Workload::FromJSON(const ObjectRef& json_obj) {
 /******** TuningRecord ********/
 
 TuningRecord::TuningRecord(tir::Trace trace, Workload workload, Optional<Array<FloatImm>> run_secs,
-                           Optional<Target> target, Optional<Array<ArgInfo>> args_info) {
+                           Optional<Target> target, Optional<Array<ArgInfo>> args_info, Optional<FloatImm> timestamp) {
   ObjectPtr<TuningRecordNode> n = make_object<TuningRecordNode>();
   n->trace = trace;
   n->workload = workload;
   n->run_secs = run_secs;
   n->target = target;
   n->args_info = args_info;
+  n->timestamp = timestamp;
   this->data_ = n;
 }
 
@@ -110,7 +111,8 @@ ObjectRef TuningRecordNode::AsJSON() const {
   return Array<ObjectRef>{trace->AsJSON(false),  //
                           run_secs,              //
                           json_target,           //
-                          json_args_info};
+                          json_args_info,        //
+                          timestamp};
 }
 
 bool TuningRecordNode::IsValid() const {
@@ -128,14 +130,15 @@ bool TuningRecordNode::IsValid() const {
   return false;
 }
 
-TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& workload) {
+TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& workload, bool reg_rvv_intrins) {
   tir::Trace trace{nullptr};
   Optional<Array<FloatImm>> run_secs{nullptr};
   Optional<Target> target{nullptr};
   Optional<Array<ArgInfo>> args_info{nullptr};
+  Optional<FloatImm> timestamp;
   try {
     const ArrayNode* json_array = json_obj.as<ArrayNode>();
-    CHECK(json_array && json_array->size() == 4);
+    CHECK(json_array && json_array->size() == 5);
     // Load json[1] => run_secs
     if (json_array->at(1).defined()) {
       run_secs = AsFloatArray(json_array->at(1));
@@ -143,6 +146,14 @@ TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& w
     // Load json[2] => target
     if (json_array->at(2).defined()) {
       target = Target(Downcast<Map<String, ObjectRef>>(json_array->at(2)));
+      if (reg_rvv_intrins) {
+          const auto* reg_rvv_intrinsics = tvm::runtime::Registry::Get("tir.tensor_intrin.register_rvv_isa_intrinsics");
+          ICHECK(reg_rvv_intrinsics != nullptr) << "Cannot find register_rvv_isa_intrinsics func.";
+          Optional<Map<String, ObjectRef>> rvv_kernels_inventory = (*reg_rvv_intrinsics)(target, /* inventory_only */ false);
+          if (!rvv_kernels_inventory.defined()) {
+            throw Error("rvv_kernels_inventory undefined");
+          }
+      }
     }
     // Load json[3] => args_info
     if (json_array->at(3).defined()) {
@@ -154,6 +165,14 @@ TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& w
       }
       args_info = info;
     }
+    // Load json[4] => timestamp
+    if (json_array->at(4).defined()) {
+      if (const auto* float_imm = json_array->at(4).as<FloatImmNode>()) {
+        timestamp = FloatImm(DataType::Float(64), float_imm->value);
+      } else if (const auto* runtime_float = json_array->at(4).as<runtime::Float::ContainerType>()) {
+        timestamp = FloatImm(DataType::Float(64), runtime_float->value);
+      }
+    }
     // Load json[0] => trace
     {
       const ObjectRef& json_trace = json_array->at(0);
@@ -164,10 +183,13 @@ TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& w
       trace = sch->trace().value();
     }
   } catch (const std::runtime_error& e) {  // includes tvm::Error and dmlc::Error
+    if (!reg_rvv_intrins) {
+      return FromJSON(json_obj, workload, true);
+    }
     LOG(FATAL) << "ValueError: Unable to parse the JSON object: " << json_obj
                << "\nThe error is: " << e.what();
   }
-  return TuningRecord(trace, workload, run_secs, target, args_info);
+  return TuningRecord(trace, workload, run_secs, target, args_info, timestamp);
 }
 
 /******** Database ********/
@@ -229,7 +251,8 @@ void DatabaseNode::DumpPruned(Database destination) {
     destination->CommitTuningRecord(TuningRecord(/*trace=*/record->trace, /*workload=*/workload,
                                                  /*run_secs=*/record->run_secs,
                                                  /*target=*/record->target,
-                                                 /*args_info=*/record->args_info));
+                                                 /*args_info=*/record->args_info,
+                                                 /*timestamp=*/record->timestamp));
   }
 }
 
@@ -290,8 +313,8 @@ TVM_REGISTER_GLOBAL("meta_schedule.WorkloadAsJSON")
 TVM_REGISTER_GLOBAL("meta_schedule.WorkloadFromJSON").set_body_typed(&Workload::FromJSON);
 TVM_REGISTER_GLOBAL("meta_schedule.TuningRecord")
     .set_body_typed([](tir::Trace trace, Workload workload, Optional<Array<FloatImm>> run_secs,
-                       Optional<Target> target, Optional<Array<ArgInfo>> args_info) {
-      return TuningRecord(trace, workload, run_secs, target, args_info);
+                       Optional<Target> target, Optional<Array<ArgInfo>> args_info, Optional<FloatImm> timestamp) {
+      return TuningRecord(trace, workload, run_secs, target, args_info, timestamp);
     });
 TVM_REGISTER_GLOBAL("meta_schedule.TuningRecordAsMeasureCandidate")
     .set_body_method<TuningRecord>(&TuningRecordNode::AsMeasureCandidate);

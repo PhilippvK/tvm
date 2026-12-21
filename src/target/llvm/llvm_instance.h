@@ -44,6 +44,13 @@
 #include <utility>
 #include <vector>
 
+// LLVM compatibility macro
+#if TVM_LLVM_VERSION >= 200
+#define llvmGetPointerTo(arg, offset) (llvm::PointerType::get((arg), (offset)))
+#else
+#define llvmGetPointerTo(arg, offset) (arg->getPointerTo(offset))
+#endif
+
 namespace llvm {
 class LLVMContext;
 class MemoryBuffer;
@@ -236,6 +243,11 @@ class LLVMTargetInfo {
    */
   const std::string GetJITEngine() const { return jit_engine_; }
   /*!
+   * \brief Get the TVM & LLVM vector_width
+   * \return number of bits for vector width
+   */
+  const int GetVectorWidth() const { return vector_width_; }
+  /*!
    * \brief Get the LLVM optimization level
    * \return optimization level for this target
    */
@@ -349,6 +361,7 @@ class LLVMTargetInfo {
   llvm::CodeModel::Model code_model_ = llvm::CodeModel::Small;
   std::shared_ptr<llvm::TargetMachine> target_machine_;
   std::string jit_engine_ = "mcjit";
+  int vector_width_{0};
 };
 
 /*!

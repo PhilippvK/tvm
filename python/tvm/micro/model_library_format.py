@@ -140,6 +140,8 @@ def _populate_codegen_dir(
 
         for dso_mod in dso_modules:
             if dso_mod.type_key == "c":
+                if dso_mod.format == "":
+                    continue
                 assert dso_mod.format in ["c", "cc", "cpp"]
                 ext = dso_mod.format
                 index = mod_indices["src"]
@@ -502,6 +504,8 @@ def _export_graph_model_library_format(
 
         with open(src_dir / f"{mod.libmod_name}.relay", "w") as f:
             f.write(str(mod.ir_mod))
+        with open(src_dir / f"{mod.libmod_name}.relay2", "w") as f:
+            f.write(mod.ir_mod.astext())
 
         if not is_aot:
             if not graph_config_dir.exists():
