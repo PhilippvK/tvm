@@ -104,3 +104,19 @@ def test_target_features(min_llvm_version, llvm_target, cpu_arch, cpu_features, 
         assert str(codegen.llvm_cpu_has_features(feat, target)) == str(
             _ffi_api.llvm_cpu_has_feature(feat, target)
         )
+
+
+def test_c_target_cpu_features(capfd):
+    # Explicit targets and Target.current() must never infer the host CPU for C.
+    with Target("c -mcpu=generic-rv32") as target:
+        assert not codegen.llvm_get_cpu_features(target)
+        assert not codegen.llvm_get_cpu_features()
+        assert not codegen.target_has_features("sse4.2")
+    with Target("c -mtriple=riscv32-unknown-elf -mcpu=generic-rv32") as target:
+        for query in (codegen.target_has_features, codegen.llvm_cpu_has_features):
+            assert not query("sse4.2", target)
+            assert not query("sse4.2")
+        if "riscv32" in codegen.llvm_get_targets() and LLVM_VERSION >= 22:
+            assert codegen.target_has_features("32bit", target)
+            assert codegen.target_has_features("32bit")
+    assert "not a recognized processor" not in capfd.readouterr().err
