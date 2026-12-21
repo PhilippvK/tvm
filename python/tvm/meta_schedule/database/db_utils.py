@@ -38,9 +38,9 @@ def load_ms_db_dir(
         register_wca_dot_intrinsics(
             max_channels=None, channel_count=None, multilane=False, inventory_only=False
         )  # TODO
-    # in_db_path = Path(in_db_dir)
-    # path_workload = in_db_path / "database_workload.json"
-    # path_tuning_record = in_db_path / "database_tuning_record.json"
+        register_wca_dot_intrinsics(
+            max_channels=None, channel_count=None, multilane=True, inventory_only=False
+        )
     in_db = ms.database.JSONDatabase(
         work_dir=in_db_dir,
         # path_workload=str(path_workload),

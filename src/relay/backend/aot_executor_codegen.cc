@@ -1259,14 +1259,11 @@ class AOTExecutorCodegen : public MixedModeVisitor {
         Array<tir::Var>(outputs_begin_iterator, main_func_params_end_iterator - devices.size());
 
     lowered_mod->Update(GlobalVar(::tvm::runtime::symbol::tvm_module_main), tir_main_func);
-    // Parallel for loops are not supported in AoT codegen.
+    // Serial execution is the default for AOT runtimes. Preserve parallel loops
+    // only when the caller opts in to a runtime with parallel-launch support.
     constexpr const char* kAotPreserveParallelForOption = "tir.aot_preserve_parallel_for";
-    // bool opt_preserve_parallel_for = false;
-    bool opt_preserve_parallel_for = true;
-    if (pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption) != nullptr) {
-      opt_preserve_parallel_for = pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption, Bool(false)).value();
-    }
-    LOG(INFO) << "opt_preserve_parallel_for=" << opt_preserve_parallel_for;
+    bool opt_preserve_parallel_for =
+        pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption, Bool(false)).value();
     if (!opt_preserve_parallel_for) {
       lowered_mod = tir::transform::ConvertForLoopsToSerial()(lowered_mod);
     }

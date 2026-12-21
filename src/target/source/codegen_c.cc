@@ -37,6 +37,10 @@ namespace codegen {
 
 using namespace tir;
 
+// Preserve parallel loops only when the runtime explicitly supports launches.
+// This also applies to direct TIR builds, without the Relay AOT executor.
+TVM_REGISTER_PASS_CONFIG_OPTION("tir.aot_preserve_parallel_for", Bool);
+
 void CodeGenC::Init(bool output_ssa) { print_ssa_form_ = output_ssa; }
 
 void CodeGenC::InitFuncState(const PrimFunc& f) {
@@ -1261,10 +1265,8 @@ void CodeGenC::VisitStmt_(const ForNode* op) {
   if (op->kind == ForKind::kParallel) {
     tvm::transform::PassContext pass_ctx = tvm::transform::PassContext::Current();
     constexpr const char* kAotPreserveParallelForOption = "tir.aot_preserve_parallel_for";
-    bool opt_preserve_parallel_for = true;
-    if (pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption) != nullptr) {
-      opt_preserve_parallel_for = pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption, Bool(false)).value();
-    }
+    bool opt_preserve_parallel_for =
+        pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption, Bool(false)).value();
     if (opt_preserve_parallel_for) {
       EmitRestrictedParallelLaunch(op);
     } else {
