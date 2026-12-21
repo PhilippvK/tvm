@@ -32,6 +32,7 @@ from tvm.relay.backend import Runtime
 from . import TVMCException, frontends
 from .shape_parser import parse_shape_string
 from .autotuner import tune_model, add_tune_args
+from .compiler import OptionallyDisableLegalize
 from .main import register_parser
 from .arguments import TVMCSuppressedArgumentParser
 from .target import _generate_target_kind_args, reconstruct_target_args
@@ -370,33 +371,35 @@ def tune_handler(args):
         project_options=options,
     )
 
-    tune_model(
-        tvmc_model,
-        args.target,
-        tuning_records=args.output,
-        prior_records=args.tuning_records,
-        enable_autoscheduler=False,
-        rpc_key=None,
-        hostname=None,
-        port=None,
-        trials=args.trials,
-        target_host=None,
-        tuner=args.tuner,
-        min_repeat_ms=args.min_repeat_ms,
-        early_stopping=args.early_stopping,
-        desired_layout=args.desired_layout,
-        timeout=args.timeout,
-        repeat=args.repeat,
-        number=args.number,
-        parallel=args.parallel,
-        hardware_params=None,
-        include_simple_tasks=False,
-        log_estimated_latency=False,
-        additional_target_options=reconstruct_target_args(args),
-        module_loader=module_loader,
-        runtime=runtime,
-        build_func=autotvm_build_func,
-        extra_config={"tir.disable_vectorize": True},
-        tflite_double_rounding=args.tflite_double_rounding,
-        si_prefix="M",  # Display MFLOPS instead of GFLOPS
-    )
+    with OptionallyDisableLegalize(args.disable_legalize, getattr(args, "disable_legalize_ops", None)):
+        tune_model(
+            tvmc_model,
+            args.target,
+            tuning_records=args.output,
+            disabled_pass=args.disabled_pass,
+            prior_records=args.tuning_records,
+            enable_autoscheduler=False,
+            rpc_key=None,
+            hostname=None,
+            port=None,
+            trials=args.trials,
+            target_host=None,
+            tuner=args.tuner,
+            min_repeat_ms=args.min_repeat_ms,
+            early_stopping=args.early_stopping,
+            desired_layout=args.desired_layout,
+            timeout=args.timeout,
+            repeat=args.repeat,
+            number=args.number,
+            parallel=args.parallel,
+            hardware_params=None,
+            include_simple_tasks=False,
+            log_estimated_latency=False,
+            additional_target_options=reconstruct_target_args(args),
+            module_loader=module_loader,
+            runtime=runtime,
+            build_func=autotvm_build_func,
+            extra_config={"tir.disable_vectorize": True},
+            tflite_double_rounding=args.tflite_double_rounding,
+            si_prefix="M",  # Display MFLOPS instead of GFLOPS
+        )

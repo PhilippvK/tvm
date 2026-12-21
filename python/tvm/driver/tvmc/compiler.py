@@ -19,6 +19,7 @@ import tempfile
 
 # import tarfile
 import subprocess
+from contextlib import ExitStack, contextmanager
 
 from anytree import Node
 from anytree import RenderTree
@@ -213,11 +214,7 @@ def add_compile_parser(subparsers, _, json_params):
         default="default",
         help="The output module name. Defaults to 'default'.",
     )
-    parser.add_argument(
-        "--disable-legalize",
-        action="store_true",
-        help="TODO",
-    )
+    add_legalize_args(parser)
     parser.add_argument(
         "--print-pass-tree",
         action="store_true",
@@ -251,22 +248,49 @@ def add_compile_parser(subparsers, _, json_params):
     generate_workspace_pools_args(parser)
 
 
-from contextlib import contextmanager, nullcontext
+DEFAULT_LEGALIZE_OPS = ("qnn.dense", "qnn.conv2d")
+
+
+def _parse_legalize_ops(value):
+    names = tuple(dict.fromkeys(name.strip() for name in value.split(",")))
+    for name in names:
+        if not name.startswith("qnn.") or name not in tvm.ir.Op.list_op_names():
+            raise ValueError(f"Unknown QNN operator: {name!r}")
+        op = relay.op.get(name)
+        if op.get_attr("FTVMQnnLegalize") is None:
+            raise ValueError(f"{name} has no QNN legalization callback")
+        if op.get_attr("FTVMQnnCanonicalize") is None:
+            raise ValueError(f"{name} requires legalization and has no QNN canonicalization")
+    return names
+
+
+def add_legalize_args(parser):
+    """Share the operator selection between compile, tune and micro tune."""
+    parser.add_argument(
+        "--disable-legalize",
+        action="store_true",
+        help="Skip target-specific QNN legalization for " + ", ".join(DEFAULT_LEGALIZE_OPS),
+    )
+    parser.add_argument(
+        "--disable-legalize-ops",
+        type=_parse_legalize_ops,
+        help="Comma-separated QNN operators to skip. Implies --disable-legalize and replaces its defaults.",
+    )
 
 
 @contextmanager
-def OptionallyDisableLegalize(disable_legalize):
-    if not disable_legalize:
-        yield nullcontext()
-        return
-    from tvm.relay.testing.temp_op_attr import TempOpAttr
-
-    def do_not_legalize(attrs, inputs, types):
-        return None
-
-    with TempOpAttr("qnn.dense", "FTVMQnnLegalize", do_not_legalize) as denseCtx:
-        with TempOpAttr("qnn.conv2d", "FTVMQnnLegalize", do_not_legalize) as convCtx:
-            yield (denseCtx, convCtx)
+def OptionallyDisableLegalize(disable_legalize, ops=None):
+    """Skip selected QNN rewrites while retaining zero-point canonicalization."""
+    with ExitStack() as stack:
+        if disable_legalize or ops is not None:
+            key = "FTVMQnnLegalize"
+            for name in DEFAULT_LEGALIZE_OPS if ops is None else ops:
+                op = relay.op.get(name)
+                original = op.get_attr(key)
+                if original is not None:
+                    op.reset_attr(key)
+                    stack.callback(op.set_attr, key, original)
+        yield
 
 
 @pass_instrument
@@ -348,7 +372,7 @@ def drive_compile(args):
     workspace_pools_target, extra_targets = target_from_cli(args.target, additional_targets)
     transform_args = parse_graph_transform_args(args)
 
-    with OptionallyDisableLegalize(args.disable_legalize):
+    with OptionallyDisableLegalize(args.disable_legalize, getattr(args, "disable_legalize_ops", None)):
         compile_model(
             tvmc_model,
             args.target,

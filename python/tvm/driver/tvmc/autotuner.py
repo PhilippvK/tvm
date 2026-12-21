@@ -50,7 +50,7 @@ from .pass_config import add_rounding_argument, parse_configs
 from .pass_list import parse_pass_list_str
 from .shape_parser import parse_shape_string
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
-from .compiler import OptionallyDisableLegalize
+from .compiler import OptionallyDisableLegalize, add_legalize_args
 
 
 # pylint: disable=invalid-name
@@ -169,11 +169,7 @@ def add_tune_args(parser, micro=False):
         metavar="PATH",
         help="path to an auto-tuning log file by AutoTVM.",
     )
-    parser.add_argument(
-        "--disable-legalize",
-        action="store_true",
-        help="TODO",
-    )
+    add_legalize_args(parser)
     generate_transform_args(parser)
     if not micro:
         parser.add_argument(
@@ -425,7 +421,7 @@ def drive_tune(args):
 
     transform_args = parse_graph_transform_args(args)
 
-    with OptionallyDisableLegalize(args.disable_legalize):
+    with OptionallyDisableLegalize(args.disable_legalize, getattr(args, "disable_legalize_ops", None)):
         tune_model(
             tvmc_model,
             args.target,
