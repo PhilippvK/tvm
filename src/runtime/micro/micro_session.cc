@@ -335,11 +335,10 @@ class MicroTransportChannel : public RPCChannel {
       int unframer_error = unframer_.Write((const uint8_t*)pending_chunk_.data(),
                                            pending_chunk_.size(), &bytes_consumed);
 
-      ThrowIfRemoteAbort();
-
       ICHECK(bytes_consumed <= pending_chunk_.size())
           << "consumed " << bytes_consumed << " want <= " << pending_chunk_.size();
       pending_chunk_ = pending_chunk_.substr(bytes_consumed);
+      ThrowIfRemoteAbort();
       if (unframer_error < 0) {
         LOG(ERROR) << "unframer got error code: " << unframer_error;
       } else {
@@ -405,8 +404,7 @@ class MicroTransportChannel : public RPCChannel {
         if (log_message.find("TVMPlatformAbort:") != std::string::npos) {
           LOG(INFO) << "[microTVM] detected remote TVMPlatformAbort";
           remote_abort_message_ = log_message;
-          throw std::runtime_error(
-              "MicroDeviceAbortError: remote device aborted: " + log_message);
+          state_ = State::kSessionTerminated;
         }
 
         session_.ClearReceiveBuffer();
