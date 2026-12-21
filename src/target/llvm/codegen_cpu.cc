@@ -229,6 +229,17 @@ llvm::DISubprogram* CodeGenCPU::CreateDebugFunction(const GlobalVar& gvar, const
 }
 
 void CodeGenCPU::AddFunction(const GlobalVar& gvar, const PrimFunc& func) {
+  cpu_policy_threads_ = 0;
+  if (auto threads = func->GetAttr<IntImm>("tir.cpu_policy_threads")) {
+    ICHECK(llvm_target_->GetTargetTriple().find("linux") != std::string::npos)
+        << "CPU execution policy prototype requires Linux";
+    auto count = threads.value()->value;
+    ICHECK(count == 4 || count == 8);
+    auto prepared = func->GetAttr<IntImm>("tir.cpu_policy_prepared");
+    ICHECK(prepared.defined() && prepared.value()->value == 1)
+        << "CPU execution policy requires the policy initialization lowering pass";
+    cpu_policy_threads_ = static_cast<int>(count);
+  }
   di_subprogram_ = CreateDebugFunction(gvar, func);
   EmitDebugLocation(func->span);
   CodeGenLLVM::AddFunction(gvar, func);
@@ -623,6 +634,7 @@ void CodeGenCPU::UnpackClosureData(TypedPointer cdata, const Array<Var>& vfields
 }
 
 void CodeGenCPU::CreateParallelLaunch(const Stmt& body, int num_task, std::string name) {
+  if (cpu_policy_threads_) num_task = cpu_policy_threads_;
   // closure data
   llvm::Function* f =
       llvm::Function::Create(ftype_tvm_parallel_lambda_, llvm::Function::PrivateLinkage,
@@ -668,6 +680,19 @@ void CodeGenCPU::CreateParallelLaunch(const Stmt& body, int num_task, std::strin
   std::swap(parallel_env_, par_env);
   std::swap(analyzer_, new_analyzer);
   std::swap(var_map_, new_vmap);
+  if (cpu_policy_threads_) {
+    auto cpu_type = llvm::FunctionType::get(t_int32_, {}, false);
+    auto cpu = builder_->CreateCall(module_->getOrInsertFunction("sched_getcpu", cpu_type), {});
+    auto valid = builder_->CreateICmpULT(cpu, ConstInt32(cpu_policy_threads_));
+    auto ok = llvm::BasicBlock::Create(*llvm_target_->GetContext(), "cpu_policy_ok", function_);
+    auto fail = llvm::BasicBlock::Create(*llvm_target_->GetContext(), "cpu_policy_fail", function_);
+    builder_->CreateCondBr(valid, ok, fail);
+    builder_->SetInsertPoint(fail);
+    builder_->CreateCall(ftype_tvm_api_set_last_error_, RuntimeTVMAPISetLastError(),
+                         {GetConstString("CPU execution policy affinity violation")});
+    builder_->CreateRet(ConstInt32(-1));
+    builder_->SetInsertPoint(ok);
+  }
   this->VisitStmt(body);
   builder_->CreateRet(ConstInt32(0));
   // swap the var map back, now we are back on track.
@@ -1479,6 +1504,8 @@ void CodeGenCPU::VisitStmt_(const AttrStmtNode* op) {
     } else if (op->attr_key == "pragma_parallel_launch_point") {
       CreateParallelLaunch(op->body, 0, "pragma_parallel");
     } else if (op->attr_key == "pragma_parallel_barrier_when_finish") {
+      ICHECK_EQ(cpu_policy_threads_, 0)
+          << "CPU execution policy prototype does not support parallel barriers";
       ICHECK(parallel_env_.penv != nullptr) << "Cannot run barrier without parallel environment";
       ICHECK(!parallel_env_.in_parallel_loop)
           << "Cannot not place within parallel loop as the workload may differ, "
