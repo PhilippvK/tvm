@@ -281,9 +281,9 @@ def add_tune_args(parser, micro=False):
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-space",
-        choices=["post-order-apply"],  # union is not really useful here
+        choices=["post-order-apply", "trivial"],
         default="post-order-apply",
-        help="",
+        help="trivial measures the original TIR once per task, overriding trial budgets.",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-rules",
@@ -759,6 +759,8 @@ def tune_model(
             "Autoscheduler and Metascheduler can not be enabled at the same time."
         )
     if enable_metascheduler:
+        if prior_records and metascheduler_space == "trivial":
+            raise TVMCException("Use a fresh database for the trivial MetaSchedule baseline")
         config.setdefault("relay.backend.use_meta_schedule", True)
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
 
@@ -1232,6 +1234,19 @@ def schedule_tasks(
     )
 
 
+def trivial_schedule_space():
+    """Keep the original PrimFunc, without target rules, mutations or postprocessors."""
+    def identity(sch):
+        # TuningRecord::IsValid rejects empty traces. A read-only root lookup
+        # makes the trace replayable without changing any loops or buffers.
+        sch.get_block("root")
+        return sch
+
+    return ms.space_generator.ScheduleFn(
+        identity, sch_rules=[], postprocs=[], mutator_probs={}
+    )
+
+
 def schedule_tasks_ms(
     tasks: List[ms.ExtractedTask],
     work_dir: str,
@@ -1288,7 +1303,14 @@ def schedule_tasks_ms(
     # postprocs = "from-target"
     # probs = "from_target"
 
-    space = ms.space_generator.SpaceGenerator.create(space, sch_rules=rules, postprocs=postprocs, mutator_probs=probs)
+    if space == "trivial":
+        space = trivial_schedule_space()
+        strategy = "replay-func"
+        trials, max_trials_per_task, num_trials_per_iter = len(tasks), 1, 1
+    else:
+        space = ms.space_generator.SpaceGenerator.create(
+            space, sch_rules=rules, postprocs=postprocs, mutator_probs=probs
+        )
 
     with ms.relay_integration._autotvm_silencer():
         tasks, task_weights = ms.relay_integration.extracted_tasks_to_tune_contexts(

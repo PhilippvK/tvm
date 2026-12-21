@@ -305,5 +305,27 @@ def test_print_task_list(enable_autoscheduler, expected):
     assert out == expected
 
 
+def test_trivial_schedule_space():
+    """The unscheduled trace must leave TIR unchanged and survive pruning."""
+    from tvm import meta_schedule as ms, te
+
+    x = te.placeholder((32,), name="x")
+    y = te.compute((32,), lambda i: x[i] + 1, name="y")
+    mod = tvm.IRModule({"main": te.create_prim_func([x, y])})
+    space = tvmc.autotuner.trivial_schedule_space()
+    ctx = ms.TuneContext(mod=mod, target=tvm.target.Target("c"), space_generator=space)
+    schedules = ctx.generate_design_space()
+    assert len(schedules) == 1
+    sch = schedules[0]
+    tvm.ir.assert_structural_equal(ctx.mod, sch.mod)
+    assert [inst.kind.name for inst in sch.trace.insts] == ["GetBlock"]
+    sch.enter_postproc()
+    db = ms.database.MemoryDatabase()
+    db.commit_tuning_record(ms.database.TuningRecord(sch.trace, db.commit_workload(ctx.mod), [0.1]))
+    pruned = ms.database.MemoryDatabase()
+    db.dump_pruned(pruned)
+    assert len(pruned) == 1
+
+
 if __name__ == "__main__":
     tvm.testing.main()
