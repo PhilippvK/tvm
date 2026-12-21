@@ -46,7 +46,7 @@ def prune_ms_db_dir(in_db_dir, out_db_dir, module_equality: str = "structural", 
     )
     if len(out_db) > 0:
         assert append, "Out DB is non-empty. Remove first or use append=True"
-    prune_ms_db(in_db, out_db)
+    prune_ms_db(in_db, out_db, module_equality=module_equality, append=append)
 
 
 def prune_ms_db_file(in_db_file, out_db_file, module_equality: str = "structural", append: bool = False):
@@ -81,7 +81,7 @@ def prune_ms_db_file(in_db_file, out_db_file, module_equality: str = "structural
     )
     if len(out_db) > 0:
         assert append, "Out DB is non-empty. Remove first or use append=True"
-    prune_ms_db(in_db, out_db)
+    prune_ms_db(in_db, out_db, module_equality=module_equality, append=append)
 
 
 def prune_ms_db_archive(in_db_archive, out_db_archive, module_equality: str = "structural", append: bool = False):
@@ -107,7 +107,7 @@ def prune_ms_db_archive(in_db_archive, out_db_archive, module_equality: str = "s
                 temp_out_db_path_ = temp_out_db_path
             prune_ms_db_dir(temp_in_db_path, temp_out_db_path_, module_equality=module_equality, append=append)
             with tarfile.open(out_db_path, mode="w") as archive:
-                archive.add(temp_out_db_path, recursive=True)
+                archive.add(temp_out_db_path, arcname=".", recursive=True)
         else:
             raise ValueError(f"Unsupported format")
 

@@ -187,9 +187,10 @@ def filter_ms_db_wrapper(
         drop_failing=drop_failing,
         drop_non_failing=drop_non_failing,
         drop_duplicates=drop_duplicates,
+        module_equality=module_equality,
     )
     assert out_arg is not None
-    in_db = load_ms_db_wrapper(in_arg)
+    in_db = load_ms_db_wrapper(in_arg, module_equality=module_equality)
     num_recs_before = len(in_db)
     if out_arg.startswith("s3://"):
         raise NotImplementedError("S3 output")

@@ -58,15 +58,15 @@ def load_ms_db_archive(in_db_archive, module_equality: str = "structural"):
             temp_in_db_path = Path(tmpdirname) / "in_db"
             with tarfile.open(in_db_path) as f:
                 f.extractall(path=temp_in_db_path)
-            has_workdir = False
-            if (temp_in_db_path / "work_dir").is_dir():
-                has_workdir = True
-                temp_in_db_path = temp_in_db_path / "work_dir"
-            db = load_ms_db_dir(temp_in_db_path)
-            # TODO: check if this works with tempdir? yield?
-            # TODO: convert to memory db!
-            return db
-            # yield db
+            # Older pruned archives include the temporary output directory prefix.
+            # JSONDatabase would silently create empty files at the wrong level.
+            roots = [
+                path.parent for path in temp_in_db_path.rglob("database_workload.json")
+                if (path.parent / "database_tuning_record.json").is_file()
+            ]
+            if len(roots) != 1:
+                raise ValueError(f"Expected one MetaSchedule database in {in_db_path}, found {len(roots)}")
+            return load_ms_db_dir(roots[0], module_equality=module_equality)
         else:
             raise ValueError(f"Unsupported format")
 

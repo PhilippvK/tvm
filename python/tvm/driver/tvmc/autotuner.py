@@ -440,6 +440,7 @@ def drive_tune(args):
             hostname=rpc_hostname,
             port=rpc_port,
             trials=args.trials,
+            trials_single=args.trials_single,
             target_host=args.target_host,
             disabled_pass=args.disabled_pass,
             pass_context_configs=args.pass_config,
@@ -758,6 +759,7 @@ def tune_model(
             "Autoscheduler and Metascheduler can not be enabled at the same time."
         )
     if enable_metascheduler:
+        config.setdefault("relay.backend.use_meta_schedule", True)
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
 
     if extra_config:
@@ -896,13 +898,9 @@ def tune_model(
                 runtime=runtime,
                 opt_level=opt_level,
                 module_equality=metascheduler_module_equality,
+                pass_config=config,
+                disabled_pass=disabled_pass,
             )
-            if prior_records:
-                prior_workloads_path = f"{prior_records}_workload.json"
-                prior_records_path = f"{prior_records}_tuning_record.json"
-                database = ms.database.JSONDatabase(path_workload=prior_workloads_path, path_tuning_record=prior_records_path)
-            else:
-                database = "json"
             builder = ms.builder.LocalBuilder(
                 timeout_sec=timeout,
                 f_build=(
@@ -981,7 +979,9 @@ def tune_model(
                     shutil.copyfile(prior_workloads_path, database_workload_path)
                     shutil.copyfile(prior_records_path, database_records_path)
                     database = ms.database.JSONDatabase(
-                        path_workload=database_workload_path, path_tuning_record=database_records_path
+                        path_workload=database_workload_path,
+                        path_tuning_record=database_records_path,
+                        module_equality=metascheduler_module_equality,
                     )
                 else:
                     database = "json"
@@ -1138,6 +1138,8 @@ def metascheduler_get_tuning_tasks(
     runtime: Optional[Runtime] = Runtime("cpp"),
     module_equality: str = "structural",
     opt_level: int = 3,
+    pass_config=None,
+    disabled_pass=None,
 ):
     """Get the autoscheduler tuning tasks for a given relay module.
 
@@ -1172,6 +1174,8 @@ def metascheduler_get_tuning_tasks(
         executor=executor,
         runtime=runtime,
         module_equality=module_equality,
+        pass_config=pass_config if pass_config is not None else {"relay.backend.use_meta_schedule": True},
+        disabled_pass=disabled_pass,
     )
 
     return tasks
