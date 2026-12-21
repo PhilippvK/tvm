@@ -185,10 +185,10 @@ std::vector<BlockRV> ApplyAnchorTrace(Schedule sch, Trace anchor_trace) {
       // outputs matches with the "old" outputs, and truncating the new outputs accordingly.
       ICHECK(inst->outputs.size() <= outputs.size());
       TranslateAddOutputRVs(
-          inst->outputs, Array<ObjectRef>(outputs.begin(), outputs.begin() + inst->outputs.size()),
-          &rv_map);
+          inst->kind->name, inst->outputs,
+          Array<ObjectRef>(outputs.begin(), outputs.begin() + inst->outputs.size()), &rv_map);
     } else {
-      TranslateAddOutputRVs(inst->outputs, outputs, &rv_map);
+      TranslateAddOutputRVs(inst->kind->name, inst->outputs, outputs, &rv_map);
     }
   }
 

@@ -414,11 +414,13 @@ Array<ObjectRef> TranslateInputRVs(const Array<ObjectRef>& inputs,
 
 /*!
  * \brief Update the variable substitution map according to the new outputs.
+ * \param inst_name The instruction name for replay diagnostics.
  * \param old_outputs The previous outputs of a schedule instruction.
  * \param new_outputs The new outputs of the same schedule instruction.
  * \param rv_map The substitution map for variables.
  */
-void TranslateAddOutputRVs(const Array<ObjectRef>& old_outputs, const Array<ObjectRef>& new_outputs,
+void TranslateAddOutputRVs(const String& inst_name, const Array<ObjectRef>& old_outputs,
+                           const Array<ObjectRef>& new_outputs,
                            std::unordered_map<const Object*, const Object*>* rv_map);
 
 /*!

@@ -206,9 +206,15 @@ Array<ObjectRef> TranslateInputRVs(const Array<ObjectRef>& inputs,
 
 /**************** TranslateAddOutputRVs  ****************/
 
-void TranslateAddOutputRVs(const Array<ObjectRef>& old_outputs, const Array<ObjectRef>& new_outputs,
+void CheckReplayOutputs(const String& name, size_t expected, size_t actual) {
+  ICHECK_EQ(expected, actual) << "Trace replay output mismatch for " << name << ": expected "
+                              << expected << " outputs, got " << actual;
+}
+
+void TranslateAddOutputRVs(const String& inst_name, const Array<ObjectRef>& old_outputs,
+                           const Array<ObjectRef>& new_outputs,
                            std::unordered_map<const Object*, const Object*>* rv_map) {
-  ICHECK_EQ(old_outputs.size(), new_outputs.size());
+  CheckReplayOutputs(inst_name, old_outputs.size(), new_outputs.size());
   int n = old_outputs.size();
   const ObjectRef* p_old = old_outputs.GetArrayNode()->begin();
   const ObjectRef* p_new = new_outputs.GetArrayNode()->begin();
@@ -244,9 +250,10 @@ Array<String> TranslateAddOutputRVs(
   return results;
 }
 
-void TranslateAddOutputRVs(const Array<String>& old_outputs, const Array<ObjectRef>& new_outputs,
+void TranslateAddOutputRVs(const String& inst_name, const Array<String>& old_outputs,
+                           const Array<ObjectRef>& new_outputs,
                            std::unordered_map<std::string, ObjectRef>* named_rvs) {
-  ICHECK_EQ(old_outputs.size(), new_outputs.size());
+  CheckReplayOutputs(inst_name, old_outputs.size(), new_outputs.size());
   int n = old_outputs.size();
   const ObjectRef* p_old = old_outputs.GetArrayNode()->begin();
   const ObjectRef* p_new = new_outputs.GetArrayNode()->begin();
@@ -302,7 +309,7 @@ void TraceNode::ApplyToSchedule(
       decision = decision_provider(inst, inputs, attrs, decision);
     }
     Array<ObjectRef> outputs = inst->kind->f_apply_to_schedule(sch, inputs, attrs, decision);
-    TranslateAddOutputRVs(inst->outputs, outputs, &rv_map);
+    TranslateAddOutputRVs(inst->kind->name, inst->outputs, outputs, &rv_map);
   }
 }
 
@@ -443,7 +450,7 @@ void Trace::ApplyJSONToSchedule(ObjectRef json, Schedule sch) {
     // Apply to the schedule
     Array<ObjectRef> new_outputs = kind->f_apply_to_schedule(sch, inputs, attrs, decisions[i]);
     // Parse outputs
-    TranslateAddOutputRVs(outputs, new_outputs, &named_rvs);
+    TranslateAddOutputRVs(kind->name, outputs, new_outputs, &named_rvs);
     ++i;
   }
 }
