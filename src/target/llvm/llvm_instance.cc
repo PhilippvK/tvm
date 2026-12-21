@@ -911,8 +911,10 @@ const Array<String> LLVMTargetInfo::GetAllLLVMTargetArches() const {
   Array<String> cpu_arches;
   // get the subtarget info module
   auto llvm_instance = CreateLLVMTargetInstance(triple_, true);
+  if (!llvm_instance) return {};
   std::unique_ptr<llvm::TargetMachine> target_machine =
       CreateLLVMTargetMachine(llvm_instance, triple_, "", "");
+  if (!target_machine) return {};
   const auto MCInfo = target_machine->getMCSubtargetInfo();
 
   if (!MCInfo) {
@@ -939,10 +941,13 @@ const Map<String, String> LLVMTargetInfo::GetAllLLVMCpuFeatures() const {
   }
   // get the subtarget info module
   auto llvm_instance = CreateLLVMTargetInstance(triple_, true);
+  if (!llvm_instance) return {};
   std::unique_ptr<llvm::TargetMachine> target_machine =
       CreateLLVMTargetMachine(llvm_instance, triple_, cpu_.c_str(), feats);
+  if (!target_machine) return {};
   const auto MCInfo = target_machine->getMCSubtargetInfo();
 
+  if (!MCInfo) return {};
   // get all features for CPU
   llvm::ArrayRef<llvm::SubtargetFeatureKV> llvm_features =
 #if TVM_LLVM_VERSION < 180

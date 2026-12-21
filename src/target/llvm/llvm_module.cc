@@ -745,14 +745,20 @@ TVM_REGISTER_GLOBAL("target.llvm_get_targets").set_body_typed([]() -> Array<Stri
   return llvm_backend.GetAllLLVMTargets();
 });
 
+// A C target may describe a different CPU from the host. Only query LLVM
+// with an explicit target triple, including for implicit Target::Current().
+static bool CanQueryCPUFeatures(const Target& target) {
+  if (target->kind->name == "llvm") return true;
+  if (target->kind->name != "c") return false;
+  auto triple = target->GetAttr<String>("mtriple").value_or(String(""));
+  return !triple.empty() && triple != "default";
+}
+
 TVM_REGISTER_GLOBAL("target.llvm_get_cpu_archlist")
     .set_body_typed([](const Target& target) -> Array<String> {
       auto use_target = target.defined() ? target : Target::Current(false);
-      // ignore non "llvm" target
-      if (target.defined()) {
-        if (target->kind->name != "llvm") {
-          return Array<String>{};
-        }
+      if (!CanQueryCPUFeatures(use_target)) {
+        return Array<String>{};
       }
       auto llvm_instance = std::make_unique<LLVMInstance>();
       LLVMTargetInfo llvm_backend(*llvm_instance, use_target);
@@ -762,11 +768,8 @@ TVM_REGISTER_GLOBAL("target.llvm_get_cpu_archlist")
 TVM_REGISTER_GLOBAL("target.llvm_get_cpu_features")
     .set_body_typed([](const Target& target) -> Map<String, String> {
       auto use_target = target.defined() ? target : Target::Current(false);
-      // ignore non "llvm" target
-      if (target.defined()) {
-        if (target->kind->name != "llvm") {
-          return {};
-        }
+      if (!CanQueryCPUFeatures(use_target)) {
+        return {};
       }
       auto llvm_instance = std::make_unique<LLVMInstance>();
       LLVMTargetInfo llvm_backend(*llvm_instance, use_target);
@@ -776,11 +779,8 @@ TVM_REGISTER_GLOBAL("target.llvm_get_cpu_features")
 TVM_REGISTER_GLOBAL("target.llvm_cpu_has_feature")
     .set_body_typed([](const String feature, const Target& target) -> bool {
       auto use_target = target.defined() ? target : Target::Current(false);
-      // ignore non "llvm" target
-      if (target.defined()) {
-        if (target->kind->name != "llvm") {
-          return false;
-        }
+      if (!CanQueryCPUFeatures(use_target)) {
+        return false;
       }
       auto llvm_instance = std::make_unique<LLVMInstance>();
       LLVMTargetInfo llvm_backend(*llvm_instance, use_target);
@@ -792,11 +792,8 @@ TVM_REGISTER_GLOBAL("target.llvm_cpu_has_feature")
 TVM_REGISTER_GLOBAL("target.target_has_feature")
     .set_body_typed([](const String feature, const Target& target) -> bool {
       auto use_target = target.defined() ? target : Target::Current(false);
-      // ignore non "llvm" target
-      if (target.defined()) {
-        if (target->kind->name != "llvm") {
-          return false;
-        }
+      if (!CanQueryCPUFeatures(use_target)) {
+        return false;
       }
       auto llvm_instance = std::make_unique<LLVMInstance>();
       LLVMTargetInfo llvm_target(*llvm_instance, use_target);
