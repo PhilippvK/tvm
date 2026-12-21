@@ -20,6 +20,7 @@ import os
 import tempfile
 from typing import Optional, Dict
 from tvm.ir import IRModule
+from tvm.ir.transform import PassContext
 from tvm.runtime import NDArray
 from tvm.target import Target
 from tvm.meta_schedule.builder import LocalBuilder
@@ -31,7 +32,7 @@ from tvm.driver import build as tvm_build
 from tvm.tir.transform import RemoveWeightLayoutRewriteBlock
 
 
-def get_local_builder_micro():
+def get_local_builder_micro(*, pass_config=None, opt_level=2, disabled_pass=None):
     """Return micro-compatible Builder for meta schedule."""
 
     def _micro_build(
@@ -61,7 +62,9 @@ def get_local_builder_micro():
         mod = IRModule({"main": prim_func})
         runtime = Runtime("crt", {"system-lib": True})
         mod = RemoveWeightLayoutRewriteBlock(skip_ndarray_rewrite=True)(mod)
-        rt_mod = tvm_build(mod, target=target, runtime=runtime)
+        # Builder workers run in fresh processes and do not inherit Relay's context.
+        with PassContext(opt_level=opt_level, config=pass_config, disabled_pass=disabled_pass):
+            rt_mod = tvm_build(mod, target=target, runtime=runtime)
         return rt_mod
 
     def _micro_export(mod: OperatorModule) -> str:
