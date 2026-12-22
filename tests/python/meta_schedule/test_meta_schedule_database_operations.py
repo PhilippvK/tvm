@@ -146,3 +146,54 @@ def test_tensorize_names_do_not_mutate_source(sample):
     selected, _ = select_records(records, filter_tensor_intrin="other,stage3_fake")
     assert selected == records[:1]
     assert json.dumps(records[0].trace) == before
+
+
+def test_metadata_summaries_and_details(sample, tmp_path):
+    from tvm.meta_schedule.database.view_db import summarize_records
+    from tvm.meta_schedule.database.analyze_traces import summarize_traces
+
+    records = read_records(sample)
+    summary = summarize_records(records)
+    assert summary["records"] == 7 and summary["duplicates"] == 1
+    assert summary["successful"] == 5 and len(summary["groups"]) == 4
+    assert sorted(
+        group["best_s"] for group in summary["groups"] if group["best_s"] is not None
+    ) == [0.125, 0.125, 0.25]
+    assert summary["timestamps"] == {"count": 4, "oldest": 12.5, "latest": 15.0}
+    out = tmp_path / "report.json"
+    result = summarize_records(
+        records, tensorization_details=True, hardware_summary=True, export=out
+    )
+    assert len(result["tensorization"]["records"]) == 7
+    assert "hardware_estimates" in json.loads(out.read_text())
+    with pytest.raises((ValueError, FileExistsError)):
+        summarize_records(records, export=out)
+    traces = summarize_traces(
+        records, print_info=True, print_trace=True, print_mod=True, dump_dir=tmp_path / "dump"
+    )
+    assert traces["instructions"] == {"GetBlock": 7, "EnterPostproc": 7}
+    assert traces["replayed"] == 7 and len(traces["details"]) == 7
+    assert len(json.loads((tmp_path / "dump/lowered_mods.json").read_text())) == 7
+    json.dumps(traces, allow_nan=False)
+
+
+def test_trace_annotation_inventory(sample):
+    from tvm.meta_schedule.database.analyze_traces import summarize_traces
+
+    records = read_records(sample, limit=1)
+    insts = records[0].instructions
+    insts.insert(1, ["Annotate", ["b0", '"requested_dot"'], ["meta_schedule.auto_tensorize"], []])
+    insts.extend([["Tensorize", ["b0"], ["missing_dot", 1], []]] * 2)
+    result = summarize_traces(records)
+    assert result["annotations"] == {"meta_schedule.auto_tensorize": 1}
+    assert result["requested_intrinsics"] == {"requested_dot": 1}
+    assert result["tensor_intrinsics"] == {"missing_dot": 2}
+    assert result["replayed"] == 0
+
+
+def test_in_memory_view_without_argument_info(sample):
+    from tvm.meta_schedule.database.view_db import view_ms_db, analyze_tensorization
+
+    assert view_ms_db(sample)["records"] == 7
+    details = analyze_tensorization(sample.get_all_tuning_records())
+    assert len(details["records"]) == 7

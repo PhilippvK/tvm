@@ -1,21 +1,32 @@
-import logging
-import argparse
-from pathlib import Path
-from typing import Union, Optional
-from collections import defaultdict
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Trace summaries and explicit schedule replay for MetaSchedule databases."""
 
-from tqdm import tqdm
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import tempfile
 
 import tvm
-from tvm import meta_schedule as ms
 from tvm import tir
-
-# from tvm.tir.analysis import estimate_tir_flops
-
-from .db_utils import load_ms_db_wrapper
-
-
 from tvm.tir import stmt_functor
+
+from .records import protect_output, read_records
+from .view_db import print_summary, summarize_records
 
 
 def structure_features(structure):
@@ -91,7 +102,7 @@ def analyze_final_mod(mod):
                     "var": node.loop_var.name,
                     "extent": extent,
                     "kind": str(node.kind),
-                    "annotations": dict(node.annotations),
+                    "annotations": {str(k): str(v) for k, v in node.annotations.items()},
                 }
 
                 result["loops"].append(loop_info)
@@ -332,383 +343,102 @@ def get_trace_block_names(trace):
     return block_names
 
 
+def summarize_traces(
+    records, *, replay=False, print_mod=False, print_trace=False, print_info=False, dump_dir=None
+):
+    """Count serialized instructions. Replay only for verification or TIR inspection."""
+    report = summarize_records(records)
+    annotations = Counter()
+    values = defaultdict(Counter)
+    instructions = Counter()
+    details = []
+    lowered = []
+    replayed = 0
+    if dump_dir and Path(dump_dir).exists():
+        raise ValueError(f"Trace dump already exists at {dump_dir}")
+    for idx, record in enumerate(records, 1):
+        for kind, inputs, attrs, _ in record.instructions:
+            instructions[kind] += 1
+            if kind == "Annotate" and attrs:
+                name = str(attrs[0])
+                annotations[name] += 1
+                if len(inputs) > 1:
+                    values[name][json.dumps(inputs[1], sort_keys=True)] += 1
+        row = {"record": idx}
+        if print_trace:
+            row["trace"] = record.trace
+        if replay or print_mod or print_info or dump_dir:
+            native = record.replay()
+            replayed += 1
+            if print_mod or print_info or dump_dir:
+                mod = native.as_measure_candidate().sch.mod
+                if print_mod:
+                    row["mod"] = mod.script()
+                if print_info:
+                    row["blocks"] = get_trace_block_names(native.trace)
+                    row["rules"] = detect_rule_usage_from_trace(native.trace)
+                    row["write_reuse"] = detect_write_reuse(native.trace)
+                    row["tir"] = analyze_final_mod(mod)
+                if dump_dir:
+                    lowered.append(tvm.lower(mod).script())
+        if len(row) > 1:
+            details.append(row)
+    if dump_dir:
+        dest = Path(dump_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp) / "dump"
+            stage.mkdir()
+            (stage / "lowered_mods.json").write_text(
+                json.dumps(lowered, indent=2) + "\n", encoding="utf-8"
+            )
+            stage.rename(dest)
+    report.update(
+        instructions=dict(instructions),
+        annotations=dict(annotations),
+        annotation_values={k: dict(v) for k, v in values.items()},
+        replayed=replayed,
+    )
+    if details:
+        report["details"] = details
+    return report
+
+
 def analyze_ms_db(
     in_db,
-    print_mod: bool = False,
-    print_trace: bool = False,
-    print_info: bool = False,
-    dump_dir: Optional[Union[str, Path]] = None,
+    print_mod=False,
+    print_trace=False,
+    print_info=False,
+    dump_dir=None,
+    *,
+    module_equality="structural",
+    limit=None,
+    replay=False,
 ):
-    # print("DB", in_db, dir(in_db))
-    recs = in_db.get_all_tuning_records()
-    # print("recs", recs, len(recs))
-    workloads = []
-    targets = []
-    annotation_hist = defaultdict(int)
-    annotation_val_hist = defaultdict(lambda: defaultdict(int))
-    inst_hist = defaultdict(int)
-    # TODO: handle postproc
-    original_mod_strs = []
-    pre_postproc_mod_strs = []
-    final_mod_strs = []
-    lowered_mod_strs = []
-
-    progress = True  # TODO: expose
-    # TODO: process_pool
-    for rec in tqdm(recs, disable=not progress):
-        # TEMP
-        # if len(lowered_mod_strs) > 10:
-        #     break
-        # print("rec.args_info", rec.args_info)
-        # args_info = rec.args_info
-        # print("rec.as_json()", rec.as_json())
-        # print("rec.run_secs", rec.run_secs)
-        # print("rec.timestamp", rec.timestamp)
-        # input("!")
-        target = rec.target
-        target_str = str(target)
-        # print("target", target, dir(target), type(target))
-        workload = rec.workload
-        # print("workload", workload, dir(workload))
-        if workload not in workloads:
-            workloads.append(workload)
-            # workload2args[workload] = args_info
-            # flops = estimate_tir_flops(workload.mod)
-            # workload2flops[workload] = flops
-        # workload2recs[workload].append(rec)
-        # print("workload.mod", workload.mod, dir(workload.mod))
-        # lowered_mod = tvm.lower(workload.mod)
-        # print("lowered_mod", lowered_mod)
-        sch_original = tir.Schedule(workload.mod)
-        trace_block_names = get_trace_block_names(rec.trace)
-        if print_mod:
-            print("sch.mod before apply", sch_original.mod)
-        original_mod_strs.append(str(sch_original.mod))
-        sch_pre_postproc = tir.Schedule(workload.mod)
-        rec.trace.apply_to_schedule(
-            sch_pre_postproc,
-            remove_postproc=True,
-        )
-        # print("sch", sch, dir(sch))
-        if print_mod:
-            print("sch.mod before postproc", sch_pre_postproc.mod)
-        pre_postproc_mod_strs.append(str(sch_pre_postproc.mod))
-        # TODO: do not hardcode block name!
-        # axis_labels = {
-        #     "T_matmul_NT": get_axis_labels(sch, "T_matmul_NT"),
-        # }
-        # axis_info = {
-        #     "T_matmul_NT": get_axis_info(sch_original, "T_matmul_NT"),
-        # }
-        axis_info = {}
-        for block_name in trace_block_names:
-            try:
-                axis_info[block_name] = get_axis_info(
-                    sch_original,
-                    block_name,
-                )
-            except tir.ScheduleError:
-                # Some blocks may only exist after transformations.
-                pass
-
-        # print("axis_labels", axis_labels)
-        if print_info:
-            print("axis_info", axis_info)
-        sch_final = tir.Schedule(workload.mod)
-        rec.trace.apply_to_schedule(
-            sch_final,
-            remove_postproc=False,
-        )
-        final_mod_strs.append(str(sch_final.mod))
-        # print("sch", sch, dir(sch))
-        if print_mod:
-            print("sch.mod after apply", sch_final.mod)
-        lowered_mod = tvm.lower(sch_final.mod)
-        if print_mod:
-            print("lowered_mod", lowered_mod)
-        lowered_mod_strs.append(str(lowered_mod))
-        # TODO: refactor mod analysis to other func/file
-        # input("!")
-        if target_str not in targets:
-            targets.append(target_str)
-        # target2recs[target_str].append(rec)
-        if print_trace:
-            print("rec.trace", rec.trace, dir(rec.trace))
-        # print("rec.trace.insts", rec.trace.insts, dir(rec.trace.insts))
-        # print("decisions", rec.trace.decisions)
-        output_decisions = {}
-        # decision_map = {}
-        raw_decision_map = {}
-        for inst, decision in rec.trace.decisions.items():
-            raw_decision_map[inst] = decision
-            # print("k2", k2, type(k2), dir(k2))
-            # print("v2", v2, type(v2), dir(v2))
-            outputs = inst.outputs
-            # print("outputs", outputs)
-            assert len(outputs) > 0
-
-            resolved_decision = decision
-
-            if inst.kind.name == "SampleCategorical":
-                # decision is the index into candidates.
-                #
-                # For:
-                #   candidates=[0, 16, 64, 512]
-                #   decision=3
-                #
-                # resolved_decision = 512
-                candidates = inst.attrs[0]
-                resolved_decision = candidates[int(decision)]
-            if len(outputs) == 1:
-                outp = outputs[0]
-                output_decisions[outp] = resolved_decision
-            else:
-                assert len(decision) == len(outputs)
-                for j, outp in enumerate(outputs):
-                    # print("outp", outp, type(outp), dir(outp))
-                    output_decisions[outp] = decision[j]
-        if print_info:
-            print("output_decisions", output_decisions)
-
-        # Map LoopRV -> descriptive name
-        # loop_names = {}
-        block_info = {}
-        loop_info = {}
-
-        # Map BlockRV -> descriptive name
-        block_names = {}
-
-        tiles = []
-        candidate_annotations = {}
-        structures = set()
-        for i, inst in enumerate(rec.trace.insts):
-            # print("i", i)
-            # print("inst", inst)
-            # print("inst", inst, dir(inst))
-            # print("inst.attrs", inst.attrs, dir(inst.attrs))
-            # print("inst.inputs", inst.inputs, dir(inst.inputs))
-            # print("inst.inputs", inst.outputs, dir(inst.outputs))
-            # print("inst.kind", inst.kind, dir(inst.kind))
-            # print("inst.kind.name", inst.kind.name, dir(inst.kind.name))
-            kind = inst.kind.name
-            inst_hist[kind] += 1
-
-            if kind == "GetBlock":
-                # Usually attrs contains block name + func name.
-                # For your trace this corresponds to:
-                # sch.get_block(name="T_matmul_NT", func_name="main")
-                block_name = str(inst.attrs[0])
-                for out in inst.outputs:
-                    block_info[out] = {
-                        "block": block_name,
-                        "source_block": block_name,
-                    }
-                for out in inst.outputs:
-                    block_names[out] = block_name
-
-            elif kind == "GetLoops":
-                assert len(inst.inputs) == 1
-                block_rv = inst.inputs[0]
-                info = block_info.get(block_rv)
-                block_name = info["source_block"] if info else None
-                # block_name = block_names.get(block_rv, "<unknown_block>")
-
-                # labels = axis_labels.get(block_name)
-                infos = axis_info.get(block_name)
-
-                for loop_idx, loop_rv in enumerate(inst.outputs):
-                    if infos is not None and loop_idx < len(infos):
-                        info = infos[loop_idx]
-
-                        loop_info[loop_rv] = {
-                            "block": block_name,
-                            "axis": info["label"],
-                            "axis_type": info["axis_type"],
-                        }
-                    else:
-                        loop_info[loop_rv] = {
-                            "block": block_name,
-                            "axis": f"L{loop_idx}",
-                            "axis_type": "U",
-                        }
-
-            elif kind == "Split":
-                src_loop = inst.inputs[0]
-                src_info = loop_info.get(src_loop)
-
-                if src_info is not None:
-                    for out_loop in inst.outputs:
-                        loop_info[out_loop] = dict(src_info)
-            elif kind == "Blockize":
-                target_loop = inst.inputs[0]
-                new_block = inst.outputs[0]
-
-                src = loop_info.get(target_loop)
-
-                if src is not None:
-                    block_info[new_block] = {
-                        "block": "<blockized>",
-                        "source_block": src["block"],
-                    }
-            elif kind == "SamplePerfectTile":
-                decision = raw_decision_map.get(inst)
-                if decision is None:
-                    continue
-                # tiles.append(tuple(int(x) for x in decision))
-                loop_rv = inst.inputs[0]
-                # loop_name = loop_names.get(loop_rv, str(loop_rv))
-                info = loop_info.get(
-                    loop_rv,
-                    {
-                        "block": "<unknown>",
-                        "axis": str(loop_rv),
-                        "axis_type": "U",
-                    },
-                )
-
-                tile = tuple(x for x in decision)
-
-                tiles.append(
-                    {
-                        "block": info["block"],
-                        "axis": info["axis"],
-                        "axis_type": info["axis_type"],
-                        "decision": tile,
-                    }
-                )
-            elif kind == "Annotate":
-                assert len(inst.attrs) == 1
-                key = inst.attrs[0]
-                # print("key", key, dir(key))
-                annotation_hist[key] += 1
-                assert len(inst.inputs) > 0
-                val = inst.inputs[-1]
-                # print("val", val, dir(val), type(val))
-                # if "unroll" in key:
-                if isinstance(val, tir.expr.Var):
-                    assert val in output_decisions
-                    val = output_decisions[val]
-                    # print("val_new", val)
-                    # print("inst", inst)
-                    # input("$$$")
-                candidate_annotations[key] = val
-                annotation_val_hist[key][val] += 1
-                if key == "meta_schedule.tiling_structure":
-                    structures.add(val)
-
-        # target2workloads[target_str].add(workload)
-        feats = {}
-        for structure in structures:
-            feats_ = structure_features(structure)
-            feats[structure] = feats_
-
-        write_reuse = detect_write_reuse(rec.trace)
-        parallel = candidate_annotations.get("meta_schedule.parallel")
-        vectorize = candidate_annotations.get("meta_schedule.vectorize")
-        unroll = candidate_annotations.get("meta_schedule.unroll_explicit")
-        removable = find_removable_tiling_levels(structure, tiles)
-        if print_info:
-            print("structures", structures)
-            print("feats", feats)
-            print("write_reuse", write_reuse)
-            print("parallel", parallel)
-            print("vectorize", vectorize)
-            print("unroll", unroll)
-            print("tiles", tiles)
-            print("removable", removable)
-        if len(removable) > 0:
-
-            new_structure, new_tiles = remove_tiling_levels(
-                structure,
-                tiles,
-                removable,
-            )
-
-            if print_info:
-                print("new_structure", new_structure)
-                print("new_tiles", new_tiles)
-        max_spatial_inner_factor = max(
-            (t["decision"][-1] for t in tiles if t["axis_type"] == "S"),
-            default=None,
-        )
-
-        max_reduction_inner_factor = max(
-            (t["decision"][-1] for t in tiles if t["axis_type"] == "R"),
-            default=None,
-        )
-
-        result = analyze_final_mod(sch_final.mod)
-        unroll_extents = [x["extent"] for x in result["unroll_loops"] if x["extent"] is not None]
-
-        max_unroll_loop_extent = max(unroll_extents, default=None)
-        vector_extents = [x["extent"] for x in result["vectorized_loops"] if x["extent"] is not None]
-
-        max_vectorized_extent = max(vector_extents, default=None)
-        rule_usage = detect_rule_usage_from_trace(rec.trace)
-        if print_info:
-            print("max_spatial_inner_factor", max_spatial_inner_factor)
-            print("max_reduction_inner_factor", max_reduction_inner_factor)
-            print("res", result)
-            print("max_unroll_loop_extent", max_unroll_loop_extent)
-            print("max_vectorized_extent", max_vectorized_extent)
-            print("rule_usage", rule_usage)
-            print("AddRFactor used:", rule_usage["AddRFactor"]["used"])
-            print("AutoInline used:", rule_usage["AutoInline"]["used"])
-
-    print("len(workloads)", len(workloads))
-    print("len(targets)", len(targets))
-    print("annotation_hist", annotation_hist)
-    print("annotation_val_hist", annotation_val_hist)
-    print("inst_hist", inst_hist)
-    # ---
-    # print("original_mod_strs[0]", original_mod_strs[0])
-    # print("original_mod_strs[-1]", original_mod_strs[-1])
-    # print("pre_postproc_mod_strs[0]", pre_postproc_mod_strs[0])
-    # print("pre_postproc_mod_strs[-1]", pre_postproc_mod_strs[-1])
-    # print("final_mod_strs[0]", final_mod_strs[0])
-    # print("final_mod_strs[-1]", final_mod_strs[-1])
-    # print("lowered_mod_strs[0]", lowered_mod_strs[0])
-    # print("lowered_mod_strs[-1]", lowered_mod_strs[-1])
-
-    print("original_mod_strs", len(original_mod_strs), len(set(original_mod_strs)))
-    print("pre_postproc_mod_strs", len(pre_postproc_mod_strs), len(set(pre_postproc_mod_strs)))
-    print("final_mod_strs", len(final_mod_strs), len(set(final_mod_strs)))
-    print("lowered_mod_strs", len(lowered_mod_strs), len(set(lowered_mod_strs)))
+    """Print a trace report and return the original three histogram dictionaries."""
     if dump_dir:
-        dump_dir = Path(dump_dir)
-        dump_dir.mkdir(exist_ok=True)
-        lowered_mods_file = dump_dir / "lowered_mods.json"
-        import json
-
-        with open(lowered_mods_file, "w") as f:
-            json.dump(lowered_mod_strs, f, indent=0)
-    return annotation_hist, annotation_val_hist, inst_hist
+        protect_output(Path(dump_dir), [in_db])
+    records = read_records(in_db, module_equality, limit)
+    report = summarize_traces(
+        records,
+        replay=replay,
+        print_mod=print_mod,
+        print_trace=print_trace,
+        print_info=print_info,
+        dump_dir=dump_dir,
+    )
+    print_summary(report)
+    return report["annotations"], report["annotation_values"], report["instructions"]
 
 
 def analyze_ms_db_wrapper(
-    db_arg,
-    print_mod: bool = False,
-    print_trace: bool = False,
-    print_info: bool = False,
-    dump_dir: Optional[Union[str, Path]] = None,
+    db_arg, print_mod=False, print_trace=False, print_info=False, dump_dir=None, **options
 ):
-    db = load_ms_db_wrapper(db_arg)
-    # print("db", db)
-    assert isinstance(db, ms.Database)
-    _ = analyze_ms_db(db, print_mod=print_mod, print_trace=print_trace, print_info=print_info, dump_dir=dump_dir)
+    return analyze_ms_db(db_arg, print_mod, print_trace, print_info, dump_dir, **options)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("db", type=str, help="input file/dir")
-    parser.add_argument("--dump", type=str, default=None, help="TODO")
-    parser.add_argument("--print-mod", action="store_true", help="TODO")
-    parser.add_argument("--print-trace", action="store_true", help="TODO")
-    parser.add_argument("--print-info", action="store_true", help="TODO")
+    import sys
+    from tvm.driver.flex.main import main
 
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO)
-
-    analyze_ms_db_wrapper(
-        args.db, print_mod=args.print_mod, print_trace=args.print_trace, print_info=args.print_info, dump_dir=args.dump
-    )
+    sys.exit(main(["db", "analyze-traces", *sys.argv[1:]]))
