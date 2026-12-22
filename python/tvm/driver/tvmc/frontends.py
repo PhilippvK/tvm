@@ -446,6 +446,8 @@ def load_model(
     path: str,
     model_format: Optional[str] = None,
     shape_dict: Optional[Dict[str, List[int]]] = None,
+    *,
+    tflite_double_rounding: bool = False,
     **kwargs,
 ):
     """Load a model from a supported framework and convert it
@@ -460,6 +462,8 @@ def load_model(
         If not specified, this will be inferred from the file type.
     shape_dict : dict, optional
         Mapping from input names to their shapes.
+    tflite_double_rounding : bool, optional
+        Enable TFLite-specific int8 import and Q31 lowering for TFLite inputs.
 
     Returns
     -------
@@ -473,6 +477,8 @@ def load_model(
     else:
         frontend = guess_frontend(path)
 
+    if tflite_double_rounding and isinstance(frontend, TFLiteFrontend):
+        kwargs["tflite_double_rounding"] = True
     mod, params = frontend.load(path, shape_dict, **kwargs)
 
     return TVMCModel(mod, params)

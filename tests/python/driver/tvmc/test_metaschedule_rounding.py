@@ -78,20 +78,23 @@ def test_double_rounding_in_local_builder():
 
 
 @tvm.testing.requires_llvm
-@pytest.mark.parametrize("enabled", [False, True])
-def test_tvmc_selects_builder_policy(monkeypatch, enabled):
+@pytest.mark.parametrize("enabled, imported", [(False, False), (True, False), (False, True)])
+def test_tvmc_selects_builder_policy(monkeypatch, enabled, imported):
     """Stop at builder selection. No runner, task measurements or search are needed."""
     x = relay.var("x", shape=(2, 8))
     weight = relay.const(np.ones((4, 8), dtype="float32"))
     mod = tvm.IRModule.from_expr(relay.Function([x], relay.nn.dense(x, weight)))
+    if imported:
+        mod = mod.with_attr(OPTION, True)
+    expected = enabled or imported
     model = tvmc.TVMCModel(mod, {})
 
     class BuilderSelected(Exception):
         pass
 
     def observe_builder(*, f_build, **kwargs):
-        assert f_build is (_build_with_double_rounding if enabled else None)
-        assert bool(tvm.transform.PassContext.current().config.get(OPTION)) == enabled
+        assert f_build is (_build_with_double_rounding if expected else None)
+        assert bool(tvm.transform.PassContext.current().config.get(OPTION)) == expected
         raise BuilderSelected
 
     monkeypatch.setattr(ms.runner, "LocalRunner", lambda **kwargs: None)

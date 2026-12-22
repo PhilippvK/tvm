@@ -28,7 +28,7 @@ def add_rounding_argument(parser):
     parser.add_argument(
         "--tflite-double-rounding",
         action="store_true",
-        help="Use TFLite double rounding for TVM-generated signed Q31 requantization.",
+        help="Preserve TFLite int8 rounding during import and signed Q31 lowering.",
     )
 
 

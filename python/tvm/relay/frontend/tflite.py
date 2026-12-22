@@ -73,6 +73,7 @@ class OperatorConverter(object):
         self.builtin_options = build_str_map(BuiltinOptions())
         self.prefetched_nodes = {}
         self.allow_custom_ops = False
+        self.tflite_double_rounding = False
 
         # Add more operators
         self.convert_map = {
@@ -1324,6 +1325,42 @@ class OperatorConverter(object):
 
         return out
 
+    @staticmethod
+    def _int8_residual_add(
+        lhs,
+        rhs,
+        lhs_scale,
+        lhs_zero_point,
+        rhs_scale,
+        rhs_zero_point,
+        output_scale,
+        output_zero_point,
+    ):
+        """Accumulate both inputs with TFLite's 20 fractional bits before rounding to int8."""
+        common = 2.0 * max(get_scalar_from_constant(lhs_scale), get_scalar_from_constant(rhs_scale))
+        zero = relay.const(0, "int32")
+        shift = 1 << 20
+
+        def normalize(value, scale, offset):
+            # A centered int8 input has magnitude at most 255. Each multiplier
+            # is at most 1/2, so the shifted operands and their sum fit int32.
+            shifted = (relay.cast(value, "int32") - offset) * relay.const(shift)
+            return _qnn.op.requantize(
+                shifted, scale, zero, relay.const(common, "float32"), zero, out_dtype="int32"
+            )
+
+        total = normalize(lhs, lhs_scale, lhs_zero_point) + normalize(
+            rhs, rhs_scale, rhs_zero_point
+        )
+        return _qnn.op.requantize(
+            total,
+            relay.const(common / shift, "float32"),
+            zero,
+            output_scale,
+            output_zero_point,
+            out_dtype="int8",
+        )
+
     def _convert_elemwise(self, relay_op, op, ignore_qnn_params=False, comparison_op=False):
         """Generic method to Convert TFLite elemwise"""
         try:
@@ -1360,6 +1397,16 @@ class OperatorConverter(object):
         if not ignore_qnn_params and lhs_tensor.qnn_params:
             assert rhs_tensor.qnn_params, "Both tensors should be quantized."
             assert output_tensor.qnn_params, "Output tensor should be quantized."
+            if (
+                self.tflite_double_rounding
+                and relay_op is _qnn.op.add
+                and all(
+                    self.get_tensor_type_str(t.tensor.Type()) == "int8"
+                    and not t.qnn_params["scale"].data.shape
+                    for t in (lhs_tensor, rhs_tensor, output_tensor)
+                )
+            ):
+                relay_op = self._int8_residual_add
             out = relay_op(
                 lhs=lhs_expr,
                 rhs=rhs_expr,
@@ -4145,7 +4192,14 @@ def _input_type(model):
     return shape_dict, dtype_dict
 
 
-def from_tflite(model, shape_dict=None, dtype_dict=None, op_converter=OperatorConverter):
+def from_tflite(
+    model,
+    shape_dict=None,
+    dtype_dict=None,
+    op_converter=OperatorConverter,
+    *,
+    tflite_double_rounding=False,
+):
     """Convert from tflite model into compatible relay Function.
 
     Parameters
@@ -4158,6 +4212,11 @@ def from_tflite(model, shape_dict=None, dtype_dict=None, op_converter=OperatorCo
 
     dtype_dict : dict of str to str
         Input types of the model.
+
+    tflite_double_rounding : bool, optional
+        Preserve TFLite int8 rounding during import. TVMC propagates this choice
+        to lowering. Direct Relay builds must also enable tir.tflite_double_rounding
+        in the PassContext for Q31 arithmetic.
 
     Returns
     -------
@@ -4209,6 +4268,8 @@ def from_tflite(model, shape_dict=None, dtype_dict=None, op_converter=OperatorCo
 
     # op code in model
     op_converter = op_converter(model, subgraph, exp_tab)
+    if tflite_double_rounding:
+        op_converter.tflite_double_rounding = True
     op_converter.check_unsupported_ops()
     op_converter.convert_op_to_relay()
 
@@ -4227,4 +4288,6 @@ def from_tflite(model, shape_dict=None, dtype_dict=None, op_converter=OperatorCo
     )
     func = _function.Function(analysis.free_vars(outputs), outputs, attrs=attrs)
     mod = IRModule.from_expr(func)
+    if tflite_double_rounding:
+        mod = mod.with_attr("tir.tflite_double_rounding", True)
     return mod, params

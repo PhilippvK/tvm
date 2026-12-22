@@ -81,7 +81,9 @@ def model_bytes(op, tensors, inputs, options, weights=None):
     )
     code = getattr(tflite.BuiltinOperator, op)
     opcode = table(
-        "OperatorCode", BuiltinCode=code, DeprecatedBuiltinCode=code,
+        "OperatorCode",
+        BuiltinCode=code,
+        DeprecatedBuiltinCode=code,
         Version=4 if weights is not None else 2,
     )
     buffers = [table("Buffer")]
@@ -134,3 +136,78 @@ def test_sse_integer_requantization(tmp_path):
         actual = compile_run(tmp_path, model, {"x": data}, enabled, "llvm -mcpu=penryn")
         expected = double if enabled else single
         np.testing.assert_array_equal(actual, expected.clip(-128, 127).astype("int8"))
+
+
+def q31(values, multiplier):
+    """Integer reference with a remainder threshold for signed power-of-two division."""
+    fraction, exponent = np.frexp(float(multiplier))
+    significand = int(np.floor(fraction * (1 << 31) + 0.5))
+    if significand == 1 << 31:
+        significand >>= 1
+        exponent += 1
+    if exponent < -31:
+        return np.zeros_like(values)
+    product = (values << max(int(exponent), 0)) * significand
+    high = np.minimum((product + (1 << 30)) >> 31, (1 << 31) - 1)
+    bits = max(-int(exponent), 0)
+    mask = (1 << bits) - 1
+    threshold = (mask >> 1) + (high < 0)
+    return (high >> bits) + ((high & mask) > threshold)
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("scales", [(0.125, 0.25, 0.5), (0.117, 0.059, 0.031)])
+@pytest.mark.parametrize("relu", [False, True])
+def test_int8_residual(tmp_path, scales, relu):
+    lhs = np.arange(-128, 128, dtype="int8").reshape(16, 16)
+    rhs = np.arange(-120, 120, 15, dtype="int8")[None, :]
+    a, b, out = map(float, np.array(scales, dtype="float32"))
+    path = tmp_path / "add.tflite"
+    activation = tflite.ActivationFunctionType.RELU if relu else 0
+    path.write_bytes(
+        model_bytes(
+            "ADD",
+            [("x", lhs.shape, a, -7), ("z", rhs.shape, b, 13), ("y", lhs.shape, out, -3)],
+            [0, 1],
+            ("AddOptions", {"FusedActivationFunction": activation}),
+        )
+    )
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    assert "qnn.add" not in str(model.mod)
+    assert str(model.mod).count("qnn.requantize") == 3
+    actual = compile_run(tmp_path, model, {"x": lhs, "z": rhs}, True)
+    scale = 2 * max(a, b)
+    left = q31((lhs.astype("int64") + 7) << 20, a / scale)
+    right = q31((rhs.astype("int64") - 13) << 20, b / scale)
+    expected = q31(left + right, scale / ((1 << 20) * out)) - 3
+    np.testing.assert_array_equal(actual, expected.clip(-3 if relu else -128, 127).astype("int8"))
+    assert "qnn.add" in str(tvmc.load(str(path)).mod)
+
+
+def test_uint8_residual_unchanged(tmp_path):
+    path = tmp_path / "unsigned.tflite"
+    tensors = [(name, (2,), 0.5, 127, "UINT8") for name in ("lhs", "rhs", "out")]
+    path.write_bytes(model_bytes("ADD", tensors, [0, 1], ("AddOptions", {})))
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    assert "qnn.add" in str(model.mod)
+
+
+@tvm.testing.requires_llvm
+def test_tvmc_import_policy(tmp_path):
+    """The CLI must select ADD semantics before loading, even for an inferred frontend."""
+    from tvm.driver.tvmc.main import _main
+
+    path = tmp_path / "add.tflite"
+    tensors = [("x", (2,), 0.25, 0), ("z", (2,), 0.25, 0), ("y", (2,), 1.0, 0)]
+    path.write_bytes(model_bytes("ADD", tensors, [0, 1], ("AddOptions", {})))
+    inputs = {name: np.array([-1, 1], dtype="int8") for name in ("x", "z")}
+    output = str(tmp_path / "cli.tar")
+    _main(["compile", "--target", "llvm", "--tflite-double-rounding", "-o", output, str(path)])
+    result = tvmc.run(tvmc.TVMCPackage(output), device="cpu", inputs=inputs)
+    np.testing.assert_array_equal(result.outputs["output_0"], [-1, 1])
+
+    # The import policy also travels with the model in the Python driver.
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    package = tvmc.compile(model, target="llvm", package_path=str(tmp_path / "api.tar"))
+    result = tvmc.run(package, device="cpu", inputs=inputs)
+    np.testing.assert_array_equal(result.outputs["output_0"], [-1, 1])

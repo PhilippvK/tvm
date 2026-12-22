@@ -356,7 +356,12 @@ def tune_handler(args):
     args: argparse.Namespace
         Arguments from command line parser.
     """
-    tvmc_model = frontends.load_model(args.FILE, args.model_format, shape_dict=args.input_shapes)
+    tvmc_model = frontends.load_model(
+        args.FILE,
+        args.model_format,
+        shape_dict=args.input_shapes,
+        tflite_double_rounding=args.tflite_double_rounding,
+    )
 
     options = get_and_check_options(args.project_option, args.valid_options)
 

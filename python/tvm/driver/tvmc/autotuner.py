@@ -394,7 +394,12 @@ def drive_tune(args):
             f"Input file '{args.FILE}' doesn't exist, is a broken symbolic link, or a directory."
         )
 
-    tvmc_model = frontends.load_model(args.FILE, args.model_format, shape_dict=args.input_shapes)
+    tvmc_model = frontends.load_model(
+        args.FILE,
+        args.model_format,
+        shape_dict=args.input_shapes,
+        tflite_double_rounding=args.tflite_double_rounding,
+    )
 
     # Specify hardware parameters, although they'll only be used if autoscheduling.
     hardware_params = auto_scheduler.HardwareParams(
@@ -763,7 +768,7 @@ def tune_model(
     if extra_config:
         assert isinstance(extra_config, dict)
         config.update(extra_config)
-    if tflite_double_rounding:
+    if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
 
     with tvm.transform.PassContext(opt_level=opt_level, config=config, disabled_pass=disabled_pass), target:

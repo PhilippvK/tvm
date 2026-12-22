@@ -338,7 +338,12 @@ def drive_compile(args):
             f"Input file '{args.FILE}' doesn't exist, is a broken symbolic link, or a directory."
         )
 
-    tvmc_model = frontends.load_model(args.FILE, args.model_format, args.input_shapes)
+    tvmc_model = frontends.load_model(
+        args.FILE,
+        args.model_format,
+        shape_dict=args.input_shapes,
+        tflite_double_rounding=args.tflite_double_rounding,
+    )
 
     dump_code = [x.strip() for x in args.dump_code.split(",")] if args.dump_code else None
 
@@ -526,7 +531,7 @@ def compile_model(
     dumps = {}
 
     config = parse_configs(pass_context_configs)
-    if tflite_double_rounding:
+    if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
     if any(f"tir{i}" in dump_code for i in range(4)) or "tir" in dump_code:
         config, dumps = add_tir_to_dumps(config, dumps, dump_code)
