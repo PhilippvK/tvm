@@ -2630,8 +2630,25 @@ class OperatorConverter(object):
                     "TFLite avg_pool2dreshape requires input and output scale"
                     "and zero points to be equal"
                 )
-                out = _op.cast(in_expr, dtype="int32")
-                out = _op.nn.avg_pool2d(out, **params)
+                if (
+                    self.tflite_double_rounding
+                    and output_tensor_type_str == "int8"
+                    and self.get_tensor_type_str(input_tensor.tensor.Type()) == "int8"
+                    and (input_h, input_w) == (filter_h, filter_w)
+                    and not any(params["padding"])
+                ):
+                    # TFLite rounds the signed integer average away from zero at ties.
+                    # Include the bias in the bound before narrowing to int32.
+                    count = filter_h * filter_w
+                    if count <= 0:
+                        raise tvm.error.OpAttributeInvalid("Empty TFLite global pooling window")
+                    dtype = "int32" if 128 * count + count // 2 <= (1 << 31) - 1 else "int64"
+                    total = relay.sum(_op.cast(in_expr, dtype), axis=[1, 2], keepdims=True)
+                    half = relay.const(count // 2, dtype)
+                    biased = relay.where(total >= relay.const(0, dtype), total + half, total - half)
+                    out = relay.divide(biased, relay.const(count, dtype))
+                else:
+                    out = _op.nn.avg_pool2d(_op.cast(in_expr, dtype="int32"), **params)
                 out = _op.cast(out, dtype=output_tensor_type_str)
             else:
                 out = _op.nn.avg_pool2d(in_expr, **params)

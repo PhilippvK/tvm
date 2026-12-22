@@ -211,3 +211,76 @@ def test_tvmc_import_policy(tmp_path):
     package = tvmc.compile(model, target="llvm", package_path=str(tmp_path / "api.tar"))
     result = tvmc.run(package, device="cpu", inputs=inputs)
     np.testing.assert_array_equal(result.outputs["output_0"], [-1, 1])
+
+
+def pool_model(shape, size, dtype="INT8", padding="VALID", relu=False):
+    height, width = size
+    zero = -3 if dtype == "INT8" else 123
+    oh, ow = shape[1:3]
+    if padding == "VALID":
+        oh, ow = oh - height + 1, ow - width + 1
+    output = (shape[0], oh, ow, shape[3])
+    return model_bytes(
+        "AVERAGE_POOL_2D",
+        [("x", shape, 0.125, zero, dtype), ("y", output, 0.125, zero, dtype)],
+        [0],
+        (
+            "Pool2DOptions",
+            {
+                "FilterHeight": height,
+                "FilterWidth": width,
+                "StrideH": 1,
+                "StrideW": 1,
+                "Padding": getattr(tflite.Padding, padding),
+                "FusedActivationFunction": tflite.ActivationFunctionType.RELU if relu else 0,
+            },
+        ),
+    )
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("height, width", [(1, 2), (1, 3), (2, 2), (1, 5)])
+@pytest.mark.parametrize("relu", [False, True])
+def test_int8_global_average(tmp_path, height, width, relu):
+    size = height * width
+    data = np.zeros((2, height, width, 8), dtype="int8")
+    # Include both signs of ties, values next to ties, saturation boundaries and zero.
+    data[0, 0, 0] = [1, -1, 2, -2, 3, -3, 0, 7]
+    data[1] = [-128, 127, 0, 4, -4, 8, -8, 63]
+    path = tmp_path / "pool.tflite"
+    path.write_bytes(pool_model(data.shape, (height, width), relu=relu))
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    total = data.astype("int64").sum(axis=(1, 2), keepdims=True)
+    expected = np.sign(total) * ((np.abs(total) + size // 2) // size)
+    actual = compile_run(tmp_path, model, {"x": data}, True)
+    np.testing.assert_array_equal(actual, expected.clip(-3 if relu else -128, 127).astype("int8"))
+    assert "nn.avg_pool2d" in str(tvmc.load(str(path)).mod)
+
+
+@pytest.mark.parametrize(
+    "size, dtype, padding",
+    [((2, 2), "INT8", "VALID"), ((3, 3), "INT8", "SAME"), ((3, 3), "UINT8", "VALID")],
+)
+def test_other_average_pooling_unchanged(tmp_path, size, dtype, padding):
+    path = tmp_path / "pool.tflite"
+    path.write_bytes(pool_model((1, 3, 3, 1), size, dtype, padding))
+    default = tvmc.load(str(path)).mod
+    enabled = tvmc.load(str(path), tflite_double_rounding=True).mod
+    tvm.ir.assert_structural_equal(default["main"], enabled["main"])
+    assert "nn.avg_pool2d" in str(enabled)
+
+
+def test_large_global_average_widens_before_sum(tmp_path):
+    """The negative extreme and the rounding bias must both fit the accumulator."""
+    path = tmp_path / "large.tflite"
+    path.write_bytes(pool_model((1, 4096, 4096, 1), (4096, 4096)))
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    typed = tvm.relay.transform.InferType()(model.mod)
+    reductions = []
+
+    def observe(node):
+        if isinstance(node, tvm.relay.Call) and node.op == tvm.ir.Op.get("sum"):
+            reductions.append(node.checked_type.dtype)
+
+    tvm.relay.analysis.post_order_visit(typed["main"].body, observe)
+    assert reductions == ["int64"]
