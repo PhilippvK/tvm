@@ -701,11 +701,9 @@ def run_module(
                 # RPC does not support datatypes such as Array and Map,
                 # fallback to obtaining input information from graph json.
                 if tvmc_package.executor_type == "aot":
-                    input_name = "input_1"
-                    input_shape = (1, 640)
-                    input_dtype = "int8"
-                    shape_dict = {input_name: input_shape}
-                    dtype_dict = {input_name: input_dtype}
+                    # AotModule queries individual input tensors over RPC and
+                    # constructs the shape and dtype dictionaries on the host.
+                    shape_dict, dtype_dict = module.get_input_info()
                 else:
                     shape_dict, dtype_dict = get_input_info(tvmc_package.graph, tvmc_package.params)
             else:
