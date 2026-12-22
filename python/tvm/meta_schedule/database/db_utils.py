@@ -26,6 +26,7 @@ import tempfile
 from typing import NamedTuple
 
 from tvm import meta_schedule as ms
+from tvm.error import TVMError
 
 
 EQUALITY_MODES = ("structural", "ignore-ndarray", "anchor-block")
@@ -125,9 +126,25 @@ def validate_options(module_equality, limit):
 def _load(source, module_equality, limit, *, archive=False):
     validate_options(module_equality, limit)
     with database_paths(source) as paths:
-        db = ms.database.JSONDatabase(
-            *map(str, paths), allow_missing=False, module_equality=module_equality, limit=limit
-        )
+
+        def open_native():
+            return ms.database.JSONDatabase(
+                *map(str, paths), allow_missing=False, module_equality=module_equality, limit=limit
+            )
+
+        try:
+            db = open_native()
+        except (ValueError, TVMError) as err:
+            # The fast native path handles ordinary records. On replay failure,
+            # identify the row and lazily prepare only requested intrinsics.
+            from .records import read_records
+
+            records = read_records(paths.workload, module_equality, limit)
+            for record in records:
+                record.replay()
+            if not any(record.intrinsics for record in records):
+                raise ValueError(f"Unable to load MetaSchedule database {source}. {err}") from err
+            db = open_native()
         if archive:
             # Do not expose a JSONDatabase pointing into a deleted temporary directory.
             memory = ms.database.MemoryDatabase(module_equality=module_equality)

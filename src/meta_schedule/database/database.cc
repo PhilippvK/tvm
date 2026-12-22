@@ -216,9 +216,13 @@ TuningRecord TuningRecord::FromJSON(const ObjectRef& json_obj, const Workload& w
       trace = sch->trace().value();
     }
   } catch (const std::runtime_error& e) {  // includes tvm::Error and dmlc::Error
-    // TODO: check err string?
-    if (!reg_rvv_intrins) {
-      return FromJSON(json_obj, workload, true);
+    // A missing RVV callback must not hide an unrelated trace or target error.
+    if (!reg_rvv_intrins && target.defined() &&
+        runtime::Registry::Get("tir.tensor_intrin.register_rvv_isa_intrinsics")) {
+      std::string triple = target.value()->GetAttr<String>("mtriple").value_or("");
+      if (triple.rfind("riscv", 0) == 0) {
+        return FromJSON(json_obj, workload, true);
+      }
     }
     LOG(FATAL) << "ValueError: Unable to parse the JSON object: " << json_obj
                << "\nThe error is: " << e.what();
