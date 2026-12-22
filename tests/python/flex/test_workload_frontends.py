@@ -47,16 +47,17 @@ def load_onnx(tmp_path, nodes, inputs, output, constants=(), microsoft=False):
     return flex.load(str(path))
 
 
-def add_model(tmp_path, kind):
+def add_model(tmp_path, kind, output_scale=0.25):
     dtype = onnx.TensorProto.FLOAT if kind == "fp32" else onnx.TensorProto.INT8
     x, z, y = [helper.make_tensor_value_info(name, dtype, [1, 4]) for name in ("x", "z", "y")]
     params = [("s", np.array(0.25, "float32")), ("zp", np.array(0, "int8"))]
+    params.append(("ys", np.array(output_scale, "float32")))
     node = helper.make_node
     if kind == "qoperator":
         nodes = [
             node(
                 "QLinearAdd",
-                ["x", "s", "zp", "z", "s", "zp", "s", "zp"],
+                ["x", "s", "zp", "z", "s", "zp", "ys", "zp"],
                 ["y"],
                 domain="com.microsoft",
             )
@@ -66,7 +67,7 @@ def add_model(tmp_path, kind):
             node("DequantizeLinear", ["x", "s", "zp"], ["a"]),
             node("DequantizeLinear", ["z", "s", "zp"], ["b"]),
             node("Add", ["a", "b"], ["c"]),
-            node("QuantizeLinear", ["c", "s", "zp"], ["y"]),
+            node("QuantizeLinear", ["c", "ys", "zp"], ["y"]),
         ]
     else:
         params = ()
@@ -170,3 +171,24 @@ def test_onnx_cli_and_loaded_model_metadata(tmp_path, capsys):
     assert main(args) == 4
     captured = capsys.readouterr()
     assert captured.err and not captured.out and "Traceback" not in captured.err
+
+
+@tvm.testing.requires_llvm
+def test_distinct_onnx_rounding_boundaries(tmp_path):
+    """Keep the inherited per-operand rounding boundary visible."""
+    x = np.array([[2, -2, 6, -6]], "int8")
+    inputs = {"x": x, "z": x}
+    qoperator = add_model(tmp_path, "qoperator", output_scale=1.0)
+    qdq = add_model(tmp_path, "qdq", output_scale=1.0)
+    # Each input has scale 1/4. The exact combined result has no final ties.
+    exact = (x.astype("int32") // 2).astype("int8")
+    separately_rounded = (2 * ((x.astype("int32") + 2) // 4)).astype("int8")
+    assert not np.array_equal(exact, separately_rounded)
+    np.testing.assert_array_equal(run(qdq, inputs, tmp_path), exact)
+    np.testing.assert_array_equal(run(qoperator, inputs, tmp_path), separately_rounded)
+    direct_report = flex.describe(qoperator)
+    qdq_report = flex.describe(qdq)
+    assert direct_report.workloads.keys().isdisjoint(qdq_report.workloads)
+    assert "before addition" in " ".join(direct_report.warnings)
+    assert not qdq_report.warnings
+    assert next(iter(direct_report.workloads.values())).attributes["rescale"] == "per_input"

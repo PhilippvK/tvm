@@ -209,6 +209,13 @@ class _Graph:
         self.workloads.setdefault(key, workload)
         if not workload.supported:
             self.warnings.append(f"{call_id}: unsupported operator {name}")
+        elif name == "qnn.add":
+            lhs, rhs, output = workload.quantization
+            if any(q.scale is None or q.scale != output.scale for q in (lhs, rhs)):
+                self.warnings.append(
+                    f"{call_id}: qnn.add may round each operand before addition. "
+                    "A QDQ add may give different results."
+                )
         span = expr.span
         source = str(span.source_name.name) if isinstance(span, tvm.ir.Span) else None
         self.calls.append(

@@ -120,6 +120,8 @@ def describe_call(name, attrs, inputs, outputs, values, double_rounding):
                 metadata["saturation"] = integer_range(q.dtype)
             else:
                 tensors[q.index] = replace(tensors[q.index], logical_dtype="real")
+        if name == "qnn.add":
+            metadata["rescale"] = "per_input"
         if name in ("qnn.requantize", "qnn.add"):
             metadata.update(_settings(attrs, double_rounding))
         if name == "qnn.quantize":
