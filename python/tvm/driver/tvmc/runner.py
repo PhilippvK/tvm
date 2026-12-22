@@ -162,6 +162,8 @@ def add_run_parser(subparsers, main_parser, json_params, *, argv=None, micro=Fal
             parser.set_defaults(**entry)
         if micro:
             parser.set_defaults(device="micro")
+            if argv[1:2] != ["run"]:
+                return
     disposable_parser = TVMCSuppressedArgumentParser(main_parser)
     try:
         known_args, _ = disposable_parser.parse_known_args(argv)

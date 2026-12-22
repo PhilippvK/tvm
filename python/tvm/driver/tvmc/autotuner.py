@@ -118,8 +118,12 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
         metavar="[0-3]",
         help="specify which optimization level to use. Defaults to '3'.",
     )
-    generate_registry_args(parser, Executor, "graph")
-    generate_registry_args(parser, Runtime, "cpp")
+    generate_registry_args(parser, Executor, "aot" if micro else "graph")
+    generate_registry_args(parser, Runtime, "crt" if micro else "cpp")
+    if micro:
+        parser.set_defaults(
+            runtime_crt_system_lib=True, enable_autoscheduler=False, rpc_key=None, rpc_tracker=None
+        )
     parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity.")
     parser.add_argument(
         "--parallel",
@@ -152,7 +156,10 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
         help="the host compilation target.",
     )
 
-    parser.add_argument("--timeout", type=int, default=10, help="compilation timeout, in seconds")
+    parser.add_argument(
+        "--timeout", type=int, default=None if micro else 10,
+        help="worker timeout in seconds (10 for host, 90 for microTVM MetaSchedule)",
+    )
     parser.add_argument(
         "--trials",
         type=int,
@@ -180,17 +187,16 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
             help="enable tuning the graph through the AutoScheduler tuner",
             action="store_true",
         )
-    if not micro or metaschedule_only:
-        parser.add_argument(
-            "--tasks",
-            default="all",
-            help="which tasks should be tuned, i.e. 0 0,2 3-5 all list",
-        )
-        parser.add_argument(
-            "--enable-metascheduler",
-            help="enable tuning the graph through the MetaScheduler tuner",
-            action="store_true",
-        )
+    parser.add_argument(
+        "--tasks",
+        default="all",
+        help="which tasks should be tuned, i.e. 0 0,2 3-5 all list",
+    )
+    parser.add_argument(
+        "--enable-metascheduler",
+        help="enable tuning the graph through the MetaScheduler tuner",
+        action="store_true",
+    )
 
     if not micro and not metaschedule_only:
         auto_scheduler_group = parser.add_argument_group(
@@ -288,17 +294,17 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-rules",
-        default="from-target",
+        default="micro" if micro else "from-target",
         help="",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-postprocs",
-        default="from-target",
+        default="micro" if micro else "from-target",
         help="",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-mutator-probs",
-        default="from-target",
+        default="micro" if micro else "from-target",
         help="",
     )
     meta_scheduler_group.add_argument(
@@ -384,7 +390,7 @@ def add_tune_parser(subparsers, _, json_params, *, metaschedule_only=False):
         parser.set_defaults(**one_entry)
 
 
-def drive_tune(args):
+def drive_tune(args, *, micro_template_dir=None, micro_project_options=None):
     """Invoke auto-tuning with command line arguments
 
     Parameters
@@ -434,7 +440,7 @@ def drive_tune(args):
 
     transform_args = parse_graph_transform_args(args)
     legacy_options = {}
-    if hasattr(args, "tuner"):
+    if not args.enable_metascheduler:
         legacy_options = dict(
             tuner=args.tuner,
             log_estimated_latency=args.log_estimated_latency,
@@ -454,6 +460,8 @@ def drive_tune(args):
             prior_records=args.tuning_records,
             enable_autoscheduler=args.enable_autoscheduler,
             enable_metascheduler=args.enable_metascheduler,
+            micro_template_dir=micro_template_dir,
+            micro_project_options=micro_project_options,
             rpc_key=args.rpc_key,
             hostname=rpc_hostname,
             port=rpc_port,
@@ -580,8 +588,8 @@ def tune_model(
     tvmc_model: TVMCModel,
     target: str,
     opt_level: int = 3,
-    executor: Optional[Executor] = Executor("graph"),
-    runtime: Optional[Runtime] = Runtime("cpp"),
+    executor: Optional[Executor] = None,
+    runtime: Optional[Runtime] = None,
     tuning_records: Optional[str] = None,
     prior_records: Optional[str] = None,
     enable_autoscheduler: bool = False,
@@ -597,10 +605,10 @@ def tune_model(
     tuner: str = "xgb",
     min_repeat_ms: Optional[int] = None,
     early_stopping: Optional[int] = None,
-    timeout: int = 10,
+    timeout: Optional[int] = None,
     repeat: int = 1,
-    number: int = 10,
-    parallel: int = 4,
+    number: Optional[int] = None,
+    parallel: Optional[int] = None,
     hardware_params: Optional[HardwareParams] = None,
     include_simple_tasks: bool = False,
     log_estimated_latency: bool = False,
@@ -608,9 +616,9 @@ def tune_model(
     autoscheduler_policy: Optional[str] = None,
     autoscheduler_model: Optional[str] = "xgb",
     metascheduler_space: str = "post-order-apply",
-    metascheduler_rules: str = "from-target",
-    metascheduler_postprocs: str = "from-target",
-    metascheduler_mutator_probs: str = "from-target",
+    metascheduler_rules: Optional[str] = None,
+    metascheduler_postprocs: Optional[str] = None,
+    metascheduler_mutator_probs: Optional[str] = None,
     metascheduler_model: str = "xgb",
     metascheduler_strategy: str = "evolutionary",
     metascheduler_scheduler: str = "gradient",
@@ -631,6 +639,8 @@ def tune_model(
     tflite_double_rounding: bool = False,
     disable_legalize: bool = False,
     disable_legalize_ops: Optional[Union[str, List[str]]] = None,
+    micro_template_dir: Optional[str] = None,
+    micro_project_options: Optional[Dict[str, Any]] = None,
 ):
     """Use tuning to automatically optimize the functions in a model.
 
@@ -757,6 +767,11 @@ def tune_model(
         Specify a custom build_funtion for the tuning process.
     extra_config : dict, optional
         Config which will be applied  to PassContext for task extraction and tuning.
+    micro_template_dir : str, optional
+        Use a microTVM Project API template with a CRT system library and a local project runner.
+        This requires MetaSchedule. Defaults to AOT, one worker and one execution per repeat.
+    micro_project_options : dict, optional
+        Template-specific options to pass to project generation.
     si_prefix : str
         SI prefix for FLOPS. Only used by AutoTVM.
 
@@ -765,6 +780,28 @@ def tune_model(
     tuning_records : str
         The path to the produced tuning log file.
     """
+    is_micro = micro_template_dir is not None
+    if is_micro:
+        if not enable_metascheduler or rpc_key or hostname:
+            raise TVMCException("A microTVM template requires local MetaSchedule project execution.")
+        if not Path(micro_template_dir).is_dir():
+            raise TVMCException(f"Template directory {micro_template_dir} does not exist.")
+        if runtime is not None and (runtime.name != "crt" or not runtime["system-lib"]):
+            raise TVMCException("microTVM requires the CRT runtime with system-lib enabled.")
+    elif micro_project_options is not None:
+        raise TVMCException("micro_project_options requires micro_template_dir.")
+
+    if executor is None:
+        executor = Executor("aot" if is_micro else "graph")
+    if runtime is None:
+        runtime = Runtime("crt", {"system-lib": True}) if is_micro else Runtime("cpp")
+    if parallel is None:
+        parallel = 1 if is_micro else 4
+    if timeout is None:
+        timeout = 90 if is_micro else 10
+    if number is None:
+        number = 1 if is_micro else 10
+    default_rules = "micro" if is_micro else "from-target"
     config = parse_configs(pass_context_configs)
     transform_args = parse_graph_transform_args(locals())
     target, extra_targets = target_from_cli(target, additional_target_options)
@@ -786,6 +823,10 @@ def tune_model(
     if extra_config:
         assert isinstance(extra_config, dict)
         config.update(extra_config)
+    if is_micro:
+        if target.kind.name not in ("c", "llvm"):
+            raise TVMCException("microTVM MetaSchedule requires a C or LLVM target.")
+        config.setdefault("tir.disable_vectorize", target.kind.name == "c")
     configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
@@ -849,7 +890,7 @@ def tune_model(
             logger.info("Selected %s tasks for tuning.", len(tasks))
 
         if min_repeat_ms is None:
-            min_repeat_ms = 0 if target.keys[0] == "cpu" else 1000
+            min_repeat_ms = 0 if is_micro or "cpu" in target.keys else 1000
             logger.info("Default --min-repeat-ms for this target is %s", min_repeat_ms)
 
         runner_args = dict(
@@ -863,7 +904,19 @@ def tune_model(
             # TODO(PhilippvK): Update when AutoScheduler is supported by MicroTVM
             runner_args["module_loader"] = module_loader
 
-        if rpc_key:
+        if is_micro:
+            from tvm.contrib.micro.meta_schedule.project_runner import ProjectRunner
+
+            runner = ProjectRunner(
+                template_dir=micro_template_dir,
+                project_options=micro_project_options,
+                evaluator_config=ms.runner.EvaluatorConfig(
+                    number=number, repeat=repeat, min_repeat_ms=min_repeat_ms
+                ),
+                max_workers=parallel,
+                timeout_sec=timeout,
+            )
+        elif rpc_key:
             if hostname is None or port is None:
                 raise TVMCException(
                     "You must provide a hostname and port to connect to a remote RPC device."
@@ -973,29 +1026,34 @@ def tune_model(
         elif enable_metascheduler:
             # LocalBuilder uses fresh processes. Relay options have already been applied.
             tir_config = {key: value for key, value in config.items() if key.startswith("tir.")}
-            builder = ms.builder.LocalBuilder(
-                max_workers=parallel,
-                timeout_sec=timeout,
-                f_build=partial(
-                    _build_with_pass_context,
-                    pass_config=tir_config,
-                    opt_level=opt_level,
-                    disabled_pass=disabled_pass,
-                ),
+            build_context = dict(
+                pass_config=tir_config, opt_level=opt_level, disabled_pass=disabled_pass
             )
+            if is_micro:
+                from tvm.contrib.micro.meta_schedule.local_builder_micro import get_local_builder_micro
+
+                builder = get_local_builder_micro(
+                    max_workers=parallel, timeout_sec=timeout, **build_context
+                )
+            else:
+                builder = ms.builder.LocalBuilder(
+                    max_workers=parallel,
+                    timeout_sec=timeout,
+                    f_build=partial(_build_with_pass_context, **build_context),
+                )
             tuning_options = {
                 "trials": trials,
                 "max_trials_per_task": trials_single,
-                "num_trials_per_iter": max(parallel, 5),
+                "num_trials_per_iter": parallel if is_micro else max(parallel, 5),
                 "space": metascheduler_space,
                 "strategy": metascheduler_strategy.replace("_", "-"),
                 "builder": builder,
                 "runner": runner,
                 "cost_model": metascheduler_model,
                 "scheduler": metascheduler_scheduler,
-                "rules": metascheduler_rules,
-                "postprocs": metascheduler_postprocs,
-                "probs": metascheduler_mutator_probs,
+                "rules": metascheduler_rules or default_rules,
+                "postprocs": metascheduler_postprocs or default_rules,
+                "probs": metascheduler_mutator_probs or default_rules,
                 "module_equality": metascheduler_module_equality,
             }
             logger.info("Metascheduling with configuration: %s", tuning_options)

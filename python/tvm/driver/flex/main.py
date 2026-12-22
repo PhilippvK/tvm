@@ -57,7 +57,7 @@ def _dispatch(root):
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
         defaults = config_options.convert_config_json_to_cli(config)
-        if root.command == "tune":
+        if root.command == "tune" or (root.command == "micro" and root.arguments[:1] == ["tune"]):
             _validate_tuner({key: value for entry in defaults for key, value in entry.items()})
     except (OSError, ValueError, TypeError, KeyError) as err:
         raise TVMCException(f"Invalid configuration {root.config!r}. {err}") from err
@@ -75,7 +75,7 @@ def _dispatch(root):
         if not micro.SUPPORT_MICRO:
             raise TVMCException("Build TVM with USE_MICRO=ON for micro commands.")
         micro.add_micro_parser(
-            commands, parser, defaults, argv=argv, include_run=True, include_tune=False
+            commands, parser, defaults, argv=argv, include_run=True, metaschedule_only=True
         )
 
     args = parser.parse_args(argv)

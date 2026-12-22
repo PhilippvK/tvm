@@ -31,7 +31,7 @@ from tvm import autotvm, auto_scheduler
 from tvm.relay.backend import Runtime
 from . import TVMCException, frontends
 from .shape_parser import parse_shape_string
-from .autotuner import tune_model, add_tune_args
+from .autotuner import tune_model, add_tune_args, drive_tune
 from .main import register_parser
 from .arguments import TVMCSuppressedArgumentParser
 from .target import _generate_target_kind_args, reconstruct_target_args
@@ -58,7 +58,7 @@ except (ImportError, NameError):
 
 @register_parser
 def add_micro_parser(
-    subparsers, main_parser, json_params, *, argv=None, include_run=False, include_tune=True
+    subparsers, main_parser, json_params, *, argv=None, include_run=False, metaschedule_only=False
 ):
     """Includes parser for 'micro' context and associated subcommands:
     create-project (create), build, and flash.
@@ -126,14 +126,13 @@ def add_micro_parser(
         if argv is not None and argv[1:2] == ["run"]:
             return
 
-    if include_tune:
-        # 'tune' subcommand
-        tune_parser = micro_parser.add_parser(
-            "tune",
-            help="Tune a model using a MicroTVM device.",
-        )
-        tune_parser.set_defaults(subcommand_handler=tune_handler)
-        add_tune_args(tune_parser, micro=True)
+    tune_parser = micro_parser.add_parser(
+        "tune", help="Tune a model using a microTVM project."
+    )
+    tune_parser.set_defaults(subcommand_handler=tune_handler)
+    add_tune_args(tune_parser, micro=True, metaschedule_only=metaschedule_only)
+    for entry in json_params:
+        tune_parser.set_defaults(**entry)
 
     # For each platform add arguments detected automatically using Project API info query.
 
@@ -157,11 +156,10 @@ def add_micro_parser(
         "build": [build_platforms_parser, build_handler],
         "flash": [flash_platforms_parser, flash_handler],
     }
-    if include_tune:
-        tune_platforms_parser = tune_parser.add_subparsers(
-            title="platforms", help=help_msg, dest="platform"
-        )
-        subcmds["tune"] = [tune_platforms_parser, tune_handler]
+    tune_platforms_parser = tune_parser.add_subparsers(
+        title="platforms", help=help_msg, dest="platform"
+    )
+    subcmds["tune"] = [tune_platforms_parser, tune_handler]
 
     # Helper to add a platform parser to a subcmd parser.
     def _add_parser(parser, platform):
@@ -366,6 +364,12 @@ def tune_handler(args):
     args: argparse.Namespace
         Arguments from command line parser.
     """
+    if args.enable_metascheduler:
+        options = get_and_check_options(args.project_option, args.valid_options) or {}
+        return drive_tune(
+            args, micro_template_dir=args.template_dir, micro_project_options=options
+        )
+
     tvmc_model = frontends.load_model(
         args.FILE,
         args.model_format,
