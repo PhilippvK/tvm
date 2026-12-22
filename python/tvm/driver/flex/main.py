@@ -109,6 +109,7 @@ def _main(argv):
 
         return db.main(root.arguments, root.config)
     from tvm.driver.tvmc import TVMCException, TVMCImportError
+    from tvm.flex import FlexTargetError
 
     try:
         return _dispatch(root)
@@ -118,7 +119,7 @@ def _main(argv):
             file=sys.stderr,
         )
         return 5
-    except TVMCException as err:
+    except (TVMCException, FlexTargetError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 4
 

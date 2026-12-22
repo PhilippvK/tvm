@@ -16,3 +16,7 @@
 # under the License.
 
 """FLEX compiler descriptions for Relay."""
+
+
+class FlexTargetError(ValueError):
+    """The FLEX profile or runtime cannot lower the supplied workload."""

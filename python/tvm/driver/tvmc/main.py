@@ -27,6 +27,7 @@ import sys
 import tvm
 
 from tvm.driver.tvmc import TVMCException, TVMCImportError
+from tvm.flex import FlexTargetError
 from tvm.driver.tvmc.config_options import (
     read_and_convert_json_into_dict,
     convert_config_json_to_cli,
@@ -109,7 +110,7 @@ def _main(argv):
             f'Package "{err}" is not installed. ' f'Hint: "pip install tlcpack[tvmc]".'
         )
         return 5
-    except TVMCException as err:
+    except (TVMCException, FlexTargetError) as err:
         sys.stderr.write("Error: %s\n" % err)
         return 4
 

@@ -206,8 +206,15 @@ def test_driver_json_and_quoted_path(tmp_path):
     assert resolve(target_from_cli(str(target_file))[0]) == resolve(target)
 
 
-def test_driver_rejects_unknown_profile_without_traceback(tmp_path, capsys):
-    from tvm.driver.flex.main import main
+@pytest.mark.parametrize("driver", ["flex", "tvmc"])
+@pytest.mark.parametrize(
+    "profile,reason", [("no_such_board", "no_such_board"), ("portable_crt", "runtime=cpp")]
+)
+def test_driver_rejects_incompatible_targets(tmp_path, capsys, driver, profile, reason):
+    if driver == "flex":
+        from tvm.driver.flex.main import main
+    else:
+        from tvm.driver.tvmc.main import _main as main
 
     path = tmp_path / "model.relay"
     x = relay.var("x", shape=(1, 3))
@@ -216,7 +223,7 @@ def test_driver_rejects_unknown_profile_without_traceback(tmp_path, capsys):
         [
             "compile",
             "--target",
-            "llvm -device=flex_cpu -profile=no_such_board",
+            f"llvm -device=flex_cpu -profile={profile}",
             "--input-shapes",
             "x:[1,3]",
             str(path),
@@ -226,7 +233,7 @@ def test_driver_rejects_unknown_profile_without_traceback(tmp_path, capsys):
     )
     assert status == 4
     error = capsys.readouterr().err
-    assert "no_such_board" in error and "Traceback" not in error
+    assert reason in error and "Traceback" not in error
     assert not (tmp_path / "unused.tar").exists()
 
 

@@ -152,11 +152,15 @@ def assess(target, report, *, runtime=None):
 def check_lowering(mod, params, target, runtime=None, pass_config=None):
     """Assess the graph consumed by Relay passes and by MetaSchedule extraction."""
     from tvm.ir.transform import PassContext
+    from tvm.flex import FlexTargetError
     from ..workload import describe
 
     config = PassContext.current().config if pass_config is None else pass_config
     rounding = bool(
         config.get("tir.tflite_double_rounding") or mod.get_attr("tir.tflite_double_rounding")
     )
-    report = describe(mod, params, tflite_double_rounding=rounding)
-    return assess(target, report, runtime=runtime).require_scalar()
+    try:
+        report = describe(mod, params, tflite_double_rounding=rounding)
+        return assess(target, report, runtime=runtime).require_scalar()
+    except ValueError as err:
+        raise FlexTargetError(str(err)) from err
