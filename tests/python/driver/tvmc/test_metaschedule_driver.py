@@ -177,3 +177,57 @@ def test_ms_list_only(monkeypatch, capsys):
     text = capsys.readouterr().out
     assert "dense" in text and "weight=1" in text
     fail.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["compile", "tune"])
+def test_pass_strings(monkeypatch, operation):
+    def observe(*args, **kwargs):
+        assert list(tvm.transform.PassContext.current().disabled_pass) == [
+            "FoldConstant",
+            "AlterOpLayout",
+        ]
+        raise StopBeforeSearch
+
+    monkeypatch.setattr(compiler, "build", observe)
+    monkeypatch.setattr(ms.relay_integration, "extract_tasks", observe)
+    with pytest.raises(StopBeforeSearch):
+        getattr(flex, operation)(
+            model(), target="llvm -num-cores=1", disabled_pass="FoldConstant, AlterOpLayout"
+        )
+
+
+def test_repeat_tuning(monkeypatch, tmp_path):
+    """Reuse records without clobbering another run's logs or losing empty presets."""
+    monkeypatch.setattr(ms.relay_integration, "extract_tasks", Mock(return_value=[object()]))
+    monkeypatch.setattr(ms.runner, "LocalRunner", Mock())
+    monkeypatch.setattr(ms.builder, "LocalBuilder", Mock())
+    observed = []
+
+    def schedule(tasks, work_dir, database, **options):
+        observed.append((options["rules"], options["postprocs"], options["probs"]))
+        folder = Path(work_dir)
+        logs = folder / "logs"
+        logs.mkdir()
+        (logs / "details.log").write_text(f"run {len(observed)}")
+        if database == "json":
+            return ms.database.JSONDatabase(work_dir=work_dir)
+        assert isinstance(database, ms.database.JSONDatabase)
+        return database
+
+    monkeypatch.setattr(autotuner, "schedule_tasks_ms", schedule)
+    prefix = str(tmp_path / "records")
+    for prior in (None, prefix):
+        result = flex.tune(
+            model(),
+            target="llvm -num-cores=1",
+            tuning_records=prefix,
+            prior_records=prior,
+            metascheduler_rules=[],
+            metascheduler_postprocs=[],
+            metascheduler_mutator_probs={},
+        )
+        assert result == prefix
+    assert observed == [([], [], {}), ([], [], {})]
+    logs = tmp_path / "logs"
+    assert (logs / "details.log").read_text() == "run 1"
+    assert sorted(p.read_text() for p in logs.rglob("details.log")) == ["run 1", "run 2"]

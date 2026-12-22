@@ -382,7 +382,7 @@ def compile_model(
     dump_code: Optional[List[str]] = None,
     dump_offloads: str = "",
     target_host: Optional[str] = None,
-    disabled_pass: Optional[str] = None,
+    disabled_pass: Optional[Union[str, List[str]]] = None,
     pass_context_configs: Optional[List[str]] = None,
     additional_target_options: Optional[Dict[str, Dict[str, Any]]] = None,
     use_vm: bool = False,
@@ -446,9 +446,8 @@ def compile_model(
     target_host : str, optional
         The target of the host machine if host-side code
         needs to be generated.
-    disabled_pass: str, optional
-        Comma-separated list of passes which needs to be disabled
-        during compilation.
+    disabled_pass : str or list[str], optional
+        Names of passes to disable, as a comma-separated string or a list.
     disable_legalize : bool, optional
         Skip target-specific QNN legalization for dense and conv2d.
     disable_legalize_ops : str or list[str], optional
@@ -495,9 +494,9 @@ def compile_model(
     mixed_precision_acc_type: str
         The accumulation data type to be used while mixed precision. Set to "float16" by default.
     metascheduler_module_equality: str
-        TODO
+        Equality mode used for matching MetaSchedule workloads.
     metascheduler_dispatch: int
-        TODO
+        Bitmask controlling diagnostics for missing schedules.
 
     Returns
     -------
@@ -514,6 +513,8 @@ def compile_model(
     dumps = {}
 
     config = parse_configs(pass_context_configs)
+    if isinstance(disabled_pass, str):
+        disabled_pass = parse_pass_list_str(disabled_pass)
     configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True

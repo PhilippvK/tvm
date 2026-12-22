@@ -75,7 +75,7 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
         default=None,
         type=int,
         help="minimum time to run each trial, in milliseconds. "
-        "Defaults to 0 on x86 and 1000 on all other targets",
+        "Defaults to 0 on CPU and microTVM targets and 1000 otherwise",
     )
     parser.add_argument(
         "--model-format",
@@ -610,7 +610,7 @@ def tune_model(
     trials: int = 10000,
     trials_single: Optional[int] = None,
     target_host: Optional[str] = None,
-    disabled_pass: Optional[str] = None,
+    disabled_pass: Optional[Union[str, List[str]]] = None,
     pass_context_configs: Optional[List[str]] = None,
     tuner: str = "xgb",
     min_repeat_ms: Optional[int] = None,
@@ -626,9 +626,9 @@ def tune_model(
     autoscheduler_policy: Optional[str] = None,
     autoscheduler_model: Optional[str] = "xgb",
     metascheduler_space: str = "post-order-apply",
-    metascheduler_rules: Optional[str] = None,
-    metascheduler_postprocs: Optional[str] = None,
-    metascheduler_mutator_probs: Optional[str] = None,
+    metascheduler_rules: Optional[Union[str, List[ms.schedule_rule.ScheduleRule]]] = None,
+    metascheduler_postprocs: Optional[Union[str, List[ms.postproc.Postproc]]] = None,
+    metascheduler_mutator_probs: Optional[Union[str, Dict[ms.mutator.Mutator, float]]] = None,
     metascheduler_model: str = "xgb",
     metascheduler_strategy: str = "evolutionary",
     metascheduler_scheduler: str = "gradient",
@@ -684,9 +684,8 @@ def tune_model(
         The IP address of an RPC tracker, used when benchmarking remotely.
     port : int or str, optional
         The port of the RPC tracker to connect to. Defaults to 9090.
-    disabled_pass: str, optional
-        Comma-separated list of passes which needs to be disabled
-        during compilation.
+    disabled_pass : str or list[str], optional
+        Names of passes to disable, as a comma-separated string or a list.
     disable_legalize : bool, optional
         Skip target-specific QNN legalization for dense and conv2d.
     disable_legalize_ops : str or list[str], optional
@@ -709,7 +708,7 @@ def tune_model(
         "xgb_rank", "xgb_rank_knob", "xgb_rank_itervar", "xgb_rank_binary", "xgb_rank_binary_knob",
         "xgb_rank_binary_itervar" and "xgb_rank_binary_curve".
     min_repeat_ms : int, optional
-        Minimum time to run each trial. Defaults to 0 on x86 and 1000 on other targets.
+        Minimum time to run each trial. Defaults to 0 on CPU and microTVM targets and 1000 otherwise.
     early_stopping : int, optional
         When specified, stop tuning after this number of trials if results aren't improving.
     timeout : int, optional,
@@ -735,23 +734,23 @@ def tune_model(
     autoscheduler_model: str, optional
         TODO
     metascheduler_space: str
-        TODO
-    metascheduler_rules: str
-        TODO
-    metascheduler_postprocs: str
-        TODO
-    metascheduler_mutator_probs: str
-        TODO
+        Space generator name.
+    metascheduler_rules : str or list, optional
+        Schedule rule preset or explicit list of rules.
+    metascheduler_postprocs : str or list, optional
+        Postprocessor preset or explicit list of postprocessors.
+    metascheduler_mutator_probs : str or dict, optional
+        Mutation preset or a mapping of mutators to probabilities.
     metascheduler_model: str
-        TODO
+        Cost model name.
     metascheduler_strategy: str
-        TODO
+        Search strategy for each tuning task.
     metascheduler_scheduler: str
-        TODO
+        Scheduler that allocates trials among tasks.
     metascheduler_module_equality: str
-        TODO
+        Equality mode used for matching MetaSchedule workloads.
     metascheduler_dispatch: int
-        TODO
+        Bitmask controlling diagnostics for missing schedules.
     additional_target_options: Optional[Dict[str, Dict[str, Any]]]
         Additional target options in a dictionary to combine with initial Target arguments
     tasks_filter : str, optional
@@ -837,6 +836,8 @@ def tune_model(
         if target.kind.name not in ("c", "llvm"):
             raise TVMCException("microTVM MetaSchedule requires a C or LLVM target.")
         config.setdefault("tir.disable_vectorize", target.kind.name == "c")
+    if isinstance(disabled_pass, str):
+        disabled_pass = parse_pass_list_str(disabled_pass)
     configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
@@ -1061,9 +1062,17 @@ def tune_model(
                 "runner": runner,
                 "cost_model": metascheduler_model,
                 "scheduler": metascheduler_scheduler,
-                "rules": metascheduler_rules or default_rules,
-                "postprocs": metascheduler_postprocs or default_rules,
-                "probs": metascheduler_mutator_probs or default_rules,
+                "rules": default_rules if metascheduler_rules is None else metascheduler_rules,
+                "postprocs": (
+                    default_rules
+                    if metascheduler_postprocs is None
+                    else metascheduler_postprocs
+                ),
+                "probs": (
+                    default_rules
+                    if metascheduler_mutator_probs is None
+                    else metascheduler_mutator_probs
+                ),
                 "module_equality": metascheduler_module_equality,
             }
             logger.info("Metascheduling with configuration: %s", tuning_options)
@@ -1095,7 +1104,14 @@ def tune_model(
                 logs_path = Path(records_path).parent / "logs"
                 shutil.copyfile(database_.path_tuning_record, records_path)
                 shutil.copyfile(database_.path_workload, workloads_path)
-                shutil.copytree(Path(work_dir) / "logs", logs_path)
+                # Preserve the original logs layout and keep subsequent runs separate.
+                try:
+                    logs_path.mkdir()
+                except FileExistsError:
+                    logs_path = Path(
+                        tempfile.mkdtemp(prefix=Path(tuning_records).name + "-", dir=logs_path)
+                    )
+                shutil.copytree(Path(work_dir) / "logs", logs_path, dirs_exist_ok=True)
         else:
             assert trials_single is None, "--trials-single is only supported by MS"
             # In autotvm, trials is specified per task. We can convert the per-model input
@@ -1357,31 +1373,11 @@ def schedule_tasks_ms(
     executor: Optional[Executor] = Executor("graph"),
     runtime: Optional[Runtime] = Runtime("cpp"),
 ):
-    """TODO
+    """Create tuning contexts and schedule the selected Relay tasks.
 
-    Parameters
-    ----------
-    tasks : list
-        A list of meta_schedule.ExtractedTask to tune.
-    trials : int
-        The number of schedules to try out for the entire model.
-    max_trials_per_task : int
-        The number of schedules to try for each task.
-    num_trials_per_iter : int
-        How many trials to submit in parallel.
-    work_dir : TODO
-        TODO
-    space ; TODO
-        TODO
-    strategy : TODO
-        TODO
-    database : TODO
-        TODO
-    cost_model : TODO
-    rules : TODO
-    postprocs : TODO
-    probs : TODO
-    TODO
+    The space generator combines rules, postprocessors and mutator probabilities.
+    The scheduler distributes the global trial budget according to task weights
+    and the per-task limit. Return the database populated by MetaSchedule.
     """
 
     space = ms.space_generator.SpaceGenerator.create(
