@@ -33,3 +33,4 @@ from .model import (
     Vector,
 )
 from .profiles import load_profile, profile_names
+from .binding import Resolution, resolve

@@ -39,6 +39,26 @@ Optional<String> DetectSystemTriple() {
 }
 
 TargetJSON ParseTarget(TargetJSON target) {
+  const bool flex = Downcast<Optional<String>>(target.Get("device")).value_or("") == "flex_cpu";
+  if (flex) {
+    // Resolve data before ISA inference so the triple and CPU can come from the profile.
+    const auto* resolve = runtime::Registry::Get("target.flex_cpu.resolve");
+    CHECK(resolve != nullptr) << "flex_cpu target construction requires the FLEX Python compiler";
+    target = (*resolve)(target).operator TargetJSON();
+  } else {
+    CHECK(!target.count("profile") && !target.count("flex-profile-data") &&
+          !target.count("intrinsics"))
+        << "FLEX profile and intrinsics require -device=flex_cpu";
+    if (target.count("keys")) {
+      if (const auto* keys = target.at("keys").as<ArrayNode>()) {
+        for (const ObjectRef& key : *keys) {
+          CHECK(key.as<String>().value_or("") != "flex_cpu")
+              << "The flex_cpu key requires -device=flex_cpu";
+        }
+      }
+    }
+  }
+
   String kind = Downcast<String>(target.Get("kind"));
   Optional<String> mtriple = Downcast<Optional<String>>(target.Get("mtriple"));
   Optional<String> mcpu = Downcast<Optional<String>>(target.Get("mcpu"));
@@ -50,13 +70,15 @@ TargetJSON ParseTarget(TargetJSON target) {
   }
 
   if (mprofile::IsArch(target)) {
-    return mprofile::ParseTarget(target);
+    target = mprofile::ParseTarget(target);
+  } else if (aprofile::IsArch(target)) {
+    target = aprofile::ParseTarget(target);
   }
 
-  if (aprofile::IsArch(target)) {
-    return aprofile::ParseTarget(target);
+  // Preserve hardware features while preventing ARM strategy keys from taking precedence.
+  if (flex) {
+    target.Set("keys", Array<String>{"flex_cpu", "cpu"});
   }
-
   return target;
 }
 

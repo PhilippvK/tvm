@@ -579,6 +579,8 @@ Target::Target(const String& tag_or_config_or_target_str) {
   try {
     target = TargetInternal::FromString(tag_or_config_or_target_str);
   } catch (const Error& e) {
+    // Wrapped frontend exceptions carry their message in the original exception object.
+    if (!*e.what()) throw;
     LOG(FATAL) << "ValueError" << e.what()
                << ". Target creation from string failed: " << tag_or_config_or_target_str;
   }
@@ -590,6 +592,8 @@ Target::Target(const Map<String, ObjectRef>& config) {
   try {
     target = TargetInternal::FromConfig({config.begin(), config.end()});
   } catch (const Error& e) {
+    // Wrapped frontend exceptions carry their message in the original exception object.
+    if (!*e.what()) throw;
     LOG(FATAL) << "ValueError" << e.what()
                << ". Target creation from config dict failed: " << config;
   }

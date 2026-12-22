@@ -209,7 +209,8 @@ def tokenize_target(target):
         a list of parsed tokens extracted from the target string
     """
 
-    # Regex to tokenize the "--target" value. It is split into five parts
+    # Handle a local profile path first, including quoted paths with spaces.
+    # The remaining alternatives tokenize the "--target" value in five parts
     # to match with:
     #  1. target and option names e.g. llvm, -mattr=, -mcpu=
     #  2. option values, all together, without quotes e.g. -mattr=+foo,+opt
@@ -217,7 +218,8 @@ def tokenize_target(target):
     #  4. option values, when double quotes are used e.g. -mattr="+foo ,+opt"
     #  5. commas that separate different targets e.g. "my-target, llvm"
     target_pattern = (
-        r"(\-{0,2}[\w\-]+\=?"
+        r"(-profile=(?:'[^']*'|\"[^\"]*\"|[^\s,]+)"
+        r"|\-{0,2}[\w\-]+\=?"
         r"(?:[\w\+\-\.]+(?:,[\w\+\-\.])*"
         r"|[\'][\w\+\-,\s\.]+[\']"
         r"|[\"][\w\+\-,\s\.]+[\"])*"
@@ -314,6 +316,8 @@ def parse_target(target):
                 else:
                     opt = opt[1:] if opt.startswith("-") else opt
                     opt_name, opt_value = opt.split("=", maxsplit=1)
+                    if not opt_value:
+                        raise ValueError(f"Missing value for {opt_name}")
 
                     # remove quotes from the value: quotes are only parsed if they match,
                     # so it is safe to assume that if the string starts with quote, it ends
@@ -347,7 +351,15 @@ def _combine_target_options(target, additional_target_options=None):
 
 def _recombobulate_target(target):
     name = target["name"]
-    opts = " ".join([f"-{key}={value}" for key, value in target["opts"].items()])
+
+    def option(key, value):
+        if key == "profile" and any(c.isspace() for c in value):
+            value = "'" + value + "'"
+        if key == "intrinsics" and isinstance(value, (list, tuple)):
+            value = ",".join(value)
+        return f"-{key}={value}"
+
+    opts = " ".join(option(key, value) for key, value in target["opts"].items())
     return f"{name} {opts}"
 
 
@@ -378,6 +390,7 @@ def target_from_cli(target, additional_target_options=None):
         containing the plain string for this codegen
     """
     extra_targets = []
+    target_host = None
 
     if os.path.isfile(target):
         with open(target) as target_file:
@@ -411,4 +424,11 @@ def target_from_cli(target, additional_target_options=None):
             _combine_target_options(t, additional_target_options) for t in parsed_targets if not t["is_tvm_target"]
         ]
 
-    return tvm.target.Target(target, host=target_host), extra_targets
+    try:
+        return tvm.target.Target(target, host=target_host), extra_targets
+    except (ValueError, tvm.error.TVMError) as err:
+        if "flex_cpu" not in str(target) and "flex_cpu" not in str(target_host):
+            raise
+        # The C++ parser may include a native stack trace before the diagnostic.
+        detail = str(err).strip().splitlines()[-1]
+        raise TVMCException(f"Invalid FLEX target. {detail}") from err

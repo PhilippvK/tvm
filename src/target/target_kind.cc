@@ -264,6 +264,9 @@ TargetJSON TestTargetParser(TargetJSON target) {
 /**********  Register Target kinds and attributes  **********/
 
 TVM_REGISTER_TARGET_KIND("llvm", kDLCPU)
+    .add_attr_option<String>("profile")
+    .add_attr_option<String>("flex-profile-data")
+    .add_attr_option<Array<String>>("intrinsics")
     .add_attr_option<Array<String>>("mattr")
     .add_attr_option<String>("mcpu")
     .add_attr_option<String>("mtriple")
@@ -314,6 +317,9 @@ TVM_REGISTER_TARGET_KIND("llvm", kDLCPU)
 // Hence the type is "uint".
 
 TVM_REGISTER_TARGET_KIND("c", kDLCPU)
+    .add_attr_option<String>("profile")
+    .add_attr_option<String>("flex-profile-data")
+    .add_attr_option<Array<String>>("intrinsics")
     .add_attr_option<String>("mcpu")
     .add_attr_option<String>("march")
     .add_attr_option<String>("mtriple")

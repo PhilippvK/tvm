@@ -899,3 +899,11 @@ def _load_config_dict(config_dict_str):
         if not isinstance(key, str):
             return None
     return config
+
+
+@_register_func("target.flex_cpu.resolve")
+def _resolve_flex_cpu(config):
+    """Import the optional profile machinery only when constructing a FLEX target."""
+    from tvm.flex.target.binding import bind_config
+
+    return bind_config(config)

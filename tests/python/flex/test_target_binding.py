@@ -1,0 +1,230 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Keep ordinary CPU dispatch unchanged and prevent competing FLEX keys."""
+
+import pytest
+import tvm
+from tvm import relay, te
+from tvm.relay.backend.te_compiler import get_valid_implementations
+from tvm.target import Target
+
+
+def dense_names(target):
+    x = relay.var("x", shape=(8, 8), dtype="int8")
+    w = relay.var("w", shape=(8, 8), dtype="int8")
+    mod = tvm.IRModule.from_expr(relay.nn.dense(x, w, out_dtype="int32"))
+    body = relay.transform.InferType()(mod)["main"].body
+    tensors = [te.placeholder((8, 8), dtype="int8") for _ in range(2)]
+    with target:
+        return [
+            str(c.name)
+            for c in get_valid_implementations(
+                body.op, body.attrs, tensors, body.checked_type, target
+            )
+        ]
+
+
+@pytest.mark.parametrize(
+    "raw,keys",
+    [
+        ("llvm", ["cpu"]),
+        ("c", ["cpu"]),
+        ("llvm -keys=custom,cpu -device=arm_cpu", ["custom", "cpu", "arm_cpu"]),
+        ("llvm -device=arm_cpu", ["arm_cpu", "cpu"]),
+        ("c -mcpu=cortex-m4", ["arm_cpu", "cpu"]),
+        ("llvm -mtriple=armv7l-linux-gnueabihf", ["arm_cpu", "cpu"]),
+        ("llvm -device=riscv_cpu -mtriple=riscv64-unknown-linux-gnu", ["riscv_cpu", "cpu"]),
+    ],
+)
+def test_ordinary_dispatch(raw, keys):
+    target = Target(raw)
+    assert list(target.keys) == keys
+    assert dense_names(target) == (
+        ["dense_dsp.arm_cpu"] if "cortex-m4" in raw else ["dense_nopack.x86", "dense_pack.x86"]
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "llvm -device=flex_cpu -profile=host_scalar",
+        "c -device=flex_cpu -profile=cortex_m4 -intrinsics=packed_dotp",
+        "llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=ime1,rvv",
+        "c -device=flex_cpu -mcpu=cortex-m4",
+        "llvm -device=flex_cpu -mtriple=armv7l-linux-gnueabihf",
+        "llvm -device=flex_cpu -keys=flex_cpu,cpu",
+    ],
+)
+def test_flex_key_priority(raw):
+    target = Target(raw)
+    assert target.kind.name == raw.split()[0]
+    assert list(target.keys) == ["flex_cpu", "cpu"]
+    assert target.kind.default_device_type == tvm.cpu(0).device_type
+    assert target.attrs["device"] == "flex_cpu"
+    for other in (
+        Target(str(target)),
+        Target(target.export()),
+        tvm.ir.load_json(tvm.ir.save_json(target)),
+    ):
+        assert tvm.ir.structural_equal(target, other)
+    if "ime1,rvv" in raw:
+        assert list(target.attrs["intrinsics"]) == ["ime1", "rvv"]
+
+
+@pytest.mark.parametrize(
+    "raw,reason",
+    [
+        ("llvm -profile=host_scalar", "flex_cpu"),
+        ("c -device=arm_cpu -intrinsics=packed_dotp", "flex_cpu"),
+        ("llvm -keys=flex_cpu,cpu", "device"),
+        ("c -device=flex_cpu -keys=arm_cpu,cpu", "keys"),
+        ("llvm -device=flex_cpu -keys=cpu,flex_cpu", "keys"),
+        ("llvm -device=flex_cpu -keys=flex_cpu,flex_cpu", "keys"),
+        ("c -device=flex_cpu -profile=no_such_board", "profile"),
+        ("c -device=flex_cpu -profile=cortex_m4 -mtriple=riscv32-unknown-elf", "mtriple"),
+        ("llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=rvv,rvv", "duplicate"),
+        ("llvm -device=flex_cpu -profile=host_scalar -intrinsics=ime1", "ime1"),
+        ("c -device=flex_cpu -profile=cortex_m4 -intrinsics=rvv", "rvv"),
+    ],
+)
+def test_invalid_target(raw, reason):
+    with pytest.raises((ValueError, tvm.error.TVMError), match=reason):
+        Target(raw)
+
+
+def test_content_identity_across_paths_and_workers(tmp_path):
+    import subprocess
+    import sys
+    from dataclasses import replace
+    from tvm.flex.target import load_profile, resolve
+
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    profile = replace(load_profile("spacemit_k1"), name="my_board")
+    a.write_text(profile.to_json())
+    b.write_text(a.read_text() + "\n")
+    prefix = "llvm -device=flex_cpu -intrinsics=rvv -profile="
+    first = Target(prefix + str(a))
+    second = Target(prefix + str(b))
+    assert tvm.ir.structural_equal(first, second)
+    state = resolve(first)
+    assert state.profile == profile and state.requested == ("rvv",)
+    assert state.threads == 1 and state.runtime.mode == "cpp"
+    assert state.unavailable["rvv"] and not state.enabled
+    assert str(a) not in str(first) and str(first.attrs["profile"]) == "my_board"
+    a.write_text(replace(profile, core=replace(profile.core, count=12)).to_json())
+    assert resolve(prefix + str(a)).digest != state.digest
+    assert resolve(first) == state
+    # Workers get a self-contained snapshot even when the file is unavailable.
+    filename = tmp_path / "target.txt"
+    filename.write_text(str(first))
+    code = """
+import sys
+from pathlib import Path
+from tvm.flex.target import resolve
+print(resolve(Path(sys.argv[1]).read_text()).digest)
+assert 'tvm.flex.workload' not in sys.modules
+"""
+    observed = subprocess.check_output([sys.executable, "-c", code, str(filename)], text=True)
+    assert observed.strip() == state.digest
+    exported = dict(first.export())
+    exported["flex-profile-data"] = "v1_invalid"
+    with pytest.raises((ValueError, tvm.error.TVMError), match="snapshot"):
+        Target(exported)
+    with pytest.raises((ValueError, tvm.error.TVMError), match="profile"):
+        Target({**dict(first.export()), "profile": "other"})
+
+
+def test_native_parser_and_explicit_runtime():
+    from tvm.flex.target import resolve
+
+    x = resolve("c -device=flex_cpu -profile=cortex_m4")
+    assert x.runtime.mode == "crt" and x.options["mcpu"] == "cortex-m4"
+    assert str(x.options["mtriple"]).startswith("thumbv7em")
+    assert not x.requested and not x.enabled
+    with pytest.raises(ValueError, match="runtime"):
+        resolve("c -device=flex_cpu -profile=cortex_m4", runtime="cpp")
+    with pytest.raises(ValueError, match="device"):
+        resolve("llvm")
+    for args in ("-num-cores=0", "-num-cores=2", "-mcpu=cortex-m7"):
+        with pytest.raises((ValueError, tvm.error.TVMError), match="num-cores|mcpu"):
+            Target(f"c -device=flex_cpu -profile=cortex_m4 {args}")
+    with pytest.raises((ValueError, tvm.error.TVMError), match="mattr"):
+        Target("llvm -device=flex_cpu -profile=spacemit_k1 -mattr=-v")
+    assert resolve("llvm -device=flex_cpu -profile=spacemit_k1 -num-cores=8").threads == 8
+    assert resolve("llvm -device=flex_cpu -num-cores=2").profile.name == "portable_scalar"
+
+
+def test_driver_target_parsing(tmp_path):
+    from tvm.driver.tvmc.target import target_from_cli
+    from tvm.flex.target import load_profile, resolve
+
+    path = tmp_path / "local.json"
+    path.write_text(load_profile("spacemit_k1").to_json())
+    raw = f"llvm -device=flex_cpu -profile={path} -intrinsics=ime1,rvv"
+    t, extra = target_from_cli(raw)
+    assert not extra and tvm.ir.structural_equal(t, Target(raw))
+    both, extra = target_from_cli(raw + ", c")
+    assert not extra and both.host.kind.name == "c"
+    assert resolve(both).requested == ("ime1", "rvv")
+    assert tvm.ir.structural_equal(target_from_cli(str(t))[0], t)
+    t2, extra = target_from_cli(
+        "llvm", {"llvm": {"device": "flex_cpu", "profile": str(path), "intrinsics": "ime1,rvv"}}
+    )
+    assert not extra and tvm.ir.structural_equal(t, t2)
+
+
+def test_driver_json_and_quoted_path(tmp_path):
+    import json
+    from tvm.driver.tvmc.target import target_from_cli
+    from tvm.flex.target import load_profile, resolve
+
+    path = tmp_path / "custom profile.json"
+    path.write_text(load_profile("spacemit_k1").to_json())
+    target = target_from_cli(f"llvm -device=flex_cpu -profile='{path}' -intrinsics=ime1,rvv")[0]
+    config = json.dumps(
+        {"kind": "llvm", "device": "flex_cpu", "profile": str(path), "intrinsics": ["ime1", "rvv"]}
+    )
+    from_json = target_from_cli(config)[0]
+    assert resolve(from_json) == resolve(target)
+    target_file = tmp_path / "target.json"
+    target_file.write_text(config)
+    assert resolve(target_from_cli(str(target_file))[0]) == resolve(target)
+
+
+def test_driver_rejects_unknown_profile_without_traceback(tmp_path, capsys):
+    from tvm.driver.flex.main import main
+
+    path = tmp_path / "model.relay"
+    x = relay.var("x", shape=(1, 3))
+    path.write_text(tvm.IRModule.from_expr(x + x).astext())
+    status = main(
+        [
+            "compile",
+            "--target",
+            "llvm -device=flex_cpu -profile=no_such_board",
+            "--input-shapes",
+            "x:[1,3]",
+            str(path),
+            "-o",
+            str(tmp_path / "unused.tar"),
+        ]
+    )
+    assert status == 4
+    error = capsys.readouterr().err
+    assert "no_such_board" in error and "Traceback" not in error
+    assert not (tmp_path / "unused.tar").exists()
