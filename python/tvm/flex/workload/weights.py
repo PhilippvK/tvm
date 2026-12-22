@@ -29,7 +29,8 @@ from typing import Tuple
 
 import numpy as np
 
-from .schema import Candidate, WeightAnalysis, canonical_json
+from .._schema import canonical_json
+from .schema import Candidate, WeightAnalysis
 
 
 def _array(values):
