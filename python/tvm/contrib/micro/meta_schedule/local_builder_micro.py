@@ -20,6 +20,7 @@ import os
 import tempfile
 from typing import Optional, Dict
 from tvm.ir import IRModule
+from tvm.ir.transform import PassContext
 from tvm.runtime import NDArray
 from tvm.target import Target
 from tvm.meta_schedule.builder import LocalBuilder
@@ -31,8 +32,12 @@ from tvm.driver import build as tvm_build
 from tvm.tir.transform import RemoveWeightLayoutRewriteBlock
 
 
-def get_local_builder_micro():
-    """Return micro-compatible Builder for meta schedule."""
+def get_local_builder_micro(
+    *, pass_config=None, opt_level=2, disabled_pass=None, max_workers=None, timeout_sec=90.0
+):
+    """Build CRT system libraries in isolated workers and export each as an MLF archive."""
+    pass_config = dict(pass_config or {})
+    disabled_pass = list(disabled_pass or [])
 
     def _micro_build(
         mod: IRModule, target: Target, _params: Optional[Dict[str, NDArray]]
@@ -60,9 +65,10 @@ def get_local_builder_micro():
         prim_func = mod["main"].with_attr("global_symbol", "default_function")
         mod = IRModule({"main": prim_func})
         runtime = Runtime("crt", {"system-lib": True})
-        mod = RemoveWeightLayoutRewriteBlock(skip_ndarray_rewrite=True)(mod)
-        rt_mod = tvm_build(mod, target=target, runtime=runtime)
-        return rt_mod
+        # Builder workers run in fresh processes and do not inherit Relay's context.
+        with PassContext(opt_level=opt_level, config=pass_config, disabled_pass=disabled_pass):
+            mod = RemoveWeightLayoutRewriteBlock(skip_ndarray_rewrite=True)(mod)
+            return tvm_build(mod, target=target, runtime=runtime)
 
     def _micro_export(mod: OperatorModule) -> str:
         """Export function for micro targets.
@@ -81,4 +87,6 @@ def get_local_builder_micro():
         micro.export_model_library_format(mod, artifact_path)
         return artifact_path
 
-    return LocalBuilder(f_build=_micro_build, f_export=_micro_export)
+    return LocalBuilder(
+        f_build=_micro_build, f_export=_micro_export, max_workers=max_workers, timeout_sec=timeout_sec
+    )

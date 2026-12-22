@@ -95,8 +95,12 @@ class Session:
 
         self._exit_called = False
 
+    def get_function(self, name):
+        """Look up a packed runtime function on the connected microTVM device."""
+        return self._rpc.get_function(name)
+
     def get_system_lib(self):
-        return self._rpc.get_function("runtime.SystemLib")()
+        return self.get_function("runtime.SystemLib")()
 
     def create_aot_executor(self):
         return self._rpc.get_function("tvm.aot_executor.create")(
