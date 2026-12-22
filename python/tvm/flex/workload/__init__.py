@@ -34,3 +34,4 @@ from .schema import (
     Workload,
 )
 from .weights import analyze_weights, constant_id
+from .graph import describe
