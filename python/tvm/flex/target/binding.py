@@ -25,7 +25,7 @@ import hashlib
 from typing import Tuple
 
 from .._schema import _Node
-from .model import Profile, Runtime, check_triple
+from .model import Profile, Runtime, check_mattr, check_triple
 from .profiles import load_profile
 
 _DATA = "flex-profile-data"
@@ -94,6 +94,31 @@ def _threads(profile, options):
     return value
 
 
+def _check_machine_options(isa, kind, config):
+    triple = str(config.get("mtriple", ""))
+    implicit = triple in ("", "default")
+    if (kind == "llvm" and implicit and isa.arch not in ("portable", "native")) or (
+        isa.arch == "native" and not implicit
+    ):
+        # LLVM otherwise silently falls back to the host when no triple is specified.
+        from tvm.target import codegen
+
+        try:
+            native = codegen.llvm_get_system_triple()
+        except AttributeError as err:
+            raise ValueError("cannot verify native mtriple without LLVM support") from err
+        if not implicit and triple != native:
+            raise ValueError(f"mtriple={triple} conflicts with native mtriple={native}")
+        triple = native
+    check_triple(isa, triple)
+    if isa.arch == "riscv":
+        for field, prefixes in (("march", ("rv32", "rv64")), ("mabi", ("ilp32", "lp64"))):
+            value = str(config.get(field, ""))
+            other = prefixes[1 if isa.xlen == 32 else 0]
+            if value.lower().startswith(other):
+                raise ValueError(f"{field}={value} conflicts with riscv xlen={isa.xlen}")
+
+
 def _toolchain(profile, kind, config):
     tool = profile.toolchain
     if kind not in tool.kinds:
@@ -106,19 +131,12 @@ def _toolchain(profile, kind, config):
                     f"{field}={config[field]} conflicts with profile {field}={required}"
                 )
             config[field] = required
-    triple = str(config.get("mtriple", ""))
     isa = profile.core.isa
-    check_triple(isa, triple)
-    if isa.arch == "native" and triple and kind == "llvm":
-        from tvm.target import codegen
-
-        if triple != codegen.llvm_get_system_triple():
-            raise ValueError(f"mtriple={triple} conflicts with native profile {profile.name}")
+    _check_machine_options(isa, kind, config)
     if kind == "llvm":
         attrs = _strings(config.get("mattr", ()), "mattr")
         combined = tuple(dict.fromkeys((*tool.mattr, *attrs)))
-        if len({a[1:] for a in combined}) != len(combined):
-            raise ValueError(f"conflicting mattr values {combined}")
+        check_mattr(combined)
         for extension, flag in (
             ("rvv", "v"),
             ("mve", "mve"),

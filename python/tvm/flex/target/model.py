@@ -279,6 +279,13 @@ def check_triple(isa, triple):
         raise ValueError(f"mtriple={triple} conflicts with endian={isa.endian}")
 
 
+def check_mattr(attrs):
+    """Check the ordered LLVM feature list after merging target and profile settings."""
+    _unique([a[1:] for a in attrs], "mattr")
+    if any(not re.fullmatch(r"[+-][a-zA-Z0-9_.-]+", a) for a in attrs):
+        raise ValueError(f"invalid mattr {attrs}")
+
+
 @dataclass(frozen=True)
 class Toolchain(_Node):
     kinds: Tuple[str, ...] = ("c", "llvm")
@@ -297,9 +304,7 @@ class Toolchain(_Node):
             value = getattr(self, key)
             if value is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*", value):
                 raise ValueError(f"invalid toolchain {key}")
-        _unique([a[1:] for a in self.mattr], "mattr")
-        if any(not re.fullmatch(r"[+-][a-zA-Z0-9_.-]+", a) for a in self.mattr):
-            raise ValueError("invalid mattr")
+        check_mattr(self.mattr)
 
 
 @dataclass(frozen=True)

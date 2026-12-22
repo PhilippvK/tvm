@@ -249,3 +249,50 @@ def test_exact_specialization_query_does_not_dispatch():
     with pytest.raises(ValueError, match=r"flex_cpu.*nn.softmax"):
         get_valid_implementations(*args, Target("llvm -device=flex_cpu"))
     assert get_valid_implementations(*args, Target("llvm"))
+
+
+def test_missing_cross_triple_cannot_fall_back_to_host(tmp_path):
+    from dataclasses import replace
+    from tvm.flex.target import load_profile
+
+    arch = tvm.target.codegen.llvm_get_system_triple().split("-")[0]
+    # Choose a profile that always differs from the compiler host.
+    profile = load_profile("cortex_m4" if arch == "riscv64" else "spacemit_k1")
+    path = tmp_path / "custom.json"
+    path.write_text(replace(profile, toolchain=replace(profile.toolchain, mtriple=None)).to_json())
+    prefix = f"llvm -device=flex_cpu -profile={path}"
+    for option in ("", " -mtriple=default"):
+        with pytest.raises((ValueError, tvm.error.TVMError), match="mtriple"):
+            Target(prefix + option)
+    assert (
+        Target(prefix + f" -mtriple={profile.toolchain.mtriple}").attrs["mtriple"]
+        == profile.toolchain.mtriple
+    )
+
+
+@pytest.mark.parametrize(
+    "spec,field",
+    [
+        ("c -device=flex_cpu -profile=esp32_c3 -march=rv64imac", "march"),
+        ("llvm -device=flex_cpu -profile=spacemit_k1 -mabi=ilp32", "mabi"),
+        ("llvm -device=flex_cpu -profile=esp32_p4 -mabi=lp64d", "mabi"),
+        ("llvm -device=flex_cpu -profile=spacemit_k1 -mattr=v", "mattr"),
+    ],
+)
+def test_contradictory_isa_options(spec, field):
+    with pytest.raises((ValueError, tvm.error.TVMError), match=field):
+        Target(spec)
+
+
+def test_native_profile_is_checked_on_both_kinds():
+    from tvm.target import codegen
+
+    native = codegen.llvm_get_system_triple()
+    foreign = (
+        "x86_64-unknown-linux-gnu" if native.startswith("riscv") else "riscv64-unknown-linux-gnu"
+    )
+    for kind in ("c", "llvm"):
+        prefix = f"{kind} -device=flex_cpu -profile=host_scalar -mtriple="
+        assert Target(prefix + native).attrs["mtriple"] == native
+        with pytest.raises((ValueError, tvm.error.TVMError), match="mtriple"):
+            Target(prefix + foreign)
