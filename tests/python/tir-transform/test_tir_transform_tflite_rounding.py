@@ -23,13 +23,15 @@ from tvm import te, tir
 
 @pytest.mark.parametrize("per_axis", [False, True])
 @pytest.mark.parametrize("use_option", [False, True])
-def test_double_rounding(per_axis, use_option):
+@pytest.mark.parametrize("vectorize", [False, True])
+def test_double_rounding(per_axis, use_option, vectorize):
     cases = [(35713, 1831844131, -9), (-35713, 1831844131, -9)]
     for x in (-2147483648, -15, -3, -1, 0, 1, 3, 15, 2147483647):
         for m in (-2147483648, 0, 1 << 30, 2147483647):
             for shift in (-32, -31, -1, 0, 1):
                 if -(1 << 31) <= x * (1 << max(shift, 0)) < (1 << 31):
                     cases.append((x, m, shift))
+    cases.extend(cases[: -len(cases) % 4])
     shape = (len(cases),)
     x, m, s = [te.placeholder(shape, dtype="int32", name=name) for name in ("x", "m", "s")]
 
@@ -46,8 +48,12 @@ def test_double_rounding(per_axis, use_option):
         if use_option
         else {"tir.add_lower_pass": [(0, tir.transform.TFLiteDoubleRounding())]}
     )
+    schedule = te.create_schedule(y.op)
+    if vectorize:
+        _, inner = schedule[y].split(y.op.axis[0], factor=4)
+        schedule[y].vectorize(inner)
     with tvm.transform.PassContext(config=config):
-        fn = tvm.build(te.create_schedule(y.op), [x, m, s, y], target="llvm")
+        fn = tvm.build(schedule, [x, m, s, y], target="llvm")
     result = tvm.nd.empty(shape, dtype="int32")
     fn(*(tvm.nd.array(col.copy()) for col in np.array(cases, dtype="int32").T), result)
     expected = []
@@ -57,3 +63,23 @@ def test_double_rounding(per_axis, use_option):
         magnitude = (abs(high) + divisor // 2) // divisor
         expected.append(0 if shift < -31 else (-magnitude if high < 0 else magnitude))
     np.testing.assert_array_equal(result.numpy(), expected)
+
+
+def test_rounding_after_cse():
+    """Unrolling and algebraic passes should see compact Q31 intrinsics."""
+    passes = []
+
+    @tvm.instrument.pass_instrument
+    class RecordPasses:
+        def run_after_pass(self, mod, info):
+            passes.append(info.name)
+
+    x = te.placeholder((8,), dtype="int32")
+    y = te.compute((8,), lambda i: tir.q_multiply_shift(x[i], 1831844131, 31, -9))
+    schedule = te.create_schedule(y.op)
+    schedule[y].unroll(y.op.axis[0])
+    with tvm.transform.PassContext(
+        config={"tir.tflite_double_rounding": True}, instruments=[RecordPasses()]
+    ):
+        tvm.lower(schedule, [x, y])
+    assert passes.index("tir.CommonSubexprElimTIR") < passes.index("TFLiteDoubleRounding")
