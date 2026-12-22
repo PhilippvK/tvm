@@ -142,3 +142,15 @@ def test_crt_aot_and_task_listing(tmp_path):
             if "codegen/host/src/" in n and n.endswith(".c")
         )
         assert b"dense" in code and b"__SMLAD" not in code
+
+
+@tvm.testing.requires_llvm
+def test_multidispatch_does_not_force_legacy_strategies(capfd):
+    # There is only one matching implementation so far, even when a caller
+    # asks for every valid candidate. Legacy arm_cpu and x86 names cannot apply.
+    data = model()
+    (task,) = ms.relay_integration.extract_tasks(data.mod, HOST, data.params, multi_dispatch=True)
+    assert len(task.dispatched) == 1
+    assert "flex_dense" in task.dispatched[0].script()
+    assert "Skipping impl" not in capfd.readouterr().err
+    assert not tvm.transform.PassContext.current().config.get("relay.backend.force_op_impl_name")

@@ -86,7 +86,9 @@ Array<meta_schedule::ExtractedTask> ExtractTask(IRModule mod, Target target,
         return;
       }
       bool emitted = false;
-      if (multi_dispatch) {
+      // The legacy list below only describes x86 and ARM strategies. FLEX
+      // currently has one scalar candidate. Lower it without forcing a name.
+      if (multi_dispatch && target->GetAttr<String>("device").value_or("") != "flex_cpu") {
         Array<IRModule> tir_mods;
         Array<String> used_impls;
         std::string fused_name_for_task;
