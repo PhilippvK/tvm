@@ -24,6 +24,7 @@ import time
 import tempfile
 import shutil
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional, Dict, List, Union, Callable
 
@@ -246,11 +247,6 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
             "If not specified, it will be autoset for the current machine.",
         )
         auto_scheduler_group.add_argument(
-            "--include-simple-tasks",
-            help="whether to extract simple tasks that do not include complicated ops",
-            action="store_true",
-        )
-        auto_scheduler_group.add_argument(
             "--log-estimated-latency",
             help="whether to log the estimated latency to the file after tuning a task",
             action="store_true",
@@ -275,6 +271,11 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
             type=str,
             help="",
         )
+    parser.add_argument(
+        "--include-simple-tasks",
+        help="include small tasks normally filtered out during extraction",
+        action="store_true",
+    )
     meta_scheduler_group = parser.add_argument_group(
         "MetaScheduler options",
         "MetaScheduler options, used when --enable-metascheduler is provided",
@@ -308,7 +309,8 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-strategy",
-        choices=["evolutionary", "replay_trace", "replay_func"],
+        type=lambda value: value.replace("_", "-"),
+        choices=["evolutionary", "replay-trace", "replay-func"],
         default="evolutionary",
         help="",
     )
@@ -435,7 +437,6 @@ def drive_tune(args):
     if hasattr(args, "tuner"):
         legacy_options = dict(
             tuner=args.tuner,
-            include_simple_tasks=args.include_simple_tasks,
             log_estimated_latency=args.log_estimated_latency,
             autoscheduler_strategy=args.autoscheduler_strategy,
             autoscheduler_policy=args.autoscheduler_policy,
@@ -457,6 +458,7 @@ def drive_tune(args):
             hostname=rpc_hostname,
             port=rpc_port,
             trials=args.trials,
+            trials_single=args.trials_single,
             target_host=args.target_host,
             disabled_pass=args.disabled_pass,
             pass_context_configs=args.pass_config,
@@ -468,6 +470,7 @@ def drive_tune(args):
             number=args.number,
             parallel=args.parallel,
             hardware_params=hardware_params,
+            include_simple_tasks=args.include_simple_tasks,
             metascheduler_space=args.metascheduler_space,
             metascheduler_rules=args.metascheduler_rules,
             metascheduler_postprocs=args.metascheduler_postprocs,
@@ -609,7 +612,7 @@ def tune_model(
     metascheduler_postprocs: str = "from-target",
     metascheduler_mutator_probs: str = "from-target",
     metascheduler_model: str = "xgb",
-    metascheduler_strategy: str = "evolutionaly_search",
+    metascheduler_strategy: str = "evolutionary",
     metascheduler_scheduler: str = "gradient",
     metascheduler_module_equality: str = "structural",
     metascheduler_dispatch: int = 1,
@@ -776,6 +779,8 @@ def tune_model(
             "Autoscheduler and Metascheduler can not be enabled at the same time."
         )
     if enable_metascheduler:
+        config.setdefault("relay.backend.use_meta_schedule", True)
+        config.setdefault("relay.backend.tir_converter", "default")
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
 
     if extra_config:
@@ -794,9 +799,55 @@ def tune_model(
             partition_function = codegen["pass_pipeline"]
             mod = partition_function(mod, params, **codegen_from_cli["opts"])
 
-        # min_repeat_ms should be:
-        # a. the value provided by the user, if any, or
-        # b. 0ms in case target is "cpu"; otherwise 1000ms
+        # Listing tasks should never start a runner, tracker, or builder.
+        if enable_autoscheduler:
+            tasks, weights = autoscheduler_get_tuning_tasks(
+                mod=mod,
+                params=params,
+                target=target,
+                transform_args=transform_args,
+                hardware_params=hardware_params,
+                include_simple_tasks=include_simple_tasks,
+            )
+        elif enable_metascheduler:
+            tasks = metascheduler_get_tuning_tasks(
+                mod=mod,
+                params=params,
+                target=target,
+                transform_args=transform_args,
+                executor=executor,
+                runtime=runtime,
+                opt_level=opt_level,
+                module_equality=metascheduler_module_equality,
+                pass_config=config,
+                disabled_pass=disabled_pass,
+                include_simple_tasks=include_simple_tasks,
+            )
+        else:
+            tasks = autotvm_get_tuning_tasks(
+                mod=mod,
+                params=params,
+                target=target,
+                transform_args=transform_args,
+            )
+
+        # Filter extracted tasks by provided user expression
+        if tasks_filter:
+            tasks, do_list = filter_tasks(tasks, tasks_filter)
+            if do_list:
+                if enable_metascheduler:
+                    print("Available MetaSchedule tasks:")
+                    for index, task in enumerate(tasks):
+                        print(f"  {index}. {task.task_name} (weight={task.weight})")
+                else:
+                    print(gen_task_list(tasks, enable_autoscheduler))
+                return None
+        if len(tasks) == 0:
+            logger.info("No tasks have been selected for tuning.")
+            return None
+        else:
+            logger.info("Selected %s tasks for tuning.", len(tasks))
+
         if min_repeat_ms is None:
             min_repeat_ms = 0 if target.keys[0] == "cpu" else 1000
             logger.info("Default --min-repeat-ms for this target is %s", min_repeat_ms)
@@ -897,60 +948,6 @@ def tune_model(
                 runner = local_server
 
         if enable_autoscheduler:
-            tasks, weights = autoscheduler_get_tuning_tasks(
-                mod=mod,
-                params=params,
-                target=target,
-                transform_args=transform_args,
-                hardware_params=hardware_params,
-                include_simple_tasks=include_simple_tasks,
-            )
-        elif enable_metascheduler:
-            tasks = metascheduler_get_tuning_tasks(
-                mod=mod,
-                params=params,
-                target=target,
-                transform_args=transform_args,
-                executor=executor,
-                runtime=runtime,
-                opt_level=opt_level,
-                module_equality=metascheduler_module_equality,
-            )
-            if prior_records:
-                prior_workloads_path = f"{prior_records}_workload.json"
-                prior_records_path = f"{prior_records}_tuning_record.json"
-                database = ms.database.JSONDatabase(path_workload=prior_workloads_path, path_tuning_record=prior_records_path)
-            else:
-                database = "json"
-            builder = ms.builder.LocalBuilder(
-                timeout_sec=timeout,
-                f_build=(
-                    _build_with_double_rounding if config.get("tir.tflite_double_rounding") else None
-                ),
-            )
-        else:
-            tasks = autotvm_get_tuning_tasks(
-                mod=mod,
-                params=params,
-                target=target,
-                transform_args=transform_args,
-            )
-
-        # Filter extracted tasks by provided user expression
-        if tasks_filter:
-            # if enable_metascheduler:
-            #     raise NotImplementedError
-            tasks, do_list = filter_tasks(tasks, tasks_filter)
-            if do_list:
-                print(gen_task_list(tasks, enable_autoscheduler))
-                return None
-        if len(tasks) == 0:
-            logger.info("No tasks have been selected for tuning.")
-            return None
-        else:
-            logger.info("Selected %s tasks for tuning.", len(tasks))
-
-        if enable_autoscheduler:
             assert trials_single is None, "--trials-single is only supported by MS"
             # Create the autoscheduler tuning options
             tuning_options = auto_scheduler.TuningOptions(
@@ -974,12 +971,24 @@ def tune_model(
                 model_type=autoscheduler_model,
             )
         elif enable_metascheduler:
+            # LocalBuilder uses fresh processes. Relay options have already been applied.
+            tir_config = {key: value for key, value in config.items() if key.startswith("tir.")}
+            builder = ms.builder.LocalBuilder(
+                max_workers=parallel,
+                timeout_sec=timeout,
+                f_build=partial(
+                    _build_with_pass_context,
+                    pass_config=tir_config,
+                    opt_level=opt_level,
+                    disabled_pass=disabled_pass,
+                ),
+            )
             tuning_options = {
                 "trials": trials,
                 "max_trials_per_task": trials_single,
                 "num_trials_per_iter": max(parallel, 5),
                 "space": metascheduler_space,
-                "strategy": metascheduler_strategy,
+                "strategy": metascheduler_strategy.replace("_", "-"),
                 "builder": builder,
                 "runner": runner,
                 "cost_model": metascheduler_model,
@@ -1000,7 +1009,9 @@ def tune_model(
                     shutil.copyfile(prior_workloads_path, database_workload_path)
                     shutil.copyfile(prior_records_path, database_records_path)
                     database = ms.database.JSONDatabase(
-                        path_workload=database_workload_path, path_tuning_record=database_records_path
+                        path_workload=database_workload_path,
+                        path_tuning_record=database_records_path,
+                        module_equality=metascheduler_module_equality,
                     )
                 else:
                     database = "json"
@@ -1139,11 +1150,13 @@ def autoscheduler_get_tuning_tasks(
     return tasks, task_weights
 
 
-def _build_with_double_rounding(mod, target, params):
-    # LocalBuilder compiles candidates in a fresh worker process.
+def _build_with_pass_context(mod, target, params, *, pass_config, opt_level, disabled_pass):
+    """Apply the requested TIR settings inside the builder subprocess."""
     from tvm.meta_schedule.builder.local_builder import default_build
 
-    with tvm.transform.PassContext(config={"tir.tflite_double_rounding": True}):
+    with tvm.transform.PassContext(
+        config=pass_config, opt_level=opt_level, disabled_pass=disabled_pass
+    ):
         return default_build(mod, target, params)
 
 
@@ -1157,8 +1170,11 @@ def metascheduler_get_tuning_tasks(
     runtime: Optional[Runtime] = Runtime("cpp"),
     module_equality: str = "structural",
     opt_level: int = 3,
+    pass_config=None,
+    disabled_pass=None,
+    include_simple_tasks=False,
 ):
-    """Get the autoscheduler tuning tasks for a given relay module.
+    """Extract MetaSchedule tasks for a Relay module.
 
     Parameters
     ----------
@@ -1183,14 +1199,20 @@ def metascheduler_get_tuning_tasks(
     mod = apply_graph_transforms(mod, transform_args)
 
     # Extract the tasks
+    config = dict(pass_config or {})
+    config.setdefault("relay.backend.use_meta_schedule", True)
+    config.setdefault("relay.backend.tir_converter", "default")
     tasks = ms.relay_integration.extract_tasks(
-        mod["main"],
+        mod,
         target,
         params,
         opt_level=opt_level,
         executor=executor,
         runtime=runtime,
         module_equality=module_equality,
+        pass_config=config,
+        disabled_pass=disabled_pass,
+        include_simple_tasks=include_simple_tasks,
     )
 
     return tasks
@@ -1294,16 +1316,9 @@ def schedule_tasks_ms(
     TODO
     """
 
-    # space = "post-order-apply"  # TODO
-    # strategy = "evolutionary"  # TODO
-    callbacks = "default"  # TODO
-    scheduler = "gradient"  # TODO
-
-    # rules = "from-target"
-    # postprocs = "from-target"
-    # probs = "from_target"
-
-    space = ms.space_generator.SpaceGenerator.create(space, sch_rules=rules, postprocs=postprocs, mutator_probs=probs)
+    space = ms.space_generator.SpaceGenerator.create(
+        space, sch_rules=rules, postprocs=postprocs, mutator_probs=probs
+    )
 
     with ms.relay_integration._autotvm_silencer():
         tasks, task_weights = ms.relay_integration.extracted_tasks_to_tune_contexts(
@@ -1325,7 +1340,7 @@ def schedule_tasks_ms(
             runner=runner,
             database=database,
             cost_model=cost_model,
-            measure_callbacks=callbacks,
+            measure_callbacks="default",
             task_scheduler=scheduler,
             module_equality=module_equality,
         )

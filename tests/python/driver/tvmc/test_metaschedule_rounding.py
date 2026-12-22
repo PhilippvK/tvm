@@ -16,6 +16,8 @@
 # under the License.
 """Rounding policy propagation across MetaSchedule contexts and fresh builders."""
 
+from functools import partial
+
 import numpy as np
 import pytest
 
@@ -23,7 +25,7 @@ import tvm
 import tvm.testing
 from tvm import meta_schedule as ms, relay, te, tir
 from tvm.driver import tvmc
-from tvm.driver.tvmc.autotuner import _build_with_double_rounding
+from tvm.driver.tvmc.autotuner import _build_with_pass_context
 from tvm.meta_schedule.utils import remove_build_dir
 
 
@@ -62,7 +64,10 @@ def test_double_rounding_in_local_builder():
     x = te.placeholder((2,), dtype="int32", name="x")
     y = te.compute(x.shape, lambda i: tir.q_multiply_shift(x[i], 1831844131, 31, -9))
     mod = tvm.IRModule({"main": te.create_prim_func([x, y])})
-    builder = ms.builder.LocalBuilder(max_workers=1, f_build=_build_with_double_rounding)
+    build = partial(
+        _build_with_pass_context, pass_config={OPTION: True}, opt_level=3, disabled_pass=[]
+    )
+    builder = ms.builder.LocalBuilder(max_workers=1, f_build=build)
     request = ms.builder.BuilderInput(mod, tvm.target.Target("llvm -num-cores=1"))
     with tvm.transform.PassContext(config={OPTION: False}):
         (result,) = builder.build([request])
@@ -93,7 +98,8 @@ def test_tvmc_selects_builder_policy(monkeypatch, enabled, imported):
         pass
 
     def observe_builder(*, f_build, **kwargs):
-        assert f_build is (_build_with_double_rounding if expected else None)
+        assert f_build.func is _build_with_pass_context
+        assert bool(f_build.keywords["pass_config"].get(OPTION)) == expected
         assert bool(tvm.transform.PassContext.current().config.get(OPTION)) == expected
         raise BuilderSelected
 

@@ -23,6 +23,7 @@ from threading import Barrier
 import pytest
 
 import tvm
+import tvm.testing
 from tvm import relay
 from tvm.driver import flex, tvmc
 from tvm.driver.tvmc import compiler

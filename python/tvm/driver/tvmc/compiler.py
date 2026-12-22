@@ -555,11 +555,12 @@ def compile_model(
         )
         instruments = [print_ir_instr] if instruments is None else [print_ir_instr] + instruments
 
-    if ms_db is None or len(ms_db) == 0:
-        ms_db = ms.database.MemoryDatabase()
+    if ms_db is None or (isinstance(ms_db, str) and not ms_db):
+        ms_db = ms.database.MemoryDatabase(module_equality=metascheduler_module_equality)
     else:
+        config.setdefault("relay.backend.use_meta_schedule", True)
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
-        ms_db = load_ms_db_wrapper(ms_db)
+        ms_db = load_ms_db_wrapper(ms_db, module_equality=metascheduler_module_equality)
     with tvm.transform.PassContext(
         opt_level=opt_level,
         config=config,

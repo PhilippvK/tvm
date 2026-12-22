@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 
 import tvm
+import tvm.testing
 from tvm import relay
 from tvm.driver import tvmc
 from tvm.driver.tvmc import autotuner, compiler, main as original, micro, runner
