@@ -65,6 +65,10 @@ def _convert(value, expected, path):
         options = [item for item in types if item is not type(None)]
         if len(options) == 1:
             return _convert(value, options[0], path)
+        if isinstance(value, (tuple, list)):
+            for kind in options:
+                if get_origin(kind) is tuple:
+                    return _convert(value, kind, path)
         if type(value) not in options:
             raise ValueError(f"{path} has an invalid type")
         return value
@@ -243,7 +247,8 @@ class Quantization(_Node):
     dtype: str
     scale: Optional[Tuple[float, ...]]
     zero_point: Optional[Tuple[int, ...]]
-    axis: Optional[int] = None
+    # Split channels, e.g. C * multiplier in a depthwise HWOI kernel.
+    axis: Optional[Union[int, Tuple[int, ...]]] = None
 
     def _check(self):
         if self.index < -1:
@@ -258,6 +263,10 @@ class Quantization(_Node):
         sizes = {len(v) for v in (self.scale, self.zero_point) if v and len(v) > 1}
         if len(sizes) > 1:
             raise ValueError("scale and zero_point lengths must agree")
+        if isinstance(self.axis, tuple) and (
+            len(self.axis) < 2 or len(set(self.axis)) != len(self.axis)
+        ):
+            raise ValueError("axis must contain distinct channel dimensions")
         if sizes and self.axis is None:
             raise ValueError("axis is required for per-axis quantization")
 
@@ -292,9 +301,11 @@ class Workload(_Node):
                 raise ValueError("quantization index is out of range")
             tensor = self.outputs[0] if q.index == -1 else self.inputs[q.index]
             if q.axis is not None:
-                if not 0 <= q.axis < len(tensor.shape):
+                axes = q.axis if isinstance(q.axis, tuple) else (q.axis,)
+                if not all(0 <= i < len(tensor.shape) for i in axes):
                     raise ValueError("quantization axis is out of range")
-                extent = tensor.shape[q.axis]
+                dims = tuple(tensor.shape[i] for i in axes)
+                extent = math.prod(dims) if all(isinstance(d, int) for d in dims) else None
                 for vector in (q.scale, q.zero_point):
                     if vector and isinstance(extent, int) and len(vector) not in (1, extent):
                         raise ValueError("quantization axis extent disagrees with parameters")

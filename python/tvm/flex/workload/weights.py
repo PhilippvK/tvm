@@ -52,6 +52,16 @@ def _bits(array):
     return array.view(f"<u{array.itemsize}")
 
 
+def _broadcast(array, zeros, axes):
+    if not axes:
+        return zeros.reshape(())
+    dims = tuple(array.shape[i] for i in axes)
+    if math.prod(dims) != zeros.size:
+        raise ValueError("zero_point length disagrees with axis")
+    shape = dims + (1,) * (array.ndim - len(axes))
+    return np.moveaxis(zeros.reshape(shape), range(len(axes)), axes)
+
+
 def _fill(array, zero_point, axis):
     """Return a broadcastable zero and the bytes needed to reconstruct it."""
     if zero_point is None:
@@ -65,17 +75,19 @@ def _fill(array, zero_point, axis):
             raise ValueError("zero_point is out of range")
     elif np.any(zp):
         raise ValueError("zero_point is only meaningful for integral storage")
-    if zp.size > 1:
-        if axis is None or not 0 <= axis < array.ndim or array.shape[axis] != zp.size:
-            raise ValueError("zero_point length disagrees with axis")
-        shape = [1] * array.ndim
-        shape[axis] = zp.size
-        tag = axis
+    if zp.size == 1:
+        axes, tag = (), bytes([255])
     else:
-        shape = ()
-        tag = 255
-    fill = zp.reshape(shape).astype(array.dtype)
-    return fill, bytes([tag]) + fill.tobytes() if np.any(fill) else b""
+        axes = axis if isinstance(axis, tuple) else (axis,)
+        if (
+            not axes
+            or len(set(axes)) != len(axes)
+            or not all(isinstance(i, int) and 0 <= i < array.ndim for i in axes)
+        ):
+            raise ValueError("Invalid zero_point axis")
+        tag = bytes(axes) if len(axes) == 1 else bytes([254, len(axes), *axes])
+    zeros = zp.astype(array.dtype)
+    return _broadcast(array, zeros, axes), tag + zeros.tobytes() if np.any(zeros) else b""
 
 
 def _cost(name, raw_bytes, values=0, bits=0, metadata=0, reason=""):
@@ -199,9 +211,11 @@ def unpack_weights(packed):
     output = np.zeros(packed.shape, dtype=dtype)
     if packed.metadata:
         tag = packed.metadata[0]
-        shape = [1] * output.ndim
-        if tag != 255:
-            shape[tag] = packed.shape[tag]
-        output[...] = np.frombuffer(packed.metadata[1:], dtype).reshape(shape)
+        if tag == 254:
+            end = 2 + packed.metadata[1]
+            axes = tuple(packed.metadata[2:end])
+        else:
+            end, axes = 1, () if tag == 255 else (tag,)
+        output[...] = _broadcast(output, np.frombuffer(packed.metadata[end:], dtype), axes)
     output.ravel()[bits[:n].astype(bool)] = values
     return output

@@ -122,3 +122,14 @@ def test_content_key_distinguishes_dtype_and_shape():
     assert constant_id(a[0]) != constant_id(a[:1])
     with pytest.raises(ValueError, match="encoding"):
         pack_weights(a, "bogus")
+
+
+def test_split_output_channel_bitmap():
+    zp = np.arange(6, dtype="int32")
+    a = np.broadcast_to(zp.reshape((3, 2)).T[None, ...], (5, 2, 3)).astype("int8")
+    analysis, costs = check(a, zero_point=zp, axis=(2, 1))
+    assert analysis.real_zeros == a.size and costs["bitmap"].value_bytes == 0
+    assert costs["bitmap"].metadata_bytes == 10
+    for axis in ((2, 2), (), (1, 4)):
+        with pytest.raises(ValueError, match="axis"):
+            analyze_weights(a, zero_point=zp, axis=axis)

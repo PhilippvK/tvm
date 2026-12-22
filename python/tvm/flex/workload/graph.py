@@ -22,7 +22,7 @@ import copy
 import tvm
 from tvm import relay, tir
 
-from .operators import operation
+from .quantization import describe_call
 from .schema import Edge, Input, Occurrence, Report, Tensor, Weight
 from .weights import analyze_weights, constant_id
 
@@ -93,6 +93,7 @@ class _Graph:
         self.constants = {}
         self.workloads = {}
         self.weights = {}
+        self.dequantized = {}
         self.calls = []
         self.warnings = []
 
@@ -120,17 +121,24 @@ class _Graph:
         self.refs[expr] = add(expr.checked_type)
         return tuple(ports)
 
-    def _weight(self, name, args):
-        if name not in ("nn.dense", "nn.conv2d"):
+    def _weight(self, work, args):
+        if work.op not in ("dense", "conv2d", "depthwise_conv2d"):
             return None
-        key = args[1].source
-        if key not in self.arrays:
+        source = args[1].source
+        affine = next((q for q in work.quantization if q.role == "weight"), None)
+        if source in self.dequantized:
+            source, affine = self.dequantized[source]
+        if source not in self.arrays:
             return None
+        zero = affine.zero_point if affine else (0,)
+        axis = affine.axis if affine else None
+        key = source, zero, axis
         if key not in self.weights:
-            self.weights[key] = Weight(key, analyze_weights(self.arrays[key]))
+            evidence = analyze_weights(self.arrays[source], zero_point=zero, axis=axis)
+            self.weights[key] = Weight(source, evidence)
         return self.weights[key]
 
-    def _call(self, expr):
+    def _call(self, expr, rounding):
         if not isinstance(expr.op, tvm.ir.Op):
             raise ValueError("Only primitive Relay operator calls are supported")
         name = str(expr.op.name)
@@ -139,14 +147,19 @@ class _Graph:
         inputs = tuple(self.types[e] for e in args)
         outputs = self._ports(call_id, expr)
         attrs = {str(k): _attr(expr.attrs[k]) for k in expr.attrs.keys()} if expr.attrs else {}
-        workload = operation(name, attrs, inputs, outputs)
+        values = tuple(self.arrays.get(e.source) for e in args)
+        workload = describe_call(name, attrs, inputs, outputs, values, rounding)
+        if name == "qnn.dequantize":
+            self.dequantized[call_id] = (args[0].source, workload.quantization[0])
         key = workload.id
         self.workloads.setdefault(key, workload)
         if not workload.supported:
             self.warnings.append(f"{call_id}: unsupported operator {name}")
         span = expr.span
         source = str(span.source_name.name) if isinstance(span, tvm.ir.Span) else None
-        self.calls.append(Occurrence(call_id, name, key, args, self._weight(name, args), source))
+        self.calls.append(
+            Occurrence(call_id, name, key, args, self._weight(workload, args), source)
+        )
 
     def extract(self, main, source_format, rounding):
         inputs = []
@@ -169,7 +182,7 @@ class _Graph:
                 self.arrays[key] = data
                 self.constants[key] = self._ports(key, e)[0]
             elif isinstance(e, relay.Call):
-                self._call(e)
+                self._call(e, rounding)
             elif isinstance(e, relay.Tuple):
                 self.refs[e] = tuple(self.refs[item] for item in e.fields)
             elif isinstance(e, relay.TupleGetItem):
