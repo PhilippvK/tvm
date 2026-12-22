@@ -95,6 +95,13 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
             ["anytree", "tqdm", "xgboost"],
         ),
     ),
+    (
+        "flex-frontends",
+        (
+            "Optional lightweight ONNX and TFLite frontends for FLEX",
+            ["flatbuffers", "onnx", "tflite"],
+        ),
+    ),
     # Relay frontends.
     (
         "importer-caffe",
@@ -265,6 +272,7 @@ CONSTRAINTS = [
         "<0.17",
     ),  # Work around https://github.com/readthedocs/sphinx_rtd_theme/issues/1115
     ("ethos-u-vela", "==3.8.0"),
+    ("flatbuffers", None),
     ("future", None),
     ("h5py", "==2.10.0"),
     ("image", None),

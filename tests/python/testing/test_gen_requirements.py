@@ -226,6 +226,9 @@ def test_flex_import_requirements():
     def packages(group):
         return {Requirement(dep).name for dep in groups[group][1]}
 
+    frontends = {"flatbuffers", "onnx", "tflite"}
+    assert packages("flex-frontends") == frontends
+    assert packages("flex").isdisjoint(frontends)
     assert "rich" in packages("core")
     assert "anytree" in packages("tvmc")
     assert {"anytree", "tqdm", "xgboost"} <= packages("flex")
