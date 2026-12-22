@@ -18,6 +18,9 @@
 """Read the type-checked Relay dataflow graph without selecting a target or a schedule."""
 
 import copy
+import math
+
+import numpy as np
 
 import tvm
 from tvm import relay, tir
@@ -121,6 +124,55 @@ class _Graph:
         self.refs[expr] = add(expr.checked_type)
         return tuple(ports)
 
+    def _track_constant(self, name, args, work, call_id):
+        """Resolve only transparent transforms, without running a Relay lowering pass."""
+        if not work.supported or not args:
+            return
+        source = args[0].source
+        if name == "qnn.dequantize":
+            self.dequantized[call_id] = (source, work.quantization[0])
+            return
+        view = work.op
+        if view not in (
+            "reshape",
+            "batch_flatten",
+            "expand_dims",
+            "squeeze",
+            "transpose",
+            "layout_transform",
+            "cast",
+        ):
+            return
+        if source in self.dequantized and view != "cast":
+            # Keep the integer source layout and its own quantization axis together.
+            self.dequantized[call_id] = self.dequantized[source]
+            return
+        values = self.arrays.get(source)
+        out = work.outputs[0]
+        if values is None or not all(isinstance(d, int) for d in out.shape):
+            return
+        if view == "transpose":
+            values = values.transpose(work.attributes["axes"])
+        elif view == "layout_transform":
+            src, dst = work.attributes["src_layout"], work.attributes["dst_layout"]
+            if (
+                len(src) != values.ndim
+                or not src.isupper()
+                or not src.isalpha()
+                or sorted(src) != sorted(dst)
+            ):
+                return
+            values = values.transpose([src.index(c) for c in dst])
+        elif view == "cast":
+            casts = ("int8", "uint8", "int16", "uint16", "int32", "int64", "float32", "float64")
+            if out.dtype not in casts or not np.can_cast(values.dtype, out.dtype, casting="safe"):
+                return
+            values = values.astype(out.dtype, copy=False)
+        elif values.size == math.prod(out.shape):
+            values = values.reshape(out.shape)
+        if values.shape == out.shape:
+            self.arrays[call_id] = values
+
     def _weight(self, work, args):
         if work.op not in ("dense", "conv2d", "depthwise_conv2d"):
             return None
@@ -135,7 +187,10 @@ class _Graph:
         key = source, zero, axis
         if key not in self.weights:
             evidence = analyze_weights(self.arrays[source], zero_point=zero, axis=axis)
-            self.weights[key] = Weight(source, evidence)
+            data = self.arrays[source]
+            identity = source if source in self.constants else constant_id(data)
+            self.constants.setdefault(identity, Tensor(data.shape, data.dtype.name))
+            self.weights[key] = Weight(identity, evidence)
         return self.weights[key]
 
     def _call(self, expr, rounding):
@@ -149,8 +204,7 @@ class _Graph:
         attrs = {str(k): _attr(expr.attrs[k]) for k in expr.attrs.keys()} if expr.attrs else {}
         values = tuple(self.arrays.get(e.source) for e in args)
         workload = describe_call(name, attrs, inputs, outputs, values, rounding)
-        if name == "qnn.dequantize":
-            self.dequantized[call_id] = (args[0].source, workload.quantization[0])
+        self._track_constant(name, args, workload, call_id)
         key = workload.id
         self.workloads.setdefault(key, workload)
         if not workload.supported:

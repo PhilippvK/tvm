@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 import tvm
 from tvm import relay
-from tvm.flex.workload import describe
+from tvm.flex.workload import Report, constant_id, describe
 
 
 def graph(name="x", distinct=True):
@@ -157,3 +157,52 @@ def test_reject_control_flow():
     expr = relay.If(cond, x, relay.add(x, x))
     with pytest.raises(ValueError, match="If"):
         describe(tvm.IRModule.from_expr(expr))
+
+
+def test_transposed_bound_constant_and_indirect_qdq():
+    data = np.arange(6, dtype="int8").reshape(3, 2)
+    raw = relay.const(data)
+    x = relay.var("x", shape=(1, 3))
+    transformed = relay.transpose(relay.cast(relay.reshape(raw, (3, 2)), "float32"))
+    report = describe(tvm.IRModule.from_expr(relay.nn.dense(x, transformed)))
+    assert not report.warnings
+    layer = report.occurrences[-1]
+    assert layer.weight.constant_id == constant_id(data.T.astype("float32"))
+    assert report.constants[layer.weight.constant_id].shape == (2, 3)
+    assert layer.weight.analysis.raw_bytes == 24
+    # With explicit dequantization, characterize the underlying integer storage.
+    deq = relay.qnn.op.dequantize(
+        raw, relay.const([0.5, 0.25], "float32"), relay.const([2, 3], "int32"), axis=1
+    )
+    report = describe(tvm.IRModule.from_expr(relay.nn.dense(x, relay.transpose(deq))))
+    layer = report.occurrences[-1]
+    assert layer.weight.constant_id == constant_id(data)
+    assert layer.weight.analysis.raw_bytes == 6 and layer.weight.analysis.real_zeros == 2
+
+
+def test_transformed_qnn_parameter_is_resolved():
+    x = relay.var("x", shape=(1, 3), dtype="int8")
+    s = relay.reshape(relay.const([[0.25, 0.5, 1.0]], "float32"), (3,))
+    expr = relay.qnn.op.dequantize(x, s, relay.const(0, "int32"), axis=1)
+    report = describe(tvm.IRModule.from_expr(expr))
+    assert report.workloads[report.occurrences[-1].workload_id].quantization[0].scale == (
+        0.25,
+        0.5,
+        1.0,
+    )
+
+
+def test_weight_report_rejects_mismatched_sizes():
+    report = describe(graph(), {"w": np.ones((2, 3), "float32")})
+    raw = report.to_dict()
+    candidate = raw["occurrences"][0]["weight"]["analysis"]["candidates"][1]
+    assert candidate["stored_bytes"] == 8
+    for key in ("raw_bytes", "elements"):
+        raw = report.to_dict()
+        raw["occurrences"][0]["weight"]["analysis"][key] += 1
+        with pytest.raises(ValueError, match=key):
+            Report.from_json(json.dumps(raw))
+    raw = report.to_dict()
+    raw["occurrences"][0]["weight"]["analysis"]["candidates"][1]["stored_bytes"] += 1
+    with pytest.raises(ValueError, match="stored_bytes"):
+        Report.from_json(json.dumps(raw))

@@ -301,6 +301,8 @@ class Workload(_Node):
             if q.index >= len(self.inputs):
                 raise ValueError("quantization index is out of range")
             tensor = self.outputs[0] if q.index == -1 else self.inputs[q.index]
+            if q.dtype != tensor.dtype:
+                raise ValueError("quantization dtype disagrees with its tensor")
             if q.axis is not None:
                 axes = q.axis if isinstance(q.axis, tuple) else (q.axis,)
                 if not all(0 <= i < len(tensor.shape) for i in axes):
@@ -324,11 +326,15 @@ class Candidate(_Node):
     padding_bits: int
     reason: str
 
-    @property
-    def stored_bytes(self):
-        return self.value_bytes + self.index_bytes + self.metadata_bytes if self.eligible else None
+    stored_bytes: Optional[int] = None
 
     def _check(self):
+        size = self.value_bytes + self.index_bytes + self.metadata_bytes if self.eligible else None
+        if self.stored_bytes is not None and self.stored_bytes != size:
+            raise ValueError("stored_bytes disagrees with the encoding sizes")
+        object.__setattr__(self, "stored_bytes", size)
+        if self.padding_bits > 7:
+            raise ValueError("padding_bits must describe the final byte")
         if min(self.value_bytes, self.index_bytes, self.metadata_bytes, self.padding_bits) < 0:
             raise ValueError("negative encoding size")
         if not self.eligible and not self.reason:
@@ -351,6 +357,10 @@ class WeightAnalysis(_Node):
             value = getattr(self, name)
             if value is not None and not 0 <= value <= self.elements:
                 raise ValueError(f"{name} must lie within the tensor size")
+        if (self.minimum is None) != (self.maximum is None) or (
+            self.minimum is not None and self.minimum > self.maximum
+        ):
+            raise ValueError("minimum and maximum are inconsistent")
         if self.raw_bytes < 0 or self.elements < 0:
             raise ValueError("negative tensor size")
 
@@ -440,8 +450,30 @@ class Report(_Node):
                     raise ValueError(
                         f"source {edge.source} shape or dtype disagrees with {call.id}"
                     )
-            if call.weight and call.weight.constant_id not in self.constants:
-                raise ValueError(f"constant_id is missing for {call.id}")
+            if call.weight:
+                key = call.weight.constant_id
+                if key not in self.constants:
+                    raise ValueError(f"constant_id is missing for {call.id}")
+                if (
+                    work.op not in ("dense", "conv2d", "depthwise_conv2d")
+                    or len(call.arguments) < 2
+                ):
+                    raise ValueError(f"weight is unexpected for {call.id}")
+                source = call.arguments[1].source
+                if source in self.constants and source != key:
+                    raise ValueError(f"constant_id disagrees with the weight of {call.id}")
+                tensor = self.constants[key]
+                if not all(isinstance(dim, int) for dim in tensor.shape):
+                    raise ValueError(f"weight shape must be static for {call.id}")
+                count = math.prod(tensor.shape)
+                if call.weight.analysis.elements != count:
+                    raise ValueError(f"weight elements disagree with the shape for {call.id}")
+                width = re.search(r"[0-9]+$", tensor.dtype)
+                itemsize = max(1, int(width.group()) // 8) if width else 1
+                if call.weight.analysis.raw_bytes != count * itemsize:
+                    raise ValueError(
+                        f"weight raw_bytes disagree with shape and dtype for {call.id}"
+                    )
             available[call.id] = work.outputs
         for edge in self.outputs:
             resolve(edge)
