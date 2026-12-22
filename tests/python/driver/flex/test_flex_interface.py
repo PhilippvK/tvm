@@ -199,3 +199,58 @@ def test_tune_cli(tmp_path, monkeypatch, capsys):
     assert main(["--config", str(config), *args]) == 4
     assert "MetaSchedule" in capsys.readouterr().err
     call.assert_called_once()
+
+
+def test_metaschedule_help(capsys):
+    from tvm.driver.flex.main import main
+
+    for command in (["tune"], ["micro", "tune"], ["compile"]):
+        assert main([*command, "--help"]) == 0
+        text = capsys.readouterr().out
+        assert "TODO" not in text
+        assert "MetaSchedule" in text
+        assert "--early-stopping" not in text
+        if command[-1] == "tune":
+            assert "AutoTVM" not in text
+
+
+def test_tune_config_and_listing(monkeypatch, tmp_path):
+    from tvm.driver.flex.main import main
+
+    path = tmp_path / "model.relay"
+    path.touch()
+    config = tmp_path / "host.json"
+    config.write_text(
+        json.dumps(
+            {
+                "targets": [{"mcpu": "penryn", "num-cores": 2, "kind": "llvm"}],
+                "output": str(tmp_path / "history"),
+                "trials-single": 6,
+                "runtime": {"system-lib": True, "kind": "crt"},
+            }
+        )
+    )
+    monkeypatch.setattr(autotuner.frontends, "load_model", Mock())
+    tune = Mock()
+    monkeypatch.setattr(autotuner, "tune_model", tune)
+    assert main(["tune", "--config", str(config), str(path)]) == 0
+    args, kwargs = tune.call_args
+    assert args[1] == "llvm" and kwargs["trials_single"] == 6
+    assert kwargs["tuning_records"] == str(tmp_path / "history")
+    options = kwargs["additional_target_options"]["llvm"]
+    assert options["mcpu"] == "penryn" and int(options["num-cores"]) == 2
+    assert kwargs["runtime"].name == "crt" and kwargs["runtime"]["system-lib"]
+    assert main(["tune", "--tasks", "list", str(path)]) == 0
+    assert tune.call_args.kwargs["tasks_filter"] == "list"
+    assert main(["tune", str(path)]) != 0
+    assert tune.call_count == 2
+
+
+@pytest.mark.parametrize("data", [{"targets": [{}]}, {"runtime": {}}, {"func": "command"}])
+def test_bad_configuration(data, tmp_path, capsys):
+    from tvm.driver.flex.main import main
+
+    config = tmp_path / "invalid.json"
+    config.write_text(json.dumps(data))
+    assert main(["--config", str(config), "run", "unused.tar"]) == 4
+    assert "config" in capsys.readouterr().err.lower()

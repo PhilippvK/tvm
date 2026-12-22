@@ -157,26 +157,25 @@ def add_compile_parser(subparsers, _, json_params):
         "--tuning-records",
         metavar="PATH",
         default="",
-        help="path to an auto-tuning log file by AutoTVM. If not presented, "
-        "the fallback/tophub configs will be used.",
+        help="legacy tuning log. For a MetaSchedule database use --ms-db.",
     )
     parser.add_argument(
         "--ms-db",
         metavar="PATH",
         default="",
-        help="TODO",
+        help="MetaSchedule database directory, JSON file or archive to use for lowering",
     )
     parser.add_argument(
         "--metascheduler-module-equality",
         choices=["structural", "ignore-ndarray", "anchor-block"],
         default="structural",
-        help="TODO",
+        help="how to compare modules when looking up MetaSchedule records",
     )
     parser.add_argument(
         "--metascheduler-dispatch",
         type=int,
         default=1,
-        help="TODO",
+        help="MetaSchedule dispatch mask (1 hides missing records, 2 prints TIR, 4 fails)",
     )
     generate_registry_args(parser, Executor, "graph")
     generate_registry_args(parser, Runtime, "cpp")
@@ -217,12 +216,12 @@ def add_compile_parser(subparsers, _, json_params):
     parser.add_argument(
         "--print-pass-tree",
         action="store_true",
-        help="TODO",
+        help="print the compilation pass hierarchy",
     )
     parser.add_argument(
         "--dump-pass-diff",
         action="store_true",
-        help="TODO",
+        help="dump changes to the IR between compilation passes",
     )
     parser.add_argument(
         "--print-pass-times",

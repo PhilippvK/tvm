@@ -136,16 +136,13 @@ def parse_target_from_json(one_target, command_line_list):
     command_line_list: list
         list to update with target parameters
     """
-    target_kind, *sub_type = [
-        one_target[key] if key == "kind" else (key, one_target[key]) for key in one_target
-    ]
-
-    internal_dict = {}
-    if sub_type:
-        sub_target_type = sub_type[0][0]
-        target_value = sub_type[0][1]
-        internal_dict[f"target_{target_kind}_{sub_target_type}"] = target_value
-        command_line_list.append(internal_dict)
+    if not isinstance(one_target, dict) or not one_target.get("kind"):
+        raise TVMCException("Each target in the configuration must specify a kind.")
+    target_kind = one_target["kind"]
+    for key, value in one_target.items():
+        if key != "kind":
+            dest = f"target_{target_kind}_{key.replace('-', '_')}"
+            command_line_list.append({dest: value})
 
     return target_kind
 
@@ -177,16 +174,15 @@ def convert_config_json_to_cli(json_params):
             command_line_list.append(internal_dict)
 
         elif param_key in ("executor", "runtime"):
-            for key, value in json_params[param_key].items():
-                if key == "kind":
-                    kind = f"{value}_"
-                    new_dict_key = param_key
-                else:
-                    new_dict_key = f"{param_key}_{kind}{key}"
-
-                internal_dict = {}
-                internal_dict[new_dict_key.replace("-", "_")] = value
-                command_line_list.append(internal_dict)
+            entity = json_params[param_key]
+            if not isinstance(entity, dict) or not entity.get("kind"):
+                raise TVMCException(f"The {param_key} configuration must specify a kind.")
+            kind = entity["kind"]
+            command_line_list.append({param_key: kind})
+            for key, value in entity.items():
+                if key != "kind":
+                    dest = f"{param_key}_{kind}_{key}".replace("-", "_")
+                    command_line_list.append({dest: value})
 
         elif isinstance(json_params[param_key], dict):
             internal_dict = {}

@@ -59,11 +59,14 @@ logger = logging.getLogger("TVMC")
 
 def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     add_rounding_argument(parser)
-    parser.add_argument(
-        "--early-stopping",
-        type=int,
-        help="minimum number of trials before early stopping",
-    )
+    if metaschedule_only:
+        parser.set_defaults(early_stopping=None)
+    else:
+        parser.add_argument(
+            "--early-stopping",
+            type=int,
+            help="minimum number of trials before early stopping with a legacy tuner",
+        )
 
     # There is some extra processing required to define the actual default value
     # for --min-repeat-ms. This is done in `tune_model`.
@@ -96,8 +99,10 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     parser.add_argument(
         "-o",
         "--output",
-        required=True,
-        help="output file to store the tuning records for the tuning process",
+        required=not metaschedule_only,
+        help="output prefix for MetaSchedule workload and tuning-record JSON files"
+        if metaschedule_only
+        else "output path for tuning records (prefix for MetaSchedule)",
     )
     parser.add_argument(
         "--pass-config",
@@ -174,7 +179,9 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     parser.add_argument(
         "--tuning-records",
         metavar="PATH",
-        help="path to an auto-tuning log file by AutoTVM.",
+        help="prefix of an existing MetaSchedule workload and tuning-record pair"
+        if metaschedule_only
+        else "existing tuning log or MetaSchedule database prefix",
     )
     add_legalize_args(parser)
     generate_transform_args(parser)
@@ -189,11 +196,13 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     parser.add_argument(
         "--tasks",
         default="all",
-        help="which tasks should be tuned, i.e. 0 0,2 3-5 all list",
+        help="select task indices or ranges (e.g. 0,2,4-6), all, or list without tuning",
     )
     parser.add_argument(
         "--enable-metascheduler",
-        help="enable tuning the graph through the MetaScheduler tuner",
+        help="use MetaSchedule (always enabled in FLEX)"
+        if metaschedule_only
+        else "use MetaSchedule for tuning",
         action="store_true",
     )
 
@@ -282,60 +291,60 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
         action="store_true",
     )
     meta_scheduler_group = parser.add_argument_group(
-        "MetaScheduler options",
-        "MetaScheduler options, used when --enable-metascheduler is provided",
+        "MetaSchedule options",
+        "Search, scheduling and database settings",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-space",
         choices=["post-order-apply"],  # union is not really useful here
         default="post-order-apply",
-        help="",
+        help="schedule space generator",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-rules",
         default="micro" if micro else "from-target",
-        help="",
+        help="schedule rule preset (default is micro for project targets, from-target otherwise)",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-postprocs",
         default="micro" if micro else "from-target",
-        help="",
+        help="schedule postprocessor preset",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-mutator-probs",
         default="micro" if micro else "from-target",
-        help="",
+        help="mutation probability preset",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-model",
         choices=["xgb", "mlp", "random"],
         default="xgb",
-        help="",
+        help="cost model (default is xgb)",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-strategy",
         type=lambda value: value.replace("_", "-"),
         choices=["evolutionary", "replay-trace", "replay-func"],
         default="evolutionary",
-        help="",
+        help="search strategy (default is evolutionary)",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-scheduler",
         choices=["gradient", "round-robin"],
         default="gradient",
-        help="",
+        help="task scheduling algorithm (default is gradient)",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-module-equality",
         choices=["structural", "ignore-ndarray", "anchor-block"],
         default="structural",
-        help="",
+        help="how to compare modules during task extraction and database lookup",
     )
     meta_scheduler_group.add_argument(
         "--metascheduler-dispatch",
         type=int,
         default=1,
-        help="TODO",
+        help="MetaSchedule dispatch mask (1 hides missing records, 2 prints TIR, 4 fails)",
     )
     if not metaschedule_only:
         autotvm_group = parser.add_argument_group(
@@ -397,6 +406,8 @@ def drive_tune(args, *, micro_template_dir=None, micro_project_options=None):
     args: argparse.Namespace
         Arguments from command line parser.
     """
+    if not args.output and not {"list", "help"}.intersection(args.tasks.split(",")):
+        raise TVMCException("Tuning requires --output or an output prefix in the JSON configuration.")
     if not os.path.isfile(args.FILE):
         raise TVMCException(
             f"Input file '{args.FILE}' doesn't exist, is a broken symbolic link, or a directory."

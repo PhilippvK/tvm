@@ -29,7 +29,8 @@ def _root(argv):
     """Parse global options without importing the command implementations."""
     parser = argparse.ArgumentParser(
         prog="flex",
-        description="FLEX compiler driver for Relay",
+        description="Compile, tune and run Relay models with TVM and MetaSchedule.",
+        epilog="Use flex <command> --help for options or flex micro --help for project commands.",
         allow_abbrev=False,
         add_help=False,
     )
@@ -56,6 +57,11 @@ def _dispatch(root):
         config = config_options.read_and_convert_json_into_dict(root)
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
+        reserved = {"func", "subcommand_handler", "valid_options", "mlf_path"}
+        if reserved.intersection(key.replace("-", "_") for key in config):
+            raise ValueError(
+                "configuration cannot replace internal command handlers or project metadata"
+            )
         defaults = config_options.convert_config_json_to_cli(config)
         if root.command == "tune" or (root.command == "micro" and root.arguments[:1] == ["tune"]):
             _validate_tuner({key: value for entry in defaults for key, value in entry.items()})
