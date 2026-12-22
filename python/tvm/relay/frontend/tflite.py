@@ -19,6 +19,7 @@
 """Tensorflow lite frontend."""
 import itertools
 import math
+import os
 
 import numpy as np
 import tvm
@@ -1324,6 +1325,25 @@ class OperatorConverter(object):
 
         return out
 
+    @staticmethod
+    def _int8_residual_add(lhs, rhs, lhs_scale, lhs_zero_point, rhs_scale, rhs_zero_point,
+                           output_scale, output_zero_point):
+        """Keep TFLite's 20 fractional bits until after the residual sum."""
+        common = 2.0 * max(float(lhs_scale.data.numpy()), float(rhs_scale.data.numpy()))
+        zero = relay.const(0)
+
+        def normalize(value, scale, offset):
+            shifted = (relay.cast(value, "int32") - offset) * relay.const(1 << 20)
+            return _qnn.op.requantize(
+                shifted, scale, zero, relay.const(common), zero, out_dtype="int32"
+            )
+
+        total = normalize(lhs, lhs_scale, lhs_zero_point) + normalize(rhs, rhs_scale, rhs_zero_point)
+        return _qnn.op.requantize(
+            total, relay.const(common / (1 << 20)), zero, output_scale, output_zero_point,
+            out_dtype="int8",
+        )
+
     def _convert_elemwise(self, relay_op, op, ignore_qnn_params=False, comparison_op=False):
         """Generic method to Convert TFLite elemwise"""
         try:
@@ -1360,6 +1380,16 @@ class OperatorConverter(object):
         if not ignore_qnn_params and lhs_tensor.qnn_params:
             assert rhs_tensor.qnn_params, "Both tensors should be quantized."
             assert output_tensor.qnn_params, "Output tensor should be quantized."
+            if (
+                relay_op is _qnn.op.add
+                and os.getenv("TVM_TFLITE_INT8_RESIDUAL_ROUNDING") == "1"
+                and all(
+                    self.get_tensor_type_str(t.tensor.Type()) == "int8"
+                    and t.qnn_params["scale"].data.numpy().ndim == 0
+                    for t in (lhs_tensor, rhs_tensor, output_tensor)
+                )
+            ):
+                relay_op = self._int8_residual_add
             out = relay_op(
                 lhs=lhs_expr,
                 rhs=rhs_expr,
@@ -2584,7 +2614,21 @@ class OperatorConverter(object):
                     "and zero points to be equal"
                 )
                 out = _op.cast(in_expr, dtype="int32")
-                out = _op.nn.avg_pool2d(out, **params)
+                if (
+                    os.getenv("TVM_TFLITE_INT8_RESIDUAL_ROUNDING") == "1"
+                    and output_tensor_type_str == "int8"
+                    and (input_h, input_w) == (filter_h, filter_w)
+                    and not any(params["padding"])
+                ):
+                    # TFLite rounds the signed global average to nearest, ties
+                    # away from zero. Relay integer avg_pool2d truncates.
+                    count = filter_h * filter_w
+                    total = relay.sum(out, axis=[1, 2], keepdims=True)
+                    half = relay.ones_like(total) * relay.const(count // 2)
+                    bias = relay.where(total >= relay.const(0), half, -half)
+                    out = relay.divide(total + bias, relay.const(count))
+                else:
+                    out = _op.nn.avg_pool2d(out, **params)
                 out = _op.cast(out, dtype=output_tensor_type_str)
             else:
                 out = _op.nn.avg_pool2d(in_expr, **params)
