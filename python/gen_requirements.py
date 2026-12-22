@@ -70,6 +70,7 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
                 "numpy",
                 "packaging",
                 "psutil",
+                "rich",
                 "scipy",
                 "tornado",
                 "typing_extensions",
@@ -84,6 +85,14 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
             [
                 "ethos-u-vela",
             ],
+        ),
+    ),
+    # Light driver and MetaSchedule database utilities. Frontends remain optional.
+    (
+        "flex",
+        (
+            "Requirements for the FLEX driver and database utilities",
+            ["anytree", "tqdm"],
         ),
     ),
     # Relay frontends.
@@ -157,6 +166,7 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
         (
             "Requirements for the tvmc command-line tool",
             [
+                "anytree",
                 "ethos-u-vela",
                 "future",  # Hidden dependency of torch.
                 "onnx",
@@ -235,6 +245,7 @@ ConstraintsType = typing.List[typing.Tuple[str, typing.Union[None, str]]]
 # 2. If TVM will functionally break against an old version of a dependency, specify a >= relation
 #    here. Include a comment linking to context or explaining why the constraint is in place.
 CONSTRAINTS = [
+    ("anytree", None),
     ("astroid", None),
     ("attrs", None),
     ("autodocsumm", None),
@@ -264,6 +275,7 @@ CONSTRAINTS = [
     ("protobuf", None),
     ("psutil", None),
     ("pylint", None),
+    ("rich", None),
     ("scikit-image", None),
     ("scipy", None),
     ("six", None),
@@ -277,6 +289,7 @@ CONSTRAINTS = [
     ("torch", None),
     ("torchvision", None),
     ("tornado", None),
+    ("tqdm", None),
     ("typing_extensions", None),
     ("xgboost", ">=1.1.0"),  # From PR #4953 & Issue #12009
 ]

@@ -217,5 +217,20 @@ def test_semver():
     assert problems == ["C: invalid semver constraint ^0.a.0"]
 
 
+def test_flex_import_requirements():
+    """Mandatory MS imports must work without installing optional driver dependencies."""
+    from packaging.requirements import Requirement
+
+    groups = gen_requirements.join_requirements()
+
+    def packages(group):
+        return {Requirement(dep).name for dep in groups[group][1]}
+
+    assert "rich" in packages("core")
+    assert "anytree" in packages("tvmc")
+    assert {"anytree", "tqdm"} <= packages("flex")
+    assert packages("flex").isdisjoint({"tensorflow", "torch", "paddlepaddle"})
+
+
 if __name__ == "__main__":
     tvm.testing.main()
