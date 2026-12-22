@@ -34,6 +34,7 @@ from .model import (
 )
 from .profiles import load_profile, profile_names
 from .binding import Resolution, resolve
+from .execution import ExecutionPlan, plan_execution
 
 
 def __getattr__(name):
