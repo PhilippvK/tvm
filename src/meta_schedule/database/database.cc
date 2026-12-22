@@ -123,7 +123,10 @@ ObjectRef TuningRecordNode::AsJSON() const {
 }
 
 bool TuningRecordNode::IsValid() const {
-  if (!GetNumValidInstructions(trace->insts, /*remove_postproc*/ true)) {
+  // An unchanged schedule may contain only the boundary marker. It is
+  // replayable, but still needs a successful measurement like any other trace.
+  const bool identity = trace->insts.size() == 1 && trace->insts[0]->kind->IsPostproc();
+  if (!identity && !GetNumValidInstructions(trace->insts, /*remove_postproc*/ true)) {
     return false;
   }
   if (run_secs.defined()) {
@@ -286,7 +289,8 @@ void DatabaseNode::DumpPruned(Database destination) {
                                                  /*run_secs=*/record->run_secs,
                                                  /*target=*/record->target,
                                                  /*args_info=*/record->args_info,
-                                                 /*timestamp=*/record->timestamp));
+                                                 /*timestamp=*/record->timestamp,
+                                                 /*space_idx=*/record->space_idx));
   }
 }
 
