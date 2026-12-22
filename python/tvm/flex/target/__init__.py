@@ -34,4 +34,12 @@ from .model import (
 )
 from .profiles import load_profile, profile_names
 from .binding import Resolution, resolve
-from .legality import Assessment, Layer, Recode, assess, exact_recode
+
+
+def __getattr__(name):
+    # Parsing profile data in a worker must not initialize the model analyzer.
+    if name in ("Assessment", "Layer", "Recode", "assess", "exact_recode"):
+        from . import legality
+
+        return getattr(legality, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
