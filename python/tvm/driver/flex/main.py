@@ -29,7 +29,7 @@ def _root(argv):
     """Parse global options without importing the command implementations."""
     parser = argparse.ArgumentParser(
         prog="flex",
-        description="Compile, tune and run Relay models with TVM and MetaSchedule.",
+        description="Compile, tune and run Relay models or manage MetaSchedule databases.",
         epilog="Use flex <command> --help for options or flex micro --help for project commands.",
         allow_abbrev=False,
         add_help=False,
@@ -40,7 +40,7 @@ def _root(argv):
     parser.add_argument("-h", "--help", action="help", help="show this help message and exit")
     parser.add_argument("--version", action="version", version=tvm.__version__)
     parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity")
-    parser.add_argument("command", nargs="?", choices=("compile", "tune", "run", "micro"))
+    parser.add_argument("command", nargs="?", choices=("compile", "tune", "run", "micro", "db"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     root = parser.parse_args(remaining)
     if root.command is None:
@@ -98,6 +98,10 @@ def _main(argv):
     root = _root(argv)
     if not root.command:
         return 1
+    if root.command == "db":
+        from . import db
+
+        return db.main(root.arguments, root.config)
     from tvm.driver.tvmc import TVMCException, TVMCImportError
 
     try:
