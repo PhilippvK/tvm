@@ -228,7 +228,7 @@ def test_flex_import_requirements():
 
     assert "rich" in packages("core")
     assert "anytree" in packages("tvmc")
-    assert {"anytree", "tqdm"} <= packages("flex")
+    assert {"anytree", "tqdm", "xgboost"} <= packages("flex")
     assert packages("flex").isdisjoint({"tensorflow", "torch", "paddlepaddle"})
 
 

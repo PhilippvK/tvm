@@ -87,12 +87,12 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
             ],
         ),
     ),
-    # Light driver and MetaSchedule database utilities. Frontends remain optional.
+    # Driver, default MetaSchedule cost model, and DB tools. Frontends remain optional.
     (
         "flex",
         (
             "Requirements for the FLEX driver and database utilities",
-            ["anytree", "tqdm"],
+            ["anytree", "tqdm", "xgboost"],
         ),
     ),
     # Relay frontends.
