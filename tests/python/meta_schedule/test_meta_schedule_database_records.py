@@ -170,3 +170,51 @@ def test_incomplete_and_malformed_outputs_are_untouched(tmp_path):
     with pytest.raises(ValueError, match="record 1"):
         write_records(records, dest, inputs=[db], append=True)
     assert not dest.read_bytes() and other.read_text() == "invalid"
+
+
+def test_sampled_trace_round_trip(tmp_path):
+    """Preserve split decisions, argument shapes and the transformed program."""
+    from tvm.meta_schedule.database.filter_db import filter_ms_db_wrapper
+    from tvm.meta_schedule.database.records import read_records
+    from tvm.meta_schedule.database.analyze_traces import summarize_traces
+
+    x = te.placeholder((16,), name="x")
+    y = te.compute((16,), lambda i: x[i] + 1, name="y")
+    mod = tvm.IRModule({"main": te.create_prim_func([x, y])})
+    sch = tir.Schedule(mod)
+    block = sch.get_block("y")
+    (loop,) = sch.get_loops(block)
+    factors = sch.sample_perfect_tile(loop, n=2, max_innermost_factor=8, decision=[4, 4])
+    outer, inner = sch.split(loop, factors=factors)
+    sch.annotate(outer, "pragma_auto_unroll_max_step", 4)
+    sch.unroll(inner)
+    sch.enter_postproc()
+    assert not tvm.ir.structural_equal(mod, sch.mod)
+    original = tmp_path / "original"
+    original.mkdir()
+    db = ms.database.JSONDatabase(work_dir=str(original))
+    arguments = ms.arg_info.ArgInfo.from_prim_func(func=mod["main"])
+    db.commit_tuning_record(
+        ms.database.TuningRecord(
+            sch.trace,
+            db.commit_workload(mod),
+            [0.01, 0.02],
+            tvm.target.Target("llvm"),
+            arguments,
+            16.25,
+            2,
+        )
+    )
+    archive = tmp_path / "archive.tar.xz"
+    filter_ms_db_wrapper(original, archive, drop_duplicate_candidates=True)
+    records = read_records(archive)
+    assert len(records) == 1 and records[0].trace[1]
+    result = summarize_traces(records, print_info=True)
+    assert result["instructions"]["SamplePerfectTile"] == 1
+    assert result["annotations"] == {"pragma_auto_unroll_max_step": 1}
+    json.dumps(result, allow_nan=False)
+    native = dbu.load_ms_db_wrapper(archive)
+    for record in (records[0].replay(), native.get_all_tuning_records()[0]):
+        tvm.ir.assert_structural_equal(record.as_measure_candidate().sch.mod, sch.mod)
+        assert [x.as_json() for x in record.args_info] == [x.as_json() for x in arguments]
+        assert record.space_idx == 2 and float(record.timestamp) == 16.25
