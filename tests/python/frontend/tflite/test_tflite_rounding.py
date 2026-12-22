@@ -29,7 +29,7 @@ tflite = pytest.importorskip("tflite")
 
 
 def model_bytes(op, tensors, inputs, options, weights=None):
-    """Emit one quantized operator. The last tensor is the result."""
+    """Emit one operator with optional quantization. The last tensor is the result."""
     b = flatbuffers.Builder(1024)
 
     def table(name, **fields):
@@ -48,11 +48,13 @@ def model_bytes(op, tensors, inputs, options, weights=None):
         return b.CreateNumpyVector(np.asarray(values, dtype="int32"))
 
     def tensor(name, shape, scale, zero_point, dtype="INT8"):
-        quantization = table(
-            "QuantizationParameters",
-            Scale=b.CreateNumpyVector(np.array([scale], dtype="float32")),
-            ZeroPoint=b.CreateNumpyVector(np.array([zero_point], dtype="int64")),
-        )
+        quantization = 0
+        if scale is not None:
+            quantization = table(
+                "QuantizationParameters",
+                Scale=b.CreateNumpyVector(np.array([scale], dtype="float32")),
+                ZeroPoint=b.CreateNumpyVector(np.array([zero_point], dtype="int64")),
+            )
         return table(
             "Tensor",
             Shape=ints(shape),
@@ -284,3 +286,62 @@ def test_large_global_average_widens_before_sum(tmp_path):
 
     tvm.relay.analysis.post_order_visit(typed["main"].body, observe)
     assert reductions == ["int64"]
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("dtype", ["FLOAT32", "INT8"])
+def test_workload_add(tmp_path, dtype):
+    from tvm.flex.workload import describe
+
+    quantized = dtype == "INT8"
+    scale = 0.25 if quantized else None
+    tensors = [(name, (1, 4), scale, 0, dtype) for name in ("x", "z", "y")]
+    path = tmp_path / "add.tflite"
+    path.write_bytes(model_bytes("ADD", tensors, [0, 1], ("AddOptions", {})))
+    model = tvmc.load(str(path))
+    report = describe(model.mod, model.params, source_format="tflite")
+    x, z = [tvm.relay.var(name, shape=(1, 4), dtype=dtype.lower()) for name in ("a", "b")]
+    if quantized:
+        s, zp = tvm.relay.const(scale), tvm.relay.const(0)
+        ref = tvm.relay.qnn.op.add(x, z, s, zp, s, zp, s, zp)
+    else:
+        ref = x + z
+    assert report.workloads == describe(tvm.IRModule.from_expr(ref)).workloads
+    a = np.array([[-127, -5, 2, 127]], dtype.lower())
+    b = np.array([[-16, 4, 0, 9]], dtype.lower())
+    expected = (a.astype("int32") + b).clip(-128, 127).astype("int8") if quantized else a + b
+    actual = compile_run(tmp_path, model, {"x": a, "z": b}, False)
+    np.testing.assert_array_equal(actual, expected)
+    if quantized:
+        enabled = tvmc.load(str(path), tflite_double_rounding=True)
+        other = describe(enabled.mod, enabled.params)
+        assert other.tflite_double_rounding and not other.warnings
+        assert other.workloads != report.workloads
+        assert [c.operator for c in other.occurrences].count("qnn.requantize") == 3
+        assert not report.tflite_double_rounding
+
+
+@tvm.testing.requires_llvm
+def test_workload_int8_fully_connected(tmp_path):
+    from tvm.flex.workload import describe
+
+    data = np.array([[1, 2, -3], [-4, 1, 0]], "int8")
+    weights = np.array([[0, -1, 1], [1, 1, -8]], "int8")
+    path = tmp_path / "fc.tflite"
+    path.write_bytes(
+        model_bytes(
+            "FULLY_CONNECTED",
+            [("x", data.shape, 0.5, 0), ("weight", weights.shape, 0.5, 0), ("y", (2, 2), 0.25, 0)],
+            [0],
+            ("FullyConnectedOptions", {}),
+            weights,
+        )
+    )
+    model = tvmc.load(str(path), tflite_double_rounding=True)
+    report = describe(model.mod, model.params, source_format="tflite")
+    dense = next(c for c in report.occurrences if c.operator == "qnn.dense")
+    assert report.workloads[dense.workload_id].accumulator.dtype == "int32"
+    assert dense.weight.analysis.raw_bytes == weights.nbytes
+    assert report.tflite_double_rounding and not report.warnings
+    actual = compile_run(tmp_path, model, {"x": data}, True)
+    np.testing.assert_array_equal(actual, (data.astype("int32") @ weights.T).astype("int8"))

@@ -1,0 +1,141 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Offline frontend and host checks. No external model zoo or tuning is needed."""
+
+import numpy as np
+import pytest
+import tvm
+import tvm.testing
+from tvm import relay
+from tvm.driver import flex
+from tvm.flex.workload import Report, describe
+
+onnx = pytest.importorskip("onnx")
+helper = onnx.helper
+
+
+def load_onnx(tmp_path, nodes, inputs, output, constants=(), microsoft=False):
+    versions = [helper.make_opsetid("", 13)]
+    if microsoft:
+        versions.append(helper.make_opsetid("com.microsoft", 1))
+    graph = helper.make_graph(
+        nodes,
+        "example",
+        inputs,
+        [output],
+        initializer=[onnx.numpy_helper.from_array(a, name) for name, a in constants],
+    )
+    model = helper.make_model(graph, opset_imports=versions)
+    onnx.checker.check_model(model)
+    path = tmp_path / "model.onnx"
+    onnx.save(model, path)
+    return flex.load(str(path))
+
+
+def add_model(tmp_path, kind):
+    dtype = onnx.TensorProto.FLOAT if kind == "fp32" else onnx.TensorProto.INT8
+    x, z, y = [helper.make_tensor_value_info(name, dtype, [1, 4]) for name in ("x", "z", "y")]
+    params = [("s", np.array(0.25, "float32")), ("zp", np.array(0, "int8"))]
+    node = helper.make_node
+    if kind == "qoperator":
+        nodes = [
+            node(
+                "QLinearAdd",
+                ["x", "s", "zp", "z", "s", "zp", "s", "zp"],
+                ["y"],
+                domain="com.microsoft",
+            )
+        ]
+    elif kind == "qdq":
+        nodes = [
+            node("DequantizeLinear", ["x", "s", "zp"], ["a"]),
+            node("DequantizeLinear", ["z", "s", "zp"], ["b"]),
+            node("Add", ["a", "b"], ["c"]),
+            node("QuantizeLinear", ["c", "s", "zp"], ["y"]),
+        ]
+    else:
+        params = ()
+        nodes = [node("Add", ["x", "z"], ["y"])]
+    return load_onnx(tmp_path, nodes, [x, z], y, params, kind == "qoperator")
+
+
+def direct(kind):
+    dtype = "float32" if kind == "fp32" else "int8"
+    x, z = [relay.var(name, shape=(1, 4), dtype=dtype) for name in ("a", "b")]
+    q = relay.qnn.op
+    s, zp = relay.const(0.25, "float32"), relay.const(0, "int32")
+    if kind == "qoperator":
+        expr = q.add(x, z, s, zp, s, zp, s, zp)
+    elif kind == "qdq":
+        expr = q.quantize(q.dequantize(x, s, zp) + q.dequantize(z, s, zp), s, zp)
+    else:
+        expr = x + z
+    return describe(tvm.IRModule.from_expr(expr))
+
+
+def run(model, inputs, tmp_path, target="llvm"):
+    package = flex.compile(model, target=target, package_path=str(tmp_path / "model.tar"))
+    return flex.run(package, device="cpu", inputs=inputs).outputs["output_0"]
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("kind", ["fp32", "qoperator", "qdq"])
+def test_add_frontend_equivalence(tmp_path, kind):
+    model = add_model(tmp_path, kind)
+    report = describe(model.mod, model.params, source_format="onnx")
+    assert Report.from_json(report.to_json()) == report
+    assert not report.warnings
+    assert [c.workload_id for c in report.occurrences] == [
+        c.workload_id for c in direct(kind).occurrences
+    ]
+    dtype = "float32" if kind == "fp32" else "int8"
+    a = np.array([[-127, -5, 2, 127]], dtype)
+    b = np.array([[-16, 4, 0, 9]], dtype)
+    expected = a + b if kind == "fp32" else np.clip(a.astype("int32") + b, -128, 127).astype("int8")
+    np.testing.assert_array_equal(run(model, {"x": a, "z": b}, tmp_path), expected)
+
+
+@tvm.testing.requires_llvm
+def test_per_channel_qlinearconv(tmp_path):
+    make = helper.make_tensor_value_info
+    dtype = onnx.TensorProto.INT8
+    data = np.arange(-4, 4, dtype="int8").reshape(1, 2, 2, 2)
+    weights = np.array([[1, -1], [2, 1], [0, 2]], "int8")[:, :, None, None]
+    constants = [
+        ("s", np.array(0.5, "float32")),
+        ("z", np.array(0, "int8")),
+        ("w", weights),
+        ("ws", np.array([0.5, 1, 2], "float32")),
+        ("wz", np.zeros(3, "int8")),
+        ("ys", np.array(0.25, "float32")),
+    ]
+    conv = helper.make_node(
+        "QLinearConv", ["x", "s", "z", "w", "ws", "wz", "ys", "z"], ["y"], kernel_shape=[1, 1]
+    )
+    model = load_onnx(
+        tmp_path, [conv], [make("x", dtype, data.shape)], make("y", dtype, [1, 3, 2, 2]), constants
+    )
+    report = describe(model.mod, model.params)
+    layer = next(c for c in report.occurrences if c.operator == "qnn.conv2d")
+    w = report.workloads[layer.workload_id]
+    assert w.quantization[1].axis == 0 and w.quantization[1].scale == (0.5, 1.0, 2.0)
+    assert w.accumulator.dtype == "int32" and w.attributes["variant"] == "pointwise"
+    assert layer.weight.analysis.elements == weights.size
+    expected = np.einsum("nich,oi->noch", data.astype("int32"), weights[:, :, 0, 0])
+    expected *= np.array([1, 2, 4], dtype="int32")[None, :, None, None]
+    np.testing.assert_array_equal(run(model, {"x": data}, tmp_path), expected.astype("int8"))

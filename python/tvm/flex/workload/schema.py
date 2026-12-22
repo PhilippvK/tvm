@@ -185,6 +185,7 @@ class Arithmetic(_Node):
     adds: Optional[int]
     comparisons: Optional[int]
     divisions: Optional[int]
+    multiplies: Optional[int] = 0
 
     def _check(self):
         for f in fields(self):

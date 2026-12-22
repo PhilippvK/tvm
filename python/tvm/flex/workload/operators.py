@@ -202,11 +202,17 @@ def operation(name, attrs, inputs, outputs):
             Arithmetic(count, 0, 0, comparisons, 0),
             attrs,
         )
-    if name == "add":
+    if name in ("add", "subtract", "multiply", "divide"):
         broadcast = tuple(_broadcast(t, out) for t in inputs[:2])
-        return Workload(
-            "add", inputs, outputs, Arithmetic(count, 0, count, 0, 0), {"broadcast_axes": broadcast}
+        counts = Arithmetic(
+            count,
+            0,
+            count if name in ("add", "subtract") else 0,
+            0,
+            count if name == "divide" else 0,
+            count if name == "multiply" else 0,
         )
+        return Workload(name, inputs, outputs, counts, {"broadcast_axes": broadcast})
     if name == "nn.dense":
         x, weights = inputs[:2]
         prefix = tuple(f"M{i}" for i in range(len(x.shape) - 1))
@@ -222,5 +228,10 @@ def operation(name, attrs, inputs, outputs):
             accumulator=Accumulator(out.dtype),
         )
     return Workload(
-        name, inputs, outputs, Arithmetic(count, None, None, None, None), attrs, supported=False
+        name,
+        inputs,
+        outputs,
+        Arithmetic(count, None, None, None, None, None),
+        attrs,
+        supported=False,
     )
