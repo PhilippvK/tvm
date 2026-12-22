@@ -57,6 +57,7 @@ import logging
 import os.path
 import re
 import itertools
+import tarfile
 from copy import deepcopy
 from typing import Any, Optional, Dict, List, Union, Callable, Sequence
 from pathlib import Path
@@ -557,12 +558,15 @@ def compile_model(
     if ms_db is None or (isinstance(ms_db, str) and not ms_db):
         ms_db = ms.database.MemoryDatabase(module_equality=metascheduler_module_equality)
     else:
-        # Loading the legacy replay helpers registers architecture-specific tensor intrinsics.
+        # Keep database parsing off the ordinary compilation and help paths.
         from tvm.meta_schedule.database.db_utils import load_ms_db_wrapper
 
         config.setdefault("relay.backend.use_meta_schedule", True)
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
-        ms_db = load_ms_db_wrapper(ms_db, module_equality=metascheduler_module_equality)
+        try:
+            ms_db = load_ms_db_wrapper(ms_db, module_equality=metascheduler_module_equality)
+        except (OSError, EOFError, ValueError, tarfile.TarError, tvm.error.TVMError) as err:
+            raise TVMCException(f"Cannot load MetaSchedule database {ms_db}. {err}") from err
     with tvm.transform.PassContext(
         opt_level=opt_level,
         config=config,

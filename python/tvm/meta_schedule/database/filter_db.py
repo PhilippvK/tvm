@@ -18,6 +18,7 @@
 """Select MetaSchedule results by metadata, measurements and candidate TIR."""
 
 from collections import Counter
+import math
 
 import tvm
 from tvm import meta_schedule as ms
@@ -74,6 +75,9 @@ def select_records(
     drop_duplicate_lowered_candidates=False,
 ):
     """Apply predicates before ranking. Each discarded row has one reason."""
+    for bound in (filter_timestamp_min, filter_timestamp_max):
+        if bound is not None and not math.isfinite(bound):
+            raise ValueError("Timestamp bounds must be finite.")
     if drop_failing and drop_non_failing:
         raise ValueError("Choose only one failure filter.")
     if filter_topk is not None and filter_all_topk is not None:

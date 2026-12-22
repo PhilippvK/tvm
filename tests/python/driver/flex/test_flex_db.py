@@ -278,3 +278,43 @@ assert "tvm.driver.tvmc" not in sys.modules
         [sys.executable, "-c", code, str(database)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("filename", ["missing", "partial_workload.json", "bad.tar"])
+def test_driver_database_errors(filename, tmp_path, capsys):
+    from tvm import relay
+
+    x = relay.var("x", shape=(8,), dtype="float32")
+    mod = tvm.IRModule.from_expr(relay.Function([x], relay.add(x, x)))
+    model = tmp_path / "model.relay"
+    model.write_text(mod.astext(show_meta_data=True))
+    bad = tmp_path / filename
+    if filename != "missing":
+        bad.touch()
+    output = tmp_path / "unused.tar"
+    assert (
+        main(
+            [
+                "compile",
+                "--target",
+                "llvm",
+                "--input-shapes",
+                "x:[8]",
+                "--ms-db",
+                str(bad),
+                "-o",
+                str(output),
+                str(model),
+            ]
+        )
+        == 4
+    )
+    error = capsys.readouterr().err
+    assert "MetaSchedule database" in error and str(bad) in error and "Traceback" not in error
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("bad", ["nan", "-inf"])
+def test_reject_invalid_bounds(capsys, tmp_path, database, bad):
+    assert run(capsys, "filter", database, "--timestamp-max=" + bad, "-o", tmp_path / "out", code=4)
+    assert not (tmp_path / "out").exists()

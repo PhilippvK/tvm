@@ -259,8 +259,6 @@ def analyze_tensorization(recs, weights=None):
                     raise ValueError(f"Missing workload weight for {h}")
                 weight = float(weights[h]) if weights is not None else 1.0
                 if not math.isfinite(weight) or weight < 0:
-                    raise ValueError(f"Invalid workload weight for {h}")
-                if not math.isfinite(weight) or weight < 0:
                     raise ValueError(f"Invalid workload weight for {h}: {weight}")
                 if weight == 0:
                     continue
