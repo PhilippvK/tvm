@@ -154,3 +154,50 @@ def test_multidispatch_does_not_force_legacy_strategies(capfd):
     assert "flex_dense" in task.dispatched[0].script()
     assert "Skipping impl" not in capfd.readouterr().err
     assert not tvm.transform.PassContext.current().config.get("relay.backend.force_op_impl_name")
+
+
+def _modules(lib):
+    yield lib
+    for module in lib.imported_modules:
+        yield from _modules(module)
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+@pytest.mark.parametrize(
+    "spec,arch,elf_class,machine",
+    [
+        ("spacemit_k1 -intrinsics=ime1,rvv", "riscv64", 2, 243),
+        ("cortex_m4 -intrinsics=packed_dotp", "thumb", 1, 40),
+        ("esp32_p4 -intrinsics=pie", "riscv32", 1, 243),
+        ("cv32e40p_verilator -intrinsics=corev_packed", "riscv32", 1, 243),
+    ],
+)
+@tvm.testing.requires_llvm
+def test_scalar_cross_codegen(tmp_path, kind, spec, arch, elf_class, machine):
+    """Emit C source or a relocatable ELF object. Never execute target instructions."""
+    if kind == "llvm" and arch not in tvm.target.codegen.llvm_get_targets():
+        pytest.skip(f"LLVM was built without {arch}")
+    target = Target(f"{kind} -device=flex_cpu -profile={spec}")
+    state = resolve(target)
+    assert not state.enabled and state.requested
+    opts = {}
+    if state.runtime.mode == "crt":
+        opts = dict(runtime=Runtime("crt", {"system-lib": True}), executor=Executor("aot"))
+    x = relay.var("x", shape=(2, 8), dtype="int8")
+    w = relay.const(np.arange(32, dtype="int8").reshape(4, 8))
+    mod = tvm.IRModule.from_expr(relay.nn.dense(x, w, out_dtype="int32"))
+    with tvm.transform.PassContext(opt_level=3):
+        lib = relay.build(mod, target=target, **opts).get_lib()
+    modules = [m for m in _modules(lib) if m.type_key == kind]
+    assert modules
+    if kind == "c":
+        code = "\n".join(m.get_source() for m in modules)
+        assert "dense" in code and "__SMLAD" not in code and "ime_gemm" not in code
+        return
+    for i, m in enumerate(modules):
+        assert f'target triple = "{state.options["mtriple"]}"' in m.get_source("ll")
+        path = tmp_path / f"module{i}.o"
+        m.save(str(path))
+        header = path.read_bytes()[:20]
+        assert header[:4] == b"\x7fELF" and header[4] == elf_class and header[5] == 1
+        assert int.from_bytes(header[18:20], "little") == machine

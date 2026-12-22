@@ -246,7 +246,15 @@ def test_preserve_tvmc_micro_autotvm(tmp_path, project_api, monkeypatch):
     assert not legacy.call_args.kwargs.get("enable_metascheduler", False)
 
 
-@pytest.mark.parametrize("target", ["c", "llvm -num-cores=1"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "c",
+        "llvm -num-cores=1",
+        "c -device=flex_cpu -profile=cortex_m4 -intrinsics=packed_dotp",
+        "llvm -device=flex_cpu -profile=esp32_p4 -intrinsics=pie",
+    ],
+)
 def test_micro_tune_list(target, tmp_path, monkeypatch, capsys):
     from tvm.contrib.micro.meta_schedule import local_builder_micro, project_runner
     from tvm.driver import flex
