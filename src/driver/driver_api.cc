@@ -171,10 +171,6 @@ Array<tvm::transform::Pass> CreatePassList(bool disable_loop_partition) {
   Array<transform::Pass> user_lower_phase2 = Array<transform::Pass>();
   Array<transform::Pass> user_lower_phase3 = Array<transform::Pass>();
 
-  if (pass_ctx->GetConfig<Bool>("tir.tflite_double_rounding", Bool(false)).value()) {
-    user_lower_phase0.push_back(tir::transform::TFLiteDoubleRounding());
-  }
-
   // phase passes is of the form
   // [[phase_number, pass], [phase_number, pass]... ]
   for (Array<ObjectRef> phase_pass : add_lower_pass) {
@@ -278,6 +274,13 @@ Array<tvm::transform::Pass> CreatePassList(bool disable_loop_partition) {
 
   pass_list.push_back(
       tir::transform::CommonSubexprElimTIR(!disable_cse_tir, enable_equiv_terms_in_cse_tir));
+
+  // Keep Q31 calls compact through unrolling, simplification and CSE. Expanding
+  // nested requantizations earlier duplicates the rounding expressions at each
+  // unrolled store and makes arithmetic analysis prohibitively expensive.
+  if (pass_ctx->GetConfig<Bool>("tir.tflite_double_rounding", Bool(false)).value()) {
+    pass_list.push_back(tir::transform::TFLiteDoubleRounding());
+  }
 
   // This pass instruments the loops with the profile builtin calls to capture the runtime
   // performance data (only enabled for Hexagon at the moment). To ensure that no other

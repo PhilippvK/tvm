@@ -21,7 +21,7 @@ from . import _ffi_api
 def TFLiteDoubleRounding():
     """Lower signed int32 Q31 scaling using the two gemmlowp rounding stages.
 
-    Enabled by tir.tflite_double_rounding before other phase-zero lower passes.
+    Enabled by tir.tflite_double_rounding after TIR common subexpression elimination.
     External library calls have their own semantics.
     """
     return _ffi_api.TFLiteDoubleRounding()
