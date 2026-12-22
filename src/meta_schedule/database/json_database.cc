@@ -40,8 +40,7 @@ std::vector<ObjectRef> JSONFileReadLines(const String& path, int num_threads, bo
     for (std::string str; std::getline(is, str);) {
       json_strs.push_back(str);
       if (limit > 0 && json_strs.size() >= static_cast<size_t>(limit)) {
-          LOG(WARNING) << "DB size reached limit (" << limit << ") during JSON parsing.";
-          break;
+        break;
       }
     }
     int n = json_strs.size();
@@ -175,7 +174,8 @@ Database Database::JSONDatabase(String path_workload, String path_tuning_record,
   // Load `n->workloads2idx_` from `path_workload`
   std::vector<Workload> workloads;
   {
-    std::vector<ObjectRef> json_objs = JSONFileReadLines(path_workload, num_threads, allow_missing, limit);
+    // A record prefix may refer to any workload, including the last one.
+    std::vector<ObjectRef> json_objs = JSONFileReadLines(path_workload, num_threads, allow_missing);
     int n_objs = json_objs.size();
     n->workloads2idx_.reserve(n_objs);
     workloads.reserve(n_objs);
@@ -209,7 +209,7 @@ Database Database::JSONDatabase(String path_workload, String path_tuning_record,
           Workload workload{nullptr};
           try {
             const ArrayNode* arr = json_obj.as<ArrayNode>();
-            ICHECK_EQ(arr->size(), 2);
+            CHECK(arr && arr->size() == 2) << "Expected [workload index, tuning record]";
             int64_t workload_index = Downcast<runtime::Int>(arr->at(0));
             ICHECK(workload_index >= 0 && static_cast<size_t>(workload_index) < workloads.size());
             workload = workloads[workload_index];
