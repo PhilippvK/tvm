@@ -63,3 +63,22 @@ def test_identity_record(mod, tmp_path, kind):
     assert len(rec.trace.insts) == 1 and rec.trace.insts[0].kind.name == "EnterPostproc"
     assert rec.space_idx == 3 and float(rec.timestamp) == 45.5
     tvm.ir.assert_structural_equal(destination.query_schedule(mod, target, "main").mod, mod)
+
+
+def test_trivial_space(mod, tmp_path):
+    from tvm.meta_schedule.space_generator import trivial_schedule_space
+
+    space = trivial_schedule_space()
+    assert not space.sch_rules and not space.postprocs and not space.mutator_probs
+    (sch,) = space.generate_design_space(mod)
+    assert [inst.kind.name for inst in sch.trace.insts] == ["GetBlock"]
+    tvm.ir.assert_structural_equal(sch.mod, mod)
+    sch.enter_postproc()
+    db = ms.database.JSONDatabase(work_dir=str(tmp_path))
+    db.commit_tuning_record(ms.database.TuningRecord(sch.trace, db.commit_workload(mod), [0.15]))
+    loaded = ms.database.JSONDatabase(work_dir=str(tmp_path))
+    dest = ms.database.MemoryDatabase()
+    loaded.dump_pruned(dest)
+    (rec,) = dest.get_all_tuning_records()
+    assert [inst.kind.name for inst in rec.trace.insts] == ["GetBlock", "EnterPostproc"]
+    tvm.ir.assert_structural_equal(rec.as_measure_candidate().sch.mod, mod)

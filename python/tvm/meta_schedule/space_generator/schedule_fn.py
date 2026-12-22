@@ -61,3 +61,17 @@ class ScheduleFn(SpaceGenerator):
             postprocs,
             mutator_probs,
         )
+
+
+def trivial_schedule_space() -> ScheduleFn:
+    """Return one replayable, unchanged schedule for a single TIR workload.
+
+    A read-only root lookup records an instruction even before postprocessing.
+    Trial limits and the choice of search strategy belong to the caller.
+    """
+
+    def identity(sch):
+        sch.get_block("root")
+        return sch
+
+    return ScheduleFn(identity, sch_rules=[], postprocs=[], mutator_probs={})

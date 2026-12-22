@@ -20,7 +20,7 @@ Meta Schedule design space generators that generates design
 space for generation of measure candidates.
 """
 from .post_order_apply import PostOrderApply
-from .schedule_fn import ScheduleFn
+from .schedule_fn import ScheduleFn, trivial_schedule_space
 from .space_generator import PySpaceGenerator, ScheduleFnType, SpaceGenerator, create
 from .space_generator_union import SpaceGeneratorUnion
 
