@@ -93,11 +93,25 @@ class TVMCModel(object):
                 "or a path to a previously saved TVMCModel"
             )
         self._tmp_dir = utils.tempdir()
+        self.source_format = "relay"
         if model_path is not None:
             self.load(model_path)
         else:
             self.mod = mod
             self.params = params if params else {}
+
+    def workload_report(self, *, tflite_double_rounding=False):
+        """Describe the source model using the same rounding policy as compile and tune."""
+        from tvm.flex.workload import describe
+
+        return describe(
+            self.mod,
+            self.params,
+            source_format=self.source_format,
+            tflite_double_rounding=bool(
+                tflite_double_rounding or self.mod.get_attr("tir.tflite_double_rounding")
+            ),
+        )
 
     def save(self, model_path: str):
         """Save the TVMCModel to disk.
@@ -153,6 +167,7 @@ class TVMCModel(object):
         relay_path = temp.relpath("model.json")
         with open(relay_path, "r") as relay_file:
             self.mod = tvm.ir.load_json(relay_file.read())
+            self.source_format = "relay"
 
         # Load parameter dictionary.
         params_path = temp.relpath("model.params")

@@ -310,7 +310,8 @@ class RelayFrontend(Frontend):
     def load(self, path, shape_dict=None, **kwargs):
         with open(path, "r", encoding="utf-8") as relay_text:
             text = relay_text.read()
-        if shape_dict is None:
+        generate_missing_params = kwargs.pop("generate_missing_params", True)
+        if shape_dict is None and generate_missing_params:
             logger.warning(
                 "Specify --input-shapes to ensure that model inputs "
                 "will not be considered as constants."
@@ -335,6 +336,8 @@ class RelayFrontend(Frontend):
         _validate_text(text)
 
         ir_mod = parser.fromtext(text)
+        if not generate_missing_params:
+            return ir_mod, {}
 
         if shape_dict:
             input_names = shape_dict.keys()
@@ -448,6 +451,7 @@ def load_model(
     shape_dict: Optional[Dict[str, List[int]]] = None,
     *,
     tflite_double_rounding: bool = False,
+    generate_missing_params: bool = True,
     **kwargs,
 ):
     """Load a model from a supported framework and convert it
@@ -464,6 +468,9 @@ def load_model(
         Mapping from input names to their shapes.
     tflite_double_rounding : bool, optional
         Enable TFLite-specific int8 import and Q31 lowering for TFLite inputs.
+    generate_missing_params : bool, optional
+        Relay text only. Set to False to keep all function parameters as inputs
+        when inspecting a graph without supplying synthetic parameter values.
 
     Returns
     -------
@@ -479,6 +486,10 @@ def load_model(
 
     if tflite_double_rounding and isinstance(frontend, TFLiteFrontend):
         kwargs["tflite_double_rounding"] = True
+    if isinstance(frontend, RelayFrontend) and not generate_missing_params:
+        kwargs["generate_missing_params"] = False
     mod, params = frontend.load(path, shape_dict, **kwargs)
 
-    return TVMCModel(mod, params)
+    model = TVMCModel(mod, params)
+    model.source_format = frontend.name()
+    return model

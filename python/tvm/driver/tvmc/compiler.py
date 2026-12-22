@@ -406,6 +406,7 @@ def compile_model(
     tflite_double_rounding: bool = False,
     disable_legalize: bool = False,
     disable_legalize_ops: Optional[Union[str, List[str]]] = None,
+    workload_callback: Optional[Callable] = None,
 ):
     """Compile a model from a supported framework into a TVM module.
 
@@ -498,6 +499,9 @@ def compile_model(
         Equality mode used for matching MetaSchedule workloads.
     metascheduler_dispatch: int
         Bitmask controlling diagnostics for missing schedules.
+    workload_callback : callable, optional
+        Called once with the source workload report before target-specific
+        graph transforms. Omitting it skips workload analysis entirely.
 
     Returns
     -------
@@ -519,6 +523,12 @@ def compile_model(
     configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
+    if workload_callback is not None:
+        workload_callback(
+            tvmc_model.workload_report(
+                tflite_double_rounding=config.get("tir.tflite_double_rounding", False)
+            )
+        )
     if any(f"tir{i}" in dump_code for i in range(4)) or "tir" in dump_code:
         config, dumps = add_tir_to_dumps(config, dumps, dump_code)
 

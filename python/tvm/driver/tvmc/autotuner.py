@@ -651,6 +651,7 @@ def tune_model(
     disable_legalize_ops: Optional[Union[str, List[str]]] = None,
     micro_template_dir: Optional[str] = None,
     micro_project_options: Optional[Dict[str, Any]] = None,
+    workload_callback: Optional[Callable] = None,
 ):
     """Use tuning to automatically optimize the functions in a model.
 
@@ -783,6 +784,9 @@ def tune_model(
         Template-specific options to pass to project generation.
     si_prefix : str
         SI prefix for FLOPS. Only used by AutoTVM.
+    workload_callback : callable, optional
+        Called once with the source workload report before target-specific
+        graph transforms. Omitting it skips workload analysis entirely.
 
     Returns
     -------
@@ -841,6 +845,12 @@ def tune_model(
     configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
+    if workload_callback is not None:
+        workload_callback(
+            tvmc_model.workload_report(
+                tflite_double_rounding=config.get("tir.tflite_double_rounding", False)
+            )
+        )
 
     with tvm.transform.PassContext(opt_level=opt_level, config=config, disabled_pass=disabled_pass), target:
         if tuning_records is None:

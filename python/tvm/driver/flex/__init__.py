@@ -16,7 +16,7 @@
 # under the License.
 """FLEX driver for the Relay compiler. Import TVMC only on first use."""
 
-__all__ = ["load", "compile", "tune", "run", "Model", "Package", "Result"]
+__all__ = ["load", "compile", "tune", "run", "describe", "Model", "Package", "Result"]
 
 _ALIASES = {
     "load": "load",
@@ -34,6 +34,11 @@ def __getattr__(name):
     from tvm.driver import tvmc
 
     return getattr(tvmc, _ALIASES[name])
+
+
+def describe(model, *, tflite_double_rounding=False):
+    """Describe a loaded TVMC model, preserving its import and rounding policy."""
+    return model.workload_report(tflite_double_rounding=tflite_double_rounding)
 
 
 def _validate_tuner(options):
