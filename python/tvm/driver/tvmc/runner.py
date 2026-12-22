@@ -64,7 +64,7 @@ logger = logging.getLogger("TVMC")
 
 
 @register_parser
-def add_run_parser(subparsers, main_parser, json_params):
+def add_run_parser(subparsers, main_parser, json_params, *, argv=None, micro=False):
     """Include parser for 'run' subcommand"""
 
     # Use conflict_handler='resolve' to allow '--list-options' option to be properly overriden when
@@ -76,9 +76,11 @@ def add_run_parser(subparsers, main_parser, json_params):
     #      like 'webgpu', etc (@leandron)
     parser.add_argument(
         "--device",
-        choices=["cpu", "cuda", "cl", "metal", "vulkan", "rocm", "micro"],
-        default="cpu",
-        help="target device to run the compiled module. Defaults to 'cpu'",
+        choices=["micro"] if micro else ["cpu", "cuda", "cl", "metal", "vulkan", "rocm", "micro"],
+        default="micro" if micro else "cpu",
+        help="microTVM project"
+        if micro
+        else "target device to run the compiled module. Defaults to 'cpu'",
     )
     parser.add_argument(
         "--fill-mode",
@@ -155,9 +157,14 @@ def add_run_parser(subparsers, main_parser, json_params):
         "(micro devices only)",
     )
 
+    if argv is not None:
+        for entry in json_params:
+            parser.set_defaults(**entry)
+        if micro:
+            parser.set_defaults(device="micro")
     disposable_parser = TVMCSuppressedArgumentParser(main_parser)
     try:
-        known_args, _ = disposable_parser.parse_known_args()
+        known_args, _ = disposable_parser.parse_known_args(argv)
     except TVMCException:
         return
 
@@ -208,8 +215,9 @@ def add_run_parser(subparsers, main_parser, json_params):
         help="show this help message with platform-specific options and exit.",
     )
 
-    for one_entry in json_params:
-        parser.set_defaults(**one_entry)
+    if argv is None:
+        for one_entry in json_params:
+            parser.set_defaults(**one_entry)
 
 
 def drive_run(args):

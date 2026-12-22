@@ -57,7 +57,7 @@ from .compiler import OptionallyDisableLegalize
 logger = logging.getLogger("TVMC")
 
 
-def add_tune_args(parser, micro=False):
+def add_tune_args(parser, micro=False, *, metaschedule_only=False):
     add_rounding_argument(parser)
     parser.add_argument(
         "--early-stopping",
@@ -175,12 +175,15 @@ def add_tune_args(parser, micro=False):
         help="TODO",
     )
     generate_transform_args(parser)
-    if not micro:
+    if metaschedule_only:
+        parser.set_defaults(enable_autoscheduler=False, enable_metascheduler=True)
+    elif not micro:
         parser.add_argument(
             "--enable-autoscheduler",
             help="enable tuning the graph through the AutoScheduler tuner",
             action="store_true",
         )
+    if not micro or metaschedule_only:
         parser.add_argument(
             "--tasks",
             default="all",
@@ -192,6 +195,7 @@ def add_tune_args(parser, micro=False):
             action="store_true",
         )
 
+    if not micro and not metaschedule_only:
         auto_scheduler_group = parser.add_argument_group(
             "AutoScheduler options",
             "AutoScheduler options, used when --enable-autoscheduler is provided",
@@ -330,32 +334,33 @@ def add_tune_args(parser, micro=False):
         default=1,
         help="TODO",
     )
-    autotvm_group = parser.add_argument_group(
-        "AutoTVM options",
-        "AutoTVM options, used when the AutoScheduler or MetaScheduler is not enabled",
-    )
-    autotvm_group.add_argument(
-        "--tuner",
-        choices=[
-            "ga",
-            "gridsearch",
-            "random",
-            "xgb",
-            "xgb_knob",
-            "xgb_itervar",
-            "xgb_curve",
-            "xgb_rank",
-            "xgb_rank_knob",
-            "xgb_rank_itervar",
-            "xgb_rank_curve",
-            "xgb_rank_binary",
-            "xgb_rank_binary_knob",
-            "xgb_rank_binary_itervar",
-            "xgb_rank_binary_curve",
-        ],
-        default="xgb",
-        help="type of tuner to use when tuning with autotvm.",
-    )
+    if not metaschedule_only:
+        autotvm_group = parser.add_argument_group(
+            "AutoTVM options",
+            "AutoTVM options, used when the AutoScheduler or MetaScheduler is not enabled",
+        )
+        autotvm_group.add_argument(
+            "--tuner",
+            choices=[
+                "ga",
+                "gridsearch",
+                "random",
+                "xgb",
+                "xgb_knob",
+                "xgb_itervar",
+                "xgb_curve",
+                "xgb_rank",
+                "xgb_rank_knob",
+                "xgb_rank_itervar",
+                "xgb_rank_curve",
+                "xgb_rank_binary",
+                "xgb_rank_binary_knob",
+                "xgb_rank_binary_itervar",
+                "xgb_rank_binary_curve",
+            ],
+            default="xgb",
+            help="type of tuner to use when tuning with autotvm.",
+        )
     # TODO (@leandron) This is a path to a physical file, but
     #     can be improved in future to add integration with a modelzoo
     #     or URL, for example.
@@ -369,13 +374,13 @@ def add_tune_args(parser, micro=False):
 
 
 @register_parser
-def add_tune_parser(subparsers, _, json_params):
+def add_tune_parser(subparsers, _, json_params, *, metaschedule_only=False):
     """Include parser for 'tune' subcommand"""
 
     parser = subparsers.add_parser("tune", help="auto-tune a model")
     parser.set_defaults(func=drive_tune)
 
-    add_tune_args(parser)
+    add_tune_args(parser, metaschedule_only=metaschedule_only)
 
     for one_entry in json_params:
         parser.set_defaults(**one_entry)
@@ -401,19 +406,20 @@ def drive_tune(args):
         tflite_double_rounding=args.tflite_double_rounding,
     )
 
-    # Specify hardware parameters, although they'll only be used if autoscheduling.
-    hardware_params = auto_scheduler.HardwareParams(
-        num_cores=args.num_cores,
-        vector_unit_bytes=args.vector_unit_bytes,
-        cache_line_bytes=args.cache_line_bytes,
-        max_shared_memory_per_block=args.max_shared_memory_per_block,
-        max_local_memory_per_block=args.max_local_memory_per_block,
-        max_threads_per_block=args.max_threads_per_block,
-        max_vthread_extent=args.max_vthread_extent,
-        warp_size=args.warp_size,
-        target=args.target,
-        target_host=args.target_host,
-    )
+    hardware_params = None
+    if args.enable_autoscheduler:
+        hardware_params = auto_scheduler.HardwareParams(
+            num_cores=args.num_cores,
+            vector_unit_bytes=args.vector_unit_bytes,
+            cache_line_bytes=args.cache_line_bytes,
+            max_shared_memory_per_block=args.max_shared_memory_per_block,
+            max_local_memory_per_block=args.max_local_memory_per_block,
+            max_threads_per_block=args.max_threads_per_block,
+            max_vthread_extent=args.max_vthread_extent,
+            warp_size=args.warp_size,
+            target=args.target,
+            target_host=args.target_host,
+        )
 
     if args.rpc_tracker:
         parsed_url = urlparse("//%s" % args.rpc_tracker)
@@ -429,6 +435,16 @@ def drive_tune(args):
         rpc_port = None
 
     transform_args = parse_graph_transform_args(args)
+    legacy_options = {}
+    if hasattr(args, "tuner"):
+        legacy_options = dict(
+            tuner=args.tuner,
+            include_simple_tasks=args.include_simple_tasks,
+            log_estimated_latency=args.log_estimated_latency,
+            autoscheduler_strategy=args.autoscheduler_strategy,
+            autoscheduler_policy=args.autoscheduler_policy,
+            autoscheduler_model=args.autoscheduler_model,
+        )
 
     with OptionallyDisableLegalize(args.disable_legalize):
         tune_model(
@@ -449,7 +465,6 @@ def drive_tune(args):
             disabled_pass=args.disabled_pass,
             pass_context_configs=args.pass_config,
             tflite_double_rounding=args.tflite_double_rounding,
-            tuner=args.tuner,
             min_repeat_ms=args.min_repeat_ms,
             early_stopping=args.early_stopping,
             timeout=args.timeout,
@@ -457,11 +472,6 @@ def drive_tune(args):
             number=args.number,
             parallel=args.parallel,
             hardware_params=hardware_params,
-            include_simple_tasks=args.include_simple_tasks,
-            log_estimated_latency=args.log_estimated_latency,
-            autoscheduler_strategy=args.autoscheduler_strategy,
-            autoscheduler_policy=args.autoscheduler_policy,
-            autoscheduler_model=args.autoscheduler_model,
             metascheduler_space=args.metascheduler_space,
             metascheduler_rules=args.metascheduler_rules,
             metascheduler_postprocs=args.metascheduler_postprocs,
@@ -473,6 +483,7 @@ def drive_tune(args):
             metascheduler_dispatch=args.metascheduler_dispatch,
             additional_target_options=reconstruct_target_args(args),
             tasks_filter=args.tasks,
+            **legacy_options,
             **transform_args,
         )
 

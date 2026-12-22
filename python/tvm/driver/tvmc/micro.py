@@ -57,7 +57,9 @@ except (ImportError, NameError):
 
 
 @register_parser
-def add_micro_parser(subparsers, main_parser, json_params):
+def add_micro_parser(
+    subparsers, main_parser, json_params, *, argv=None, include_run=False, include_tune=True
+):
     """Includes parser for 'micro' context and associated subcommands:
     create-project (create), build, and flash.
     """
@@ -117,13 +119,21 @@ def add_micro_parser(subparsers, main_parser, json_params):
     flash_parser.set_defaults(subcommand_handler=flash_handler)
     flash_parser.add_argument("project_dir", help="project dir where the built image is.")
 
-    # 'tune' subcommand
-    tune_parser = micro_parser.add_parser(
-        "tune",
-        help="Tune a model using a MicroTVM device.",
-    )
-    tune_parser.set_defaults(subcommand_handler=tune_handler)
-    add_tune_args(tune_parser, micro=True)
+    if include_run:
+        from .runner import add_run_parser
+
+        add_run_parser(micro_parser, main_parser, json_params, argv=argv, micro=True)
+        if argv is not None and argv[1:2] == ["run"]:
+            return
+
+    if include_tune:
+        # 'tune' subcommand
+        tune_parser = micro_parser.add_parser(
+            "tune",
+            help="Tune a model using a MicroTVM device.",
+        )
+        tune_parser.set_defaults(subcommand_handler=tune_handler)
+        add_tune_args(tune_parser, micro=True)
 
     # For each platform add arguments detected automatically using Project API info query.
 
@@ -141,17 +151,17 @@ def add_micro_parser(subparsers, main_parser, json_params):
     flash_platforms_parser = flash_parser.add_subparsers(
         title="platforms", help=help_msg, dest="platform"
     )
-    tune_platforms_parser = tune_parser.add_subparsers(
-        title="platforms", help=help_msg, dest="platform"
-    )
-
     subcmds = {
         # API method name    Parser associated to method      Handler func to call after parsing
         "generate_project": [create_project_platforms_parser, create_project_handler],
         "build": [build_platforms_parser, build_handler],
         "flash": [flash_platforms_parser, flash_handler],
-        "tune": [tune_platforms_parser, tune_handler],
     }
+    if include_tune:
+        tune_platforms_parser = tune_parser.add_subparsers(
+            title="platforms", help=help_msg, dest="platform"
+        )
+        subcmds["tune"] = [tune_platforms_parser, tune_handler]
 
     # Helper to add a platform parser to a subcmd parser.
     def _add_parser(parser, platform):
@@ -186,7 +196,7 @@ def add_micro_parser(subparsers, main_parser, json_params):
 
     disposable_parser = TVMCSuppressedArgumentParser(main_parser)
     try:
-        known_args, _ = disposable_parser.parse_known_args()
+        known_args, _ = disposable_parser.parse_known_args(argv)
     except TVMCException:
         return
 

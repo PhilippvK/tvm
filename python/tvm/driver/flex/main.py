@@ -1,0 +1,121 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Command-line entry point for FLEX."""
+
+import argparse
+import logging
+import sys
+
+import tvm
+
+from . import _validate_tuner
+
+
+def _root(argv):
+    """Parse global options without importing the command implementations."""
+    parser = argparse.ArgumentParser(
+        prog="flex",
+        description="FLEX compiler driver for Relay",
+        allow_abbrev=False,
+        add_help=False,
+    )
+    parser.add_argument("--config", default="default", help="TVMC JSON configuration file")
+    # TVMC accepts --config both before and after the command.
+    config, remaining = parser.parse_known_args(argv)
+    parser.add_argument("-h", "--help", action="help", help="show this help message and exit")
+    parser.add_argument("--version", action="version", version=tvm.__version__)
+    parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity")
+    parser.add_argument("command", nargs="?", choices=("compile", "tune", "run", "micro"))
+    parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    root = parser.parse_args(remaining)
+    if root.command is None:
+        parser.print_help(sys.stderr)
+    root.config = config.config
+    return root
+
+
+def _dispatch(root):
+    """Construct only the requested command using a fresh parser and explicit argv."""
+    from tvm.driver.tvmc import TVMCException, autotuner, compiler, config_options, micro, runner
+
+    try:
+        config = config_options.read_and_convert_json_into_dict(root)
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+        defaults = config_options.convert_config_json_to_cli(config)
+        if root.command == "tune":
+            _validate_tuner({key: value for entry in defaults for key, value in entry.items()})
+    except (OSError, ValueError, TypeError, KeyError) as err:
+        raise TVMCException(f"Invalid configuration {root.config!r}. {err}") from err
+
+    argv = [root.command, *root.arguments]
+    parser = argparse.ArgumentParser(prog="flex", add_help=False, allow_abbrev=False)
+    commands = parser.add_subparsers()
+    if root.command == "compile":
+        compiler.add_compile_parser(commands, parser, defaults)
+    elif root.command == "tune":
+        autotuner.add_tune_parser(commands, parser, defaults, metaschedule_only=True)
+    elif root.command == "run":
+        runner.add_run_parser(commands, parser, defaults, argv=argv)
+    else:
+        if not micro.SUPPORT_MICRO:
+            raise TVMCException("Build TVM with USE_MICRO=ON for micro commands.")
+        micro.add_micro_parser(
+            commands, parser, defaults, argv=argv, include_run=True, include_tune=False
+        )
+
+    args = parser.parse_args(argv)
+    logger = logging.getLogger("TVMC")
+    previous = logger.level
+    try:
+        logger.setLevel(logging.ERROR - 10 * min(3, root.verbose + getattr(args, "verbose", 0)))
+        return args.func(args) or 0
+    finally:
+        logger.setLevel(previous)
+
+
+def _main(argv):
+    root = _root(argv)
+    if not root.command:
+        return 1
+    from tvm.driver.tvmc import TVMCException, TVMCImportError
+
+    try:
+        return _dispatch(root)
+    except TVMCImportError as err:
+        print(
+            f"Missing optional dependency {err!s}. Install it in the active environment.",
+            file=sys.stderr,
+        )
+        return 5
+    except TVMCException as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 4
+
+
+def main(argv=None):
+    """Return an exit status. Only the console entry point exits the process."""
+    try:
+        return _main(sys.argv[1:] if argv is None else list(argv))
+    except SystemExit as exc:
+        # argparse and some TVMC project handlers signal errors through sys.exit.
+        if isinstance(exc.code, int):
+            return exc.code
+        if exc.code is None:
+            return 0
+        print(exc.code, file=sys.stderr)
+        return 1

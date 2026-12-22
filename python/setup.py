@@ -275,7 +275,12 @@ setup(
     ],
     keywords="machine learning",
     zip_safe=False,
-    entry_points={"console_scripts": ["tvmc = tvm.driver.tvmc.main:main"]},
+    entry_points={
+        "console_scripts": [
+            "tvmc = tvm.driver.tvmc.main:main",
+            "flex = tvm.driver.flex.main:main",
+        ]
+    },
     install_requires=requirements["core"][1],
     extras_require=extras_require,
     packages=find_packages(),
