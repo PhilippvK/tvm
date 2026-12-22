@@ -53,6 +53,8 @@ class RequantizeConfig(Object):
 
     @staticmethod
     def _get_node_default_compute_dtype():
+        if tvm.transform.PassContext.current().config.get("tir.tflite_double_rounding"):
+            return "int64"
         target = Target.current(True)
         if target and str(target.kind) == "llvm":
             if target_has_features("sse4.1", target):

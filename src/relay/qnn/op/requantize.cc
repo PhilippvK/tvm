@@ -438,9 +438,11 @@ Expr RequantizeQnnCanonicalize(const Attrs& attrs, const Array<Expr>& new_args,
 
   ICHECK(param != nullptr);
 
-  const_cast<RequantizeAttrs*>(param)->rounding =
+  // A Relay call may be lowered repeatedly under different targets and policies.
+  auto resolved = make_object<RequantizeAttrs>(*param);
+  resolved->rounding =
       SelectRequntizeParameter(param->rounding, cfg->get_rounding(), cfg->is_default, "rounding");
-  const_cast<RequantizeAttrs*>(param)->compute_dtype = SelectRequntizeParameter(
+  resolved->compute_dtype = SelectRequntizeParameter(
       param->compute_dtype, cfg->get_compute_dtype(), cfg->is_default, "compute_dtype");
 
   // Find input shape.
@@ -458,7 +460,7 @@ Expr RequantizeQnnCanonicalize(const Attrs& attrs, const Array<Expr>& new_args,
                                      << " Please run infer_type pass.";
   auto out_dtype = out_tensor_type->dtype;
   return RequantizeLower(quantized_data, input_scale, input_zero_point, output_scale,
-                         output_zero_point, param, input_shape, out_dtype);
+                         output_zero_point, resolved.get(), input_shape, out_dtype);
 }
 
 /*

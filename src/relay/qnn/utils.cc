@@ -24,6 +24,8 @@
 
 #include "utils.h"
 
+#include <tvm/ir/transform.h>
+
 #include "../transforms/pattern_utils.h"
 
 namespace tvm {
@@ -230,6 +232,20 @@ Expr FixedPointMultiplyPerChannelToNearest(Expr tensor, std::vector<double> mult
 
 std::string SelectRequntizeParameter(const std::string& arg_value, const std::string& cfg_value,
                                      const bool is_cfg_default, const std::string& name) {
+  // The floating-point and TONEAREST paths bypass the Q31 operations that
+  // implement TFLite double rounding. Override only implicit target defaults.
+  if (tvm::transform::PassContext::Current()
+          ->GetConfig<Bool>("tir.tflite_double_rounding", Bool(false))
+          .value()) {
+    const char* required = name == "compute_dtype" ? "int64" : "UPWARD";
+    CHECK(arg_value == "None" || arg_value == required)
+        << "tir.tflite_double_rounding requires " << name << "=" << required
+        << ", but qnn.requantize specifies " << arg_value;
+    CHECK(is_cfg_default || cfg_value == required)
+        << "tir.tflite_double_rounding requires " << name << "=" << required
+        << ", but requantize_config specifies " << cfg_value;
+    return required;
+  }
   if (arg_value == "None") {
     return cfg_value;
   } else {
