@@ -22,8 +22,8 @@ from tvm import te, tir
 
 
 @pytest.mark.parametrize("per_axis", [False, True])
-@pytest.mark.parametrize("use_option", [False, True])
-def test_double_rounding(per_axis, use_option):
+@pytest.mark.parametrize("phase", [None, 0, 3], ids=["native", "early", "late"])
+def test_double_rounding(per_axis, phase):
     cases = [(35713, 1831844131, -9), (-35713, 1831844131, -9)]
     for x in (-2147483648, -15, -3, -1, 0, 1, 3, 15, 2147483647):
         for m in (-2147483648, 0, 1 << 30, 2147483647):
@@ -43,8 +43,8 @@ def test_double_rounding(per_axis, use_option):
     y = te.compute(shape, compute)
     config = (
         {"tir.tflite_double_rounding": True}
-        if use_option
-        else {"tir.add_lower_pass": [(0, tir.transform.TFLiteDoubleRounding())]}
+        if phase is None
+        else {"tir.add_lower_pass": [(phase, tir.transform.TFLiteDoubleRounding())]}
     )
     with tvm.transform.PassContext(config=config):
         fn = tvm.build(te.create_schedule(y.op), [x, m, s, y], target="llvm")
@@ -57,3 +57,12 @@ def test_double_rounding(per_axis, use_option):
         magnitude = (abs(high) + divisor // 2) // divisor
         expected.append(0 if shift < -31 else (-magnitude if high < 0 else magnitude))
     np.testing.assert_array_equal(result.numpy(), expected)
+
+
+def test_double_rounding_preserves_non_q31():
+    """The TFLite policy must leave other fractional widths untouched."""
+    x = te.placeholder((4,), dtype="int32")
+    y = te.compute(x.shape, lambda i: tir.q_multiply_shift(x[i], 10001, 15, -1))
+    original = tvm.IRModule({"main": te.create_prim_func([x, y])})
+    transformed = tir.transform.TFLiteDoubleRounding()(original)
+    tvm.ir.assert_structural_equal(original, transformed)
