@@ -48,9 +48,9 @@ from .model import TVMCModel
 from .target import target_from_cli, generate_target_args, reconstruct_target_args
 from .pass_config import add_rounding_argument, parse_configs
 from .pass_list import parse_pass_list_str
+from .qnn import OptionallyDisableLegalize, add_legalize_args, configure_legalization
 from .shape_parser import parse_shape_string
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
-from .compiler import OptionallyDisableLegalize
 
 
 # pylint: disable=invalid-name
@@ -169,11 +169,7 @@ def add_tune_args(parser, micro=False, *, metaschedule_only=False):
         metavar="PATH",
         help="path to an auto-tuning log file by AutoTVM.",
     )
-    parser.add_argument(
-        "--disable-legalize",
-        action="store_true",
-        help="TODO",
-    )
+    add_legalize_args(parser)
     generate_transform_args(parser)
     if metaschedule_only:
         parser.set_defaults(enable_autoscheduler=False, enable_metascheduler=True)
@@ -446,7 +442,7 @@ def drive_tune(args):
             autoscheduler_model=args.autoscheduler_model,
         )
 
-    with OptionallyDisableLegalize(args.disable_legalize):
+    with OptionallyDisableLegalize(args.disable_legalize, args.disable_legalize_ops):
         tune_model(
             tvmc_model,
             args.target,
@@ -630,6 +626,8 @@ def tune_model(
     extra_config: Optional[Dict[str, Any]] = None,
     si_prefix: str = "G",
     tflite_double_rounding: bool = False,
+    disable_legalize: bool = False,
+    disable_legalize_ops: Optional[Union[str, List[str]]] = None,
 ):
     """Use tuning to automatically optimize the functions in a model.
 
@@ -666,6 +664,10 @@ def tune_model(
     disabled_pass: str, optional
         Comma-separated list of passes which needs to be disabled
         during compilation.
+    disable_legalize : bool, optional
+        Skip target-specific QNN legalization for dense and conv2d.
+    disable_legalize_ops : str or list[str], optional
+        Replace the default exclusions with these operators. Require canonicalization.
     tflite_double_rounding : bool, optional
         Use two-stage rounding for TVM-generated signed Q31 requantization.
     pass_context_configs: list[str], optional
@@ -779,6 +781,7 @@ def tune_model(
     if extra_config:
         assert isinstance(extra_config, dict)
         config.update(extra_config)
+    configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
 

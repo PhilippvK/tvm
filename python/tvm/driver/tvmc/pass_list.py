@@ -36,11 +36,15 @@ def parse_pass_list_str(input_string):
     list: a list of existing passes.
     """
     _prefix = "relay._transform."
-    pass_list = input_string.split(",")
+    # The QNN sequence registers only its factory, but PassContext matches
+    # the names of its individual passes.
+    qnn = tvm.get_global_func("relay.qnn._transform.Legalize", allow_missing=True)
+    qnn_names = {p.info.name for p in qnn().passes} if qnn else set()
+    pass_list = [name.strip() for name in input_string.split(",")]
     missing_list = [
-        p.strip()
+        p
         for p in pass_list
-        if len(p.strip()) > 0 and tvm.get_global_func(_prefix + p.strip(), True) is None
+        if p and p not in qnn_names and tvm.get_global_func(_prefix + p, True) is None
     ]
     if len(missing_list) > 0:
         available_list = [
@@ -48,7 +52,7 @@ def parse_pass_list_str(input_string):
         ]
         raise argparse.ArgumentTypeError(
             "Following passes are not registered within tvm: {}. Available: {}.".format(
-                ", ".join(missing_list), ", ".join(sorted(available_list))
+                ", ".join(missing_list), ", ".join(sorted(set(available_list) | qnn_names))
             )
         )
     return pass_list

@@ -81,6 +81,7 @@ from .main import register_parser
 from .target import target_from_cli, generate_target_args, reconstruct_target_args
 from .pass_config import add_rounding_argument, parse_configs
 from .pass_list import parse_pass_list_str
+from .qnn import OptionallyDisableLegalize, add_legalize_args, configure_legalization
 from .transform import generate_transform_args, parse_graph_transform_args, apply_graph_transforms
 from .shape_parser import parse_shape_string
 from .workspace_pools import generate_workspace_pools_args, workspace_pools_recombobulate
@@ -213,11 +214,7 @@ def add_compile_parser(subparsers, _, json_params):
         default="default",
         help="The output module name. Defaults to 'default'.",
     )
-    parser.add_argument(
-        "--disable-legalize",
-        action="store_true",
-        help="TODO",
-    )
+    add_legalize_args(parser)
     parser.add_argument(
         "--print-pass-tree",
         action="store_true",
@@ -249,24 +246,6 @@ def add_compile_parser(subparsers, _, json_params):
         parser.set_defaults(**one_entry)
 
     generate_workspace_pools_args(parser)
-
-
-from contextlib import contextmanager, nullcontext
-
-
-@contextmanager
-def OptionallyDisableLegalize(disable_legalize):
-    if not disable_legalize:
-        yield nullcontext()
-        return
-    from tvm.relay.testing.temp_op_attr import TempOpAttr
-
-    def do_not_legalize(attrs, inputs, types):
-        return None
-
-    with TempOpAttr("qnn.dense", "FTVMQnnLegalize", do_not_legalize) as denseCtx:
-        with TempOpAttr("qnn.conv2d", "FTVMQnnLegalize", do_not_legalize) as convCtx:
-            yield (denseCtx, convCtx)
 
 
 @pass_instrument
@@ -353,7 +332,7 @@ def drive_compile(args):
     workspace_pools_target, extra_targets = target_from_cli(args.target, additional_targets)
     transform_args = parse_graph_transform_args(args)
 
-    with OptionallyDisableLegalize(args.disable_legalize):
+    with OptionallyDisableLegalize(args.disable_legalize, args.disable_legalize_ops):
         compile_model(
             tvmc_model,
             args.target,
@@ -426,6 +405,8 @@ def compile_model(
     metascheduler_module_equality: str = "structural",
     metascheduler_dispatch: int = 1,
     tflite_double_rounding: bool = False,
+    disable_legalize: bool = False,
+    disable_legalize_ops: Optional[Union[str, List[str]]] = None,
 ):
     """Compile a model from a supported framework into a TVM module.
 
@@ -470,6 +451,10 @@ def compile_model(
     disabled_pass: str, optional
         Comma-separated list of passes which needs to be disabled
         during compilation.
+    disable_legalize : bool, optional
+        Skip target-specific QNN legalization for dense and conv2d.
+    disable_legalize_ops : str or list[str], optional
+        Replace the default exclusions with these operators. Require canonicalization.
     tflite_double_rounding : bool, optional
         Use two-stage rounding for TVM-generated signed Q31 requantization.
     pass_context_configs: list[str], optional
@@ -531,6 +516,7 @@ def compile_model(
     dumps = {}
 
     config = parse_configs(pass_context_configs)
+    configure_legalization(config, disable_legalize, disable_legalize_ops, disabled_pass)
     if tflite_double_rounding or mod.get_attr("tir.tflite_double_rounding"):
         config["tir.tflite_double_rounding"] = True
     if any(f"tir{i}" in dump_code for i in range(4)) or "tir" in dump_code:

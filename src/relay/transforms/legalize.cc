@@ -28,17 +28,37 @@
 #include <tvm/relay/transform.h>
 #include <tvm/te/operation.h>
 
+#include <unordered_set>
+
 namespace tvm {
 namespace relay {
 
 namespace legalize {
+
+TVM_REGISTER_PASS_CONFIG_OPTION("relay.qnn.disable_legalize_ops", Array<String>);
 
 // Call registered FTVMLegalize of an op
 // Returns the legalized expression
 class Legalizer : public ExprRewriter {
  public:
   explicit Legalizer(const std::string& legalize_map_attr_name)
-      : legalize_map_attr_name_{legalize_map_attr_name} {}
+      : legalize_map_attr_name_{legalize_map_attr_name} {
+    // Keep callbacks registered for other compilations and for QnnCanonicalize.
+    if (legalize_map_attr_name_ == "FTVMQnnLegalize") {
+      auto excluded = transform::PassContext::Current()->GetConfig<Array<String>>(
+          "relay.qnn.disable_legalize_ops");
+      if (excluded.defined()) {
+        auto legalize = Op::GetAttrMap<FTVMLegalize>("FTVMQnnLegalize");
+        auto canonicalize = Op::GetAttrMap<FTVMLegalize>("FTVMQnnCanonicalize");
+        for (const String& name : excluded.value()) {
+          Op op = Op::Get(name);
+          CHECK(legalize.count(op) && canonicalize.count(op))
+              << name << " must have both QNN legalization and canonicalization callbacks";
+          excluded_ops_.insert(op);
+        }
+      }
+    }
+  }
 
   Expr Rewrite_(const CallNode* call_node, const Expr& post) override {
     // Get the new_call node without any changes to current call node.
@@ -55,7 +75,7 @@ class Legalizer : public ExprRewriter {
     if (call_op.as<OpNode>()) {
       Op op = Downcast<Op>(call_node->op);
 
-      if (fop_legalize.count(op)) {
+      if (fop_legalize.count(op) && !excluded_ops_.count(op)) {
         // Collect the new_args.
         tvm::Array<Expr> call_args = new_call->args;
 
@@ -85,6 +105,7 @@ class Legalizer : public ExprRewriter {
 
  private:
   std::string legalize_map_attr_name_;
+  std::unordered_set<Op, ObjectPtrHash, ObjectPtrEqual> excluded_ops_;
 };
 
 Expr Legalize(const Expr& expr, const std::string& legalize_map_attr_name) {
