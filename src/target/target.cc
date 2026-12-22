@@ -851,6 +851,15 @@ ObjectPtr<Object> TargetInternal::FromRawString(const String& target_str) {
       if (config.count(key)) {
         throw Error(": The key \"" + key + "\" appears more than once");
       }
+      // SplitString discards empty array elements. A missing family must
+      // not silently change a FLEX request or its recorded identity.
+      if ((name == "c" || name == "llvm") && key == "intrinsics") {
+        const std::string families = Interpret(value);
+        if (families.empty() || families.front() == ',' || families.back() == ',' ||
+            families.find(",,") != std::string::npos) {
+          throw Error(": Empty intrinsic family");
+        }
+      }
       config[key] = TargetInternal::ParseType(value, TargetInternal::FindTypeInfo(kind, key));
     } catch (const Error& e) {
       throw Error(": Error when parsing target[\"" + key + "\"]" + e.what());

@@ -157,7 +157,8 @@ def bind_config(options):
         raise ValueError(f"conflicting keys={keys} for -device=flex_cpu")
     profile = _profile(config)
     _toolchain(profile, str(config["kind"]), config)
-    _requests(profile, config)
+    if not _requests(profile, config):
+        config.pop("intrinsics", None)
     config["num-cores"] = _threads(profile, config)
     config["profile"] = profile.name
     config[_DATA] = _encode(profile)

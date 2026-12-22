@@ -296,3 +296,46 @@ def test_native_profile_is_checked_on_both_kinds():
         assert Target(prefix + native).attrs["mtriple"] == native
         with pytest.raises((ValueError, tvm.error.TVMError), match="mtriple"):
             Target(prefix + foreign)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "-profile=host_scalar -profile=portable_scalar",
+        "-profile=spacemit_k1 -intrinsics=rvv -intrinsics=ime1",
+        "-device=arm_cpu",
+        "-keys=flex_cpu,cpu -keys=flex_cpu",
+        "-profile=spacemit_k1 -intrinsics=ime1,,rvv",
+        "-profile=spacemit_k1 -intrinsics=ime1,rvv,",
+        "-profile=spacemit_k1 -intrinsics=,rvv",
+    ],
+)
+def test_ambiguous_raw_target(extra):
+    from tvm.driver.tvmc import TVMCException
+    from tvm.driver.tvmc.target import target_from_cli
+
+    raw = "llvm -device=flex_cpu " + extra
+    with pytest.raises(TVMCException):
+        target_from_cli(raw)
+    with pytest.raises((ValueError, tvm.error.TVMError)):
+        Target(raw)
+
+
+def test_driver_rejects_conflicting_profile_options():
+    from tvm.driver.tvmc import TVMCException
+    from tvm.driver.tvmc.target import target_from_cli
+
+    spec = "llvm -device=flex_cpu -profile=host_scalar"
+    with pytest.raises(TVMCException, match="profile"):
+        target_from_cli(spec, {"llvm": {"profile": "portable_scalar"}})
+    t, _ = target_from_cli(spec, {"llvm": {"num-cores": 2}})
+    assert t.attrs["num-cores"] == 2
+    # Preserve pre-existing precedence for ordinary targets.
+    ordinary, _ = target_from_cli("llvm -num-cores=1", {"llvm": {"num-cores": 2}})
+    assert ordinary.attrs["num-cores"] == 2
+
+
+def test_empty_json_requests_are_canonical():
+    t = Target({"kind": "c", "device": "flex_cpu", "intrinsics": []})
+    assert "intrinsics" not in t.attrs
+    assert tvm.ir.structural_equal(t, Target(str(t)))

@@ -302,11 +302,15 @@ def parse_target(target):
     # in the comma-separated values
     for codegen_def in split_codegens:
         # the first is expected to be the name
+        if not codegen_def:
+            raise ValueError("Empty target between separators")
         name = codegen_def[0]
         is_tvm_target = name in tvm_target_kinds and name not in codegen_names
         raw_target = " ".join(codegen_def)
         all_opts = codegen_def[1:] if len(codegen_def) > 1 else []
         opts = {}
+        duplicates = set()
+        flex_device = False
         for opt in all_opts:
             try:
                 # deal with -- prefixed flags
@@ -326,7 +330,14 @@ def parse_target(target):
             except ValueError:
                 raise ValueError(f"Error when parsing '{opt}'")
 
+            if opt_name in opts:
+                duplicates.add(opt_name)
+            if opt_name == "device" and opt_value == "flex_cpu":
+                flex_device = True
             opts[opt_name] = opt_value
+
+        if flex_device and duplicates:
+            raise ValueError(f"Duplicate FLEX target options {sorted(duplicates)}")
 
         codegens.append({"name": name, "opts": opts, "raw": raw_target, "is_tvm_target": is_tvm_target})
 
@@ -345,7 +356,13 @@ def _combine_target_options(target, additional_target_options=None):
     if additional_target_options is None:
         return target
     if target["name"] in additional_target_options:
-        target["opts"].update(additional_target_options[target["name"]])
+        extra = additional_target_options[target["name"]]
+        opts = target["opts"]
+        if "flex_cpu" in (opts.get("device"), extra.get("device")):
+            for field in ("device", "keys", "profile", "intrinsics", "flex-profile-data"):
+                if field in opts and field in extra and opts[field] != extra[field]:
+                    raise TVMCException(f"Conflicting FLEX target option {field}")
+        opts.update(extra)
     return target
 
 
