@@ -167,7 +167,8 @@ class TuningRecord(Object):
         tuning_record : TuningRecord
             The parsed tuning record.
         """
-        return _ffi_api.TuningRecordFromJSON(json_obj, workload)  # type: ignore # pylint: disable=no-member
+        # PackedFunc does not supply the C++ default for reg_rvv_intrins.
+        return _ffi_api.TuningRecordFromJSON(json_obj, workload, False)  # type: ignore
 
 
 @register_object("meta_schedule.Database")

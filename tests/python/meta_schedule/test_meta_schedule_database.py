@@ -243,6 +243,30 @@ def test_meta_schedule_tuning_record_round_trip():
         _equal_record(record, new_record)
 
 
+def test_from_json_does_not_request_rvv_registration(monkeypatch):
+    """Ordinary record replay must opt out of global intrinsic registration."""
+    from tvm.meta_schedule import _ffi_api
+
+    workload = Workload(Matmul)
+    record = TuningRecord(
+        _create_schedule(Matmul, _schedule_matmul).trace,
+        workload,
+        [1.0],
+        Target("llvm"),
+        ms.arg_info.ArgInfo.from_prim_func(Matmul["main"]),
+    )
+    from_json = _ffi_api.TuningRecordFromJSON
+    flags = []
+
+    def capture(json_obj, workload, reg_rvv_intrins):
+        flags.append(reg_rvv_intrins)
+        return from_json(json_obj, workload, reg_rvv_intrins)
+
+    monkeypatch.setattr(_ffi_api, "TuningRecordFromJSON", capture)
+    _equal_record(record, TuningRecord.from_json(record.as_json(), workload))
+    assert flags == [False]
+
+
 def test_meta_schedule_database_create():
     with tempfile.TemporaryDirectory() as tmpdir:
         database = _create_tmp_database(tmpdir)
