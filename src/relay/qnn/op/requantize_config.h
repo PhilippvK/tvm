@@ -48,7 +48,8 @@ class RequantizeConfigNode : public Object {
   std::string compute_dtype;
 
  public:
-  explicit RequantizeConfigNode(bool is_default = false) : is_default(is_default) {}
+  explicit RequantizeConfigNode(bool is_default = false)
+      : is_default(is_default), compute_dtype_is_default(is_default) {}
 
   std::string get_rounding() const {
     if (!rounding.empty()) return rounding;
@@ -72,10 +73,13 @@ class RequantizeConfigNode : public Object {
   }
 
   const bool is_default = false;
+  // Python can infer a target-specific dtype before the lowering pass context exists.
+  bool compute_dtype_is_default;
 
   void VisitAttrs(AttrVisitor* v) {
     v->Visit("rounding", &rounding);
     v->Visit("compute_dtype", &compute_dtype);
+    v->Visit("compute_dtype_is_default", &compute_dtype_is_default);
   }
 
   static constexpr const char* _type_key = "relay.qnn.op.RequantizeConfig";

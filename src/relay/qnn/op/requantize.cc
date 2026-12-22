@@ -442,8 +442,9 @@ Expr RequantizeQnnCanonicalize(const Attrs& attrs, const Array<Expr>& new_args,
   auto resolved = make_object<RequantizeAttrs>(*param);
   resolved->rounding =
       SelectRequntizeParameter(param->rounding, cfg->get_rounding(), cfg->is_default, "rounding");
-  resolved->compute_dtype = SelectRequntizeParameter(
-      param->compute_dtype, cfg->get_compute_dtype(), cfg->is_default, "compute_dtype");
+  resolved->compute_dtype =
+      SelectRequntizeParameter(param->compute_dtype, cfg->get_compute_dtype(),
+                               cfg->compute_dtype_is_default, "compute_dtype");
 
   // Find input shape.
   ICHECK_EQ(types.size(), 6);

@@ -92,3 +92,16 @@ def test_implicit_dtype_in_rounding_scope():
             with relay.qnn.requantize_config(rounding="UPWARD"):
                 lowered = relay.qnn.transform.CanonicalizeOps()(requantize())
     assert "fixed_point_multiply" in lowered.astext()
+
+
+@tvm.testing.requires_llvm
+def test_existing_implicit_config_is_not_an_explicit_dtype():
+    """A user selecting only rounding outside compilation did not request float32."""
+    with tvm.target.Target("llvm -mcpu=penryn"):
+        with relay.qnn.requantize_config(rounding="UPWARD"):
+            with tvm.transform.PassContext(config={"tir.tflite_double_rounding": True}):
+                lowered = relay.qnn.transform.CanonicalizeOps()(requantize())
+            assert "fixed_point_multiply" in lowered.astext()
+            if tvm.target.codegen.target_has_features("sse4.1"):
+                normal = relay.qnn.transform.CanonicalizeOps()(requantize())
+                assert "fixed_point_multiply" not in normal.astext()

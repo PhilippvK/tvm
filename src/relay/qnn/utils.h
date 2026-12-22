@@ -114,7 +114,7 @@ static inline Expr Requantize(const Expr& data, const Array<IndexExpr>& input_sh
   attrs->rounding =
       SelectRequntizeParameter(rounding, cfg->get_rounding(), cfg->is_default, "rounding");
   attrs->compute_dtype = SelectRequntizeParameter(compute_dtype, cfg->get_compute_dtype(),
-                                                  cfg->is_default, "compute_dtype");
+                                                  cfg->compute_dtype_is_default, "compute_dtype");
   return RequantizeLower(data, input_scale, input_zero_point, output_scale, output_zero_point,
                          attrs.operator->(), input_shape, attrs->out_dtype);
 }

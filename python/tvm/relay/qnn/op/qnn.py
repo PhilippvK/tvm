@@ -117,6 +117,7 @@ def requantize_config(**kwargs):
     node_args = {
         k: v() if k not in kwargs else kwargs[k] for k, v in RequantizeConfig._node_defaults.items()
     }
+    node_args["compute_dtype_is_default"] = "compute_dtype" not in kwargs
     return tvm.ir.make_node("relay.qnn.op.RequantizeConfig", **node_args)
 
 
