@@ -274,6 +274,21 @@ def _build_module_no_factory(mod, target=None, target_host=None, params=None, mo
     return _build_module_no_factory_impl(mod, target, target_host, params, mod_name)
 
 
+def _dispatch_context(mod, params, targets, runtime=None):
+    """Validate FLEX inputs before Relay rewrites. Keep TopHub on ordinary targets."""
+    ordinary = []
+    for target in targets:
+        if target.device_name == "flex_cpu":
+            from tvm.flex.target.legality import check_lowering
+
+            check_lowering(mod, params, target, runtime)
+        else:
+            ordinary.append(target)
+    if ordinary and isinstance(autotvm.DispatchContext.current, autotvm.FallbackContext):
+        return autotvm.tophub.context(ordinary)
+    return autotvm.utils.EmptyContext()
+
+
 def build(
     ir_mod,
     target=None,
@@ -352,14 +367,7 @@ def build(
     assert len(raw_targets) > 0
     target_host = raw_targets[0].host
 
-    # If current dispatch context is fallback context (the default root context),
-    # then load pre-tuned parameters from TopHub
-    if isinstance(autotvm.DispatchContext.current, autotvm.FallbackContext):
-        tophub_context = autotvm.tophub.context(list(raw_targets))
-    else:
-        tophub_context = autotvm.utils.EmptyContext()
-
-    with tophub_context:
+    with _dispatch_context(ir_mod, params, raw_targets, runtime):
         bld_mod = BuildModule()
         graph_json, runtime_mod, params = bld_mod.build(
             mod=ir_mod,
@@ -447,14 +455,7 @@ def optimize(mod, target=None, params=None):
 
     raw_targets = Target.canon_multi_target_and_host(Target.target_or_current(target))
 
-    # If current dispatch context is fallback context (the default root context),
-    # then load pre-tuned parameters from TopHub
-    if isinstance(autotvm.DispatchContext.current, autotvm.FallbackContext):
-        tophub_context = autotvm.tophub.context(raw_targets)
-    else:
-        tophub_context = autotvm.utils.EmptyContext()
-
-    with tophub_context:
+    with _dispatch_context(mod, params, raw_targets):
         bld_mod = BuildModule()
         mod, params = bld_mod.optimize(mod, target=raw_targets, params=params)
     return mod, params

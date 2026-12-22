@@ -288,6 +288,9 @@ def test_large_global_average_widens_before_sum(tmp_path):
 
     tvm.relay.analysis.post_order_visit(typed["main"].body, observe)
     assert reductions == ["int64"]
+    from tvm.driver import flex
+
+    flex.assess(model, target="llvm -device=flex_cpu").require_scalar()
 
 
 @tvm.testing.requires_llvm

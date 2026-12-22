@@ -105,7 +105,7 @@ def _data_types(work):
     if work.quantization:
         count = max(1, 1 + max(q.index for q in work.quantization))
         inputs = inputs[:count]
-    return {t.dtype for t in (*inputs, *work.outputs)}
+    return {t.dtype for t in (*inputs, *work.outputs) if t.dtype != "bool"}
 
 
 def _layer(resolution, occurrence, work):
@@ -147,3 +147,16 @@ def assess(target, report, *, runtime=None):
         _layer(resolution, c, report.workloads[c.workload_id]) for c in report.occurrences
     )
     return Assessment(resolution, report, layers)
+
+
+def check_lowering(mod, params, target, runtime=None, pass_config=None):
+    """Assess the graph consumed by Relay passes and by MetaSchedule extraction."""
+    from tvm.ir.transform import PassContext
+    from ..workload import describe
+
+    config = PassContext.current().config if pass_config is None else pass_config
+    rounding = bool(
+        config.get("tir.tflite_double_rounding") or mod.get_attr("tir.tflite_double_rounding")
+    )
+    report = describe(mod, params, tflite_double_rounding=rounding)
+    return assess(target, report, runtime=runtime).require_scalar()

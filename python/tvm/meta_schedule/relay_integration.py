@@ -190,7 +190,14 @@ def extract_tasks(
         executor,
         runtime,
     )
-    if target.kind.name != "cuda" and isinstance(autotvm.DispatchContext.current, autotvm.FallbackContext):
+    if target.device_name == "flex_cpu":
+        from tvm.flex.target.legality import check_lowering
+
+        check_lowering(mod, params, target, _rt, pass_config)
+        tophub_context = autotvm.utils.EmptyContext()
+    elif target.kind.name != "cuda" and isinstance(
+        autotvm.DispatchContext.current, autotvm.FallbackContext
+    ):
         tophub_context = autotvm.tophub.context(target)
     else:
         tophub_context = autotvm.utils.EmptyContext()

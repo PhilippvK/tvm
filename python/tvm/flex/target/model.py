@@ -27,7 +27,8 @@ from typing import Optional, Tuple
 from .._schema import _Node, _convert, _unique_pairs
 
 VERSION = 1
-_DTYPES = ("int8", "uint8", "int16", "uint16", "int32", "float32")
+# Includes widened scalar intermediates required by TFLite global averaging.
+_DTYPES = ("int8", "uint8", "int16", "uint16", "int32", "int64", "float32")
 
 
 @dataclass(frozen=True)

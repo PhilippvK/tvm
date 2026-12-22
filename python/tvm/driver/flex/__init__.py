@@ -41,6 +41,14 @@ def describe(model, *, tflite_double_rounding=False):
     return model.workload_report(tflite_double_rounding=tflite_double_rounding)
 
 
+def assess(model, target, *, runtime=None, tflite_double_rounding=False):
+    """Return a FLEX profile assessment of a loaded source model without lowering it."""
+    from tvm.flex.target import assess as assess_workload
+
+    report = describe(model, tflite_double_rounding=tflite_double_rounding)
+    return assess_workload(target, report, runtime=runtime)
+
+
 def _validate_tuner(options):
     """Reject contradictory API and JSON settings before any tuning work."""
     if (
