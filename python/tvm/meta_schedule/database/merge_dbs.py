@@ -1,77 +1,70 @@
-import logging
-import argparse
-import tarfile
-import tempfile
-from typing import List
-from pathlib import Path
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Merge local MetaSchedule databases with explicit source precedence."""
+
 from tvm import meta_schedule as ms
 
-from .db_utils import load_ms_db_wrapper, db_to_json_db
-from tvm.meta_schedule.database.s3_json_database import S3JSONDatabase
-from tvm.tir.tensor_intrin.riscv_cpu import *
+from .records import publish, read_records
 
 
-def merge_ms_dbs(in_dbs: List[ms.database.Database], ordered: bool = False):
-    union_db_cls = ms.database.OrderedUnionDatabase if ordered else ms.database.UnionDatabase
-    out_db = union_db_cls(*in_dbs)
-    return out_db
+def merge_ms_dbs(in_dbs, ordered=False):
+    """Return TVM's native union for programmatic queries."""
+    factory = ms.database.OrderedUnionDatabase if ordered else ms.database.UnionDatabase
+    return factory(*in_dbs)
 
 
-def merge_ms_dbs_wrapper(in_args, out_arg, module_equality: str = "structural", append: bool = False):
-    assert out_arg is not None
-    in_dbs = list(map(load_ms_db_wrapper, in_args))
-    num_dbs = len(in_dbs)
-    print(f"Merging {num_dbs} MS databases...")
-    # print("in_dbs", in_dbs, len(in_dbs))
-    if out_arg.startswith("s3://"):
-        import time
+def merge_ms_dbs_wrapper(
+    in_args, out_arg, module_equality="structural", append=False, limit=None, ordered=False
+):
+    """Materialize a union. Ordered mode prefers the first input with a success.
 
-        out_db = S3JSONDatabase(
-            out_arg,
-            module_equality=module_equality,
-            auto_upload=False,
-        )
-        union_db = merge_ms_dbs(in_dbs)
-        num_recs = len(union_db)
-        db_to_json_db(union_db, out_db, append=append)
-        out_db.sync()
+    For a workload and target with no valid measurement in any database,
+    preserve diagnostics from the first input containing that key.
+    """
+    sources = list(in_args)
+    if not sources:
+        raise ValueError("Merge requires at least one input.")
+    pool = ms.database.MemoryDatabase(module_equality=module_equality)
+    batches = [read_records(source, module_equality, limit, pool=pool) for source in sources]
+    count = sum(map(len, batches))
+    if ordered:
+        first, successful = {}, {}
+        for idx, batch in enumerate(batches):
+            for record in batch:
+                first.setdefault(record.key, idx)
+                if record.mean is not None:
+                    successful.setdefault(record.key, idx)
+        first.update(successful)
+        records = [r for i, batch in enumerate(batches) for r in batch if first[r.key] == i]
     else:
-        out_path = Path(out_arg)
-        if out_path.suffix == ".json":  # file
-            raise NotImplementedError("JSON output")
-        elif out_path.suffix in [".tar"]:  # archive
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                temp_out_path = Path(tmpdirname)
-                out_db = ms.database.JSONDatabase(
-                    work_dir=str(temp_out_path),
-                    module_equality=module_equality,
-                )
-                union_db = merge_ms_dbs(in_dbs)
-                num_recs = len(union_db)
-                db_to_json_db(union_db, out_db, append=append)
-                with tarfile.open(out_path, mode="w") as archive:
-                    archive.add(temp_out_path, recursive=True, arcname=".")
-        else:  # directory
-            out_path.mkdir(exist_ok=True)
-            out_db = ms.database.JSONDatabase(
-                work_dir=str(out_path),
-                module_equality=module_equality,
-            )
-            union_db = merge_ms_dbs(in_dbs)
-            num_recs = len(union_db)
-            db_to_json_db(union_db, out_db, append=append)
-    print(f"Merge completed ({num_recs} records)")
+        records = [r for batch in batches for r in batch]
+    return publish(
+        records,
+        out_arg,
+        inputs=sources,
+        count=count,
+        module_equality=module_equality,
+        append=append,
+    )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("in_db", type=str, nargs="+", help="input db files/dirs")
-    parser.add_argument("--output", "-o", type=str, default=None, help="output file", required=True)
-    parser.add_argument("--append", action="store_true", help="Append to existing non-empty out dbs")
-    parser.add_argument("--module-equality", type=str, default="structural", help="module equality")
+    import sys
+    from tvm.driver.flex.main import main
 
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO)
-
-    # TODO: handle dir/files/archive
-    merge_ms_dbs_wrapper(args.in_db, args.output, module_equality=args.module_equality, append=args.append)
+    sys.exit(main(["db", "merge", *sys.argv[1:]]))

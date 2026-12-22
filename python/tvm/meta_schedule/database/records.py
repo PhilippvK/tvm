@@ -359,3 +359,23 @@ def write_records(records, destination, *, inputs, append=False, module_equality
             stage.rename(path)
         else:
             _publish_pair(tables, output, existing, scratch)
+
+
+def publish(records, destination, *, inputs, count, module_equality, append):
+    """Write a selected result and report counts for this operation only."""
+    from .db_utils import db_to_json_db
+
+    if isinstance(destination, ms.database.Database):
+        if any(
+            isinstance(source, ms.database.Database) and source.same_as(destination)
+            for source in inputs
+        ):
+            raise ValueError("Output database overlaps input")
+        db_to_json_db(as_database(records, module_equality), destination, append=append)
+    else:
+        write_records(
+            records, destination, inputs=inputs, module_equality=module_equality, append=append
+        )
+    return dict(
+        input=count, retained=len(records), rejected=count - len(records), written=len(records)
+    )
