@@ -124,12 +124,17 @@ class Record:
         return (self.workload, _json(self.payload))
 
     @cached_property
-    def mean(self):
-        """Match TuningRecord::IsValid and SortTuningRecordByMeanRunSecs."""
+    def valid_measurements(self):
+        """Match the native trace policy and exclude failed measurements."""
         insts = self.instructions
         if not insts or (insts[0][0] == "EnterPostproc" and len(insts) > 1):
-            return None
-        if not any(t != 1e10 for t in self.run_secs):
+            return 0
+        return sum(sample != 1e10 for sample in self.run_secs)
+
+    @cached_property
+    def mean(self):
+        """Native ranking includes sentinel penalties for partially failed runs."""
+        if not self.valid_measurements:
             return None
         return sum(self.run_secs) / len(self.run_secs)
 

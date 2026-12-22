@@ -83,18 +83,18 @@ def trace_tensorization(trace):
 def analyze_tensorization(recs, weights=None):
     """Build JSON-safe record, family, lane and per-target hardware summaries.
 
-    Latencies are seconds. Each record's latency is the mean of its finite,
-    positive measurements <1e9 seconds (the existing viewer's failure cutoff).
-    Family statistics describe these record means; valid_measurements counts
-    individual samples. Unknown applied mappings are never assumed compatible.
-    Record indices are zero-based in get_all_tuning_records() order. Workload
-    IDs are local to that order; use structural_hash for cross-run joins.
+    Use the same validity and mean as native lookup, including its penalty
+    for partially failed runs. Count non-sentinel samples separately.
+    Unknown applied mappings are never assumed compatible. Record indices
+    and workload IDs are local to this report and follow the input order.
     Global-best membership is relative to the workload and target.
     """
     rows = []
     ids = {}
     workload_metadata = {}
     for index, rec in enumerate(recs):
+        if not isinstance(rec, Record):
+            rec = Record(rec.workload, rec.as_json(), f"record {index + 1}")
         if rec.workload not in workload_metadata:
             workload_metadata[rec.workload] = (
                 str(rec.workload.as_json()[0]),
@@ -104,9 +104,6 @@ def analyze_tensorization(recs, weights=None):
         ids.setdefault(structural_hash, len(ids))
         requested, applied, clusters = trace_tensorization(rec.trace)
         identities = [intrinsic_identity(name) for name in applied]
-        samples = [
-            float(x) for x in (rec.run_secs or []) if math.isfinite(float(x)) and 0 < float(x) < 1e9
-        ]
         applied_unknown = any(i["lanes"] is None for i in identities)
         unknown = any(intrinsic_identity(n)["lanes"] is None for n in requested + applied)
         state = (
@@ -125,9 +122,7 @@ def analyze_tensorization(recs, weights=None):
                 target=str(rec.target),
                 record_index=index,
                 origin_family=None,  # Final traces do not retain generator provenance.
-                argument_shapes=(rec.payload[3] or [])
-                if isinstance(rec, Record)
-                else [a.as_json() for a in rec.args_info or []],
+                argument_shapes=rec.payload[3] or [],
                 flops=flops,
                 requested_intrinsics=requested,
                 applied_intrinsics=applied,
@@ -149,9 +144,9 @@ def analyze_tensorization(recs, weights=None):
                 ),
                 clusters=clusters,
                 tensorization_status=state,
-                status=state if samples else "failed_measurement",
-                valid_measurements=len(samples),
-                latency_s=statistics.mean(samples) if samples else None,
+                status=state if rec.mean is not None else "failed_measurement",
+                valid_measurements=rec.valid_measurements,
+                latency_s=rec.mean,
                 required_banks=(
                     max(i["lanes"] for i in identities)
                     if identities and not applied_unknown
@@ -220,7 +215,9 @@ def analyze_tensorization(recs, weights=None):
             mean_s=statistics.mean(values) if values else None,
             max_s=max(values) if values else None,
             stddev_s=statistics.pstdev(values) if values else None,
-            best_gflops=first["flops"] / winner["latency_s"] / 1e9 if winner else None,
+            best_gflops=first["flops"] / winner["latency_s"] / 1e9
+            if winner and winner["latency_s"]
+            else None,
             best_record_index=winner["record_index"] if winner else None,
             contains_global_best=global_best in group if global_best else False,
         )
@@ -248,7 +245,7 @@ def analyze_tensorization(recs, weights=None):
         )
         for width in (1, 2):
             a, b = row[f"best_{width}w_s"], row["best_4w_s"]
-            row[f"speedup_4w_over_{width}w"] = a / b if a is not None and b is not None else None
+            row[f"speedup_4w_over_{width}w"] = a / b if a is not None and b else None
         lanes.append(row)
     hardware = []
     for target in sorted({r["target"] for r in rows}):
@@ -337,7 +334,9 @@ def print_tensorization_details(analysis, details=False, hardware=False):
 
     if details:
         print("\n## Tensorization Families ##")
-        print("Latencies in seconds; statistics over record means; stddev is population stddev.")
+        print(
+            "Latencies are in seconds. Statistics use record means and population standard deviation."
+        )
         for row in analysis["families"]:
             print(" | ".join(f"{k}={fmt(v)}" for k, v in row.items()))
         print("\n## Lane-width Summary ##")
@@ -355,7 +354,7 @@ def print_tensorization_details(analysis, details=False, hardware=False):
             value = (
                 f"{row['latency_s'] * 1000:.6f} ms"
                 if row["complete"]
-                else "incomplete coverage; missing=" + str(row["missing_workloads"])
+                else "missing workloads " + str(row["missing_workloads"])
             )
             print(f"{row['target']} max {row['max_banks']} banks: {value} ({row['weighting']})")
 

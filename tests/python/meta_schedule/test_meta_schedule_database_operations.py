@@ -197,3 +197,69 @@ def test_in_memory_view_without_argument_info(sample):
     assert view_ms_db(sample)["records"] == 7
     details = analyze_tensorization(sample.get_all_tuning_records())
     assert len(details["records"]) == 7
+
+
+@pytest.mark.parametrize(
+    "equality,count", [("structural", 2), ("ignore-ndarray", 1), ("anchor-block", 1)]
+)
+def test_equality_across_archives(tmp_path, equality, count):
+    import numpy as np
+    from tvm.meta_schedule.database.merge_dbs import merge_ms_dbs_wrapper
+    from tvm.meta_schedule.database.prune_db import prune_ms_db_wrapper
+
+    x = te.placeholder((8,), name="x")
+    fn = te.create_prim_func([x, te.compute((8,), lambda i: x[i] + 1, name="y")])
+    inputs = []
+    for i in [1, 2]:
+        array = tvm.nd.array(np.array([i], dtype="int32"))
+        mod = tvm.IRModule({"main": fn.with_attr("test_vector", array)})
+        mem = ms.database.MemoryDatabase()
+        sch = tir.Schedule(mod)
+        sch.enter_postproc()
+        mem.commit_tuning_record(
+            ms.database.TuningRecord(sch.trace, mem.commit_workload(mod), [1.0 / i])
+        )
+        inputs.append(mem)
+    merged = tmp_path / "merged.tar"
+    merge_ms_dbs_wrapper(inputs, merged, module_equality=equality)
+    best = tmp_path / "pruned"
+    prune_ms_db_wrapper(merged, best, module_equality=equality)
+    assert len(set(r.workload for r in read_records(merged, module_equality=equality))) == count
+    loaded = ms.database.JSONDatabase(
+        work_dir=str(best), module_equality=equality, allow_missing=False
+    )
+    assert len(loaded) == count
+    assert min(float(r.run_secs[0]) for r in loaded.get_all_tuning_records()) == 0.5
+    if count == 2:
+        saved = {p: p.read_bytes() for p in best.iterdir()}
+        with pytest.raises(ValueError, match="equality"):
+            merge_ms_dbs_wrapper(inputs, best, append=True, module_equality="ignore-ndarray")
+        assert saved == {p: p.read_bytes() for p in best.iterdir()}
+
+
+def test_report_matches_native_statistics():
+    from tvm.meta_schedule.database.view_db import summarize_records
+    from tvm.meta_schedule.database.records import Record
+
+    original = db_for([(4, "llvm", 0.125, 1.0)])
+    (record,) = original.get_all_tuning_records()
+    mod = record.workload.mod
+    samples = [[0.0, 2.0], [], None, [3.0, 1e10], [1e10]]
+    records = []
+    for index, times in enumerate(samples):
+        payload = record.as_json()
+        payload[1] = times
+        records.append(Record(record.workload, payload, str(index)))
+    empty = tir.Schedule(mod)
+    records.append(
+        Record(
+            record.workload,
+            ms.database.TuningRecord(empty.trace, record.workload, [0.0001]).as_json(),
+            "empty",
+        )
+    )
+    report = summarize_records(records, tensorization_details=True)
+    details = report["tensorization"]["records"]
+    assert report["successful"] == 2
+    assert [row["latency_s"] for row in details] == [1.0, None, None, 5000000001.5, None, None]
+    assert [row["valid_measurements"] for row in details] == [2, 0, 0, 1, 0, 0]
