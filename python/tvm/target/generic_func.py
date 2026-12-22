@@ -76,6 +76,10 @@ class GenericFunc(Object):
         key_list = [key_list] if isinstance(key_list, str) else key_list
         _ffi_api.GenericFuncRegisterFunc(self, func, key_list, allow_override)
 
+    def has_specialization(self, key):
+        """Check registration for one exact key without invoking any implementation."""
+        return bool(_ffi_api.GenericFuncHasSpecialization(self, key))
+
     def get_packed_func(self):
         """Get the packed function specified for the current target.
 

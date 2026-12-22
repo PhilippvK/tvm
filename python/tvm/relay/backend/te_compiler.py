@@ -110,6 +110,10 @@ def get_valid_implementations(op, attrs, inputs, out_type, target):
         The list of all valid op implementations.
     """
     fstrategy = op.get_attr("FTVMStrategy")
+    if target.device_name == "flex_cpu" and (
+        fstrategy is None or not fstrategy.has_specialization("flex_cpu")
+    ):
+        raise ValueError(f"flex_cpu has no registered strategy for {op.name}")
     assert fstrategy is not None, (
         f"{op.name} doesn't have an FTVMStrategy registered. You can register "
         f"one in python with `tvm.relay.op.register_strategy`."
@@ -210,9 +214,8 @@ def select_implementation(op, attrs, inputs, out_type, target, use_autotvm=True)
         )
     best_plevel_impl = max(all_impls, key=lambda x: x.plevel)
 
-    # Disable autotvm if auto_scheduler is enabled.
-    # (i.e., always return the implementation with the highest priority for auto-scheduler).
-    if is_auto_scheduler_enabled() or is_meta_schedule_enabled():
+    # FLEX starts from untuned loop nests. Only MetaSchedule may supply a tuned schedule.
+    if target.device_name == "flex_cpu" or is_auto_scheduler_enabled() or is_meta_schedule_enabled():
         use_autotvm = False
 
     # If not use autotvm, always return the implementation with the highest priority

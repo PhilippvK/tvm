@@ -167,6 +167,11 @@ TVM_REGISTER_GLOBAL("target.GenericFuncRegisterFunc").set_body([](TVMArgs args, 
   generic_func.register_func(tags_vector, func, allow_override);
 });
 
+TVM_REGISTER_GLOBAL("target.GenericFuncHasSpecialization")
+    .set_body_typed([](GenericFunc func, String key) {
+      return func->dispatch_dict_.count(key) != 0;
+    });
+
 TVM_REGISTER_GLOBAL("target.GenericFuncCallFunc").set_body([](TVMArgs args, TVMRetValue* ret) {
   GenericFunc generic_func = args[0];
   TVMArgs func_args(&args.values[1], &args.type_codes[1], args.num_args - 1);

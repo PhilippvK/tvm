@@ -228,3 +228,17 @@ def test_driver_rejects_unknown_profile_without_traceback(tmp_path, capsys):
     error = capsys.readouterr().err
     assert "no_such_board" in error and "Traceback" not in error
     assert not (tmp_path / "unused.tar").exists()
+
+
+def test_exact_specialization_query_does_not_dispatch():
+    # The x86 dense strategy registers for cpu. It must not satisfy an unrelated key.
+    strategy = tvm.ir.Op.get("nn.dense").get_attr("FTVMStrategy")
+    with Target("llvm"):
+        assert strategy.has_specialization("cpu")
+        assert not strategy.has_specialization("missing_device")
+    op = relay.nn.softmax(relay.var("x", shape=(1, 4)))
+    typed = relay.transform.InferType()(tvm.IRModule.from_expr(op))["main"].body
+    args = (typed.op, typed.attrs, [te.placeholder((1, 4))], typed.checked_type)
+    with pytest.raises(ValueError, match=r"flex_cpu.*nn.softmax"):
+        get_valid_implementations(*args, Target("llvm -device=flex_cpu"))
+    assert get_valid_implementations(*args, Target("llvm"))
