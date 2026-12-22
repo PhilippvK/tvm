@@ -139,6 +139,7 @@ assert "tvm.flex.workload" not in sys.modules
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
 def test_relay_inspection_never_manufactures_weights(tmp_path, capsys):
     model = dense_model()
     path = tmp_path / "model.relay"

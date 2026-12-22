@@ -33,7 +33,6 @@ from pathlib import Path
 import numpy as np
 
 from tvm import relay
-from tvm import parser
 from tvm.driver.tvmc import TVMCException, TVMCImportError
 from tvm.driver.tvmc.model import TVMCModel
 
@@ -335,7 +334,7 @@ class RelayFrontend(Frontend):
 
         _validate_text(text)
 
-        ir_mod = parser.fromtext(text)
+        ir_mod = relay.fromtext(text)
         if not generate_missing_params:
             return ir_mod, {}
 
