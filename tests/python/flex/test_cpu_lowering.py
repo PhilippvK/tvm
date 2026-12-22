@@ -148,3 +148,36 @@ def test_pool_broadcast(tmp_path, kind):
     )
     # CodeGenC writes the reciprocal of 6 as 1.666667e-01f.
     check_graph(tmp_path, kind, expr, {"x": values}, ref, rtol=5e-7 if kind == "c" else 0)
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("groups", [1, 2, 4])
+def test_mixed_qnn_conv(tmp_path, kind, groups):
+    """Padding maps to real zero. Per-channel weight offsets remain distinct."""
+    data = np.arange(4 * 5 * 6, dtype="uint8").reshape(1, 4, 5, 6) % 9 + 118
+    weights = (
+        (np.arange(8 * (4 // groups) * 2 * 3, dtype="int32") % 7 - 3)
+        .astype("int8")
+        .reshape(8, 4 // groups, 2, 3)
+    )
+    x = relay.var("x", shape=data.shape, dtype="uint8")
+    zeros = np.array([1, -1] * 4, dtype="int32")
+    expr = relay.qnn.op.conv2d(
+        x,
+        relay.const(weights),
+        relay.const(122),
+        relay.const(zeros),
+        relay.const(0.5),
+        relay.const(np.full(8, 0.25, "float32")),
+        kernel_size=(2, 3),
+        channels=8,
+        padding=(1, 0, 2, 1),
+        strides=(2, 1),
+        dilation=(1, 2),
+        groups=groups,
+        out_dtype="int32",
+    )
+    ref = reference_conv(
+        data.astype("int32") - 122, weights.astype("int32") - zeros[:, None, None, None], groups
+    )
+    check_graph(tmp_path, kind, expr, {"x": data}, ref)
