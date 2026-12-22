@@ -162,6 +162,10 @@ REQUIREMENTS_BY_PIECE: RequirementsByPieceType = [
         ("Requirements for the TFLite importer", ["tensorflow", "tensorflow-estimator", "tflite"]),
     ),
     (
+        "s3",
+        ("Optional dependencies for the S3 MetaSchedule JSON database", ["boto3"]),
+    ),
+    (
         "tvmc",
         (
             "Requirements for the tvmc command-line tool",
@@ -250,6 +254,7 @@ CONSTRAINTS = [
     ("attrs", None),
     ("autodocsumm", None),
     ("black", "==20.8b1"),
+    ("boto3", None),
     ("cloudpickle", None),
     ("commonmark", ">=0.7.3"),  # From PR #213.
     ("coremltools", None),
