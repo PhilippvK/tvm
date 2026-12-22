@@ -45,10 +45,163 @@ def _broadcast(tensor, output):
     )
 
 
+def _padding(pad):
+    if len(pad) == 1:
+        return pad * 4
+    if len(pad) == 2:
+        return pad * 2
+    return pad
+
+
+def _conv(attrs, inputs, out, count):
+    data = attrs["data_layout"]
+    result = attrs["out_layout"] or data
+    kernel = attrs["kernel_layout"]
+    if (
+        sorted(data) != sorted("NCHW")
+        or sorted(result) != sorted(data)
+        or sorted(kernel) != sorted("OIHW")
+    ):
+        return None
+    x, w = _axes(inputs[0], data), _axes(inputs[1], kernel)
+    y = _axes(out, result)
+    channels = _size(x.shape[data.index("C")])
+    oc = _size(y.shape[result.index("C")])
+    groups = attrs["groups"]
+    if (channels is not None and channels % groups) or (oc is not None and oc % groups):
+        return None
+    per_group = channels // groups if channels is not None else None
+    n = oc // groups if oc is not None else None
+    kh, kw = (w.shape[kernel.index(axis)] for axis in "HW")
+    reduction = {"KH": kh, "KW": kw}
+    if groups > 1 and channels is None:
+        # Distinguishing grouped and depthwise needs the number of input channels.
+        return None
+    depthwise = groups > 1 and channels == groups
+    gemm = None
+    if depthwise:
+        variant = "depthwise"
+    else:
+        reduction["IC"] = per_group
+        m = _product(tuple(y.shape[result.index(axis)] for axis in "NHW"))
+        gemm = Gemm(groups, m, n, _product(tuple(reduction.values())))
+        variant = "grouped" if groups > 1 else "pointwise" if kh == kw == 1 else "regular"
+    attributes = {
+        "variant": variant,
+        "data_layout": data,
+        "kernel_layout": kernel,
+        "out_layout": result,
+        "groups": groups,
+        "channel_multiplier": n if depthwise else None,
+        "kernel_size": (kh, kw),
+        "padding": _padding(attrs["padding"]),
+        "strides": attrs["strides"],
+        "dilation": attrs["dilation"],
+    }
+    macs = _product((count, *reduction.values()))
+    return Workload(
+        "depthwise_conv2d" if depthwise else "conv2d",
+        (x, w) + inputs[2:],
+        (y,),
+        Arithmetic(count, macs, 0, 0, 0),
+        attributes,
+        reduction,
+        gemm,
+        Accumulator(out.dtype),
+    )
+
+
+_POOL = ("nn.max_pool2d", "nn.avg_pool2d", "nn.global_max_pool2d", "nn.global_avg_pool2d")
+
+
+def _pool(name, attrs, inputs, out, count):
+    layout = attrs["layout"]
+    result = attrs["out_layout"] or layout
+    if sorted(layout) != sorted("NCHW") or sorted(result) != sorted(layout):
+        return None
+    x = _axes(inputs[0], layout)
+    avg = "avg" in name
+    if "global" in name:
+        kh, kw = (x.shape[layout.index(axis)] for axis in "HW")
+    else:
+        kh, kw = attrs["pool_size"]
+    size = _product((kh, kw))
+    steps = _product((count, max(0, size - 1) if size is not None else None))
+    attributes = {
+        "layout": layout,
+        "out_layout": result,
+        "pool_size": (kh, kw),
+        "padding": _padding(attrs.get("padding", (0, 0))),
+        "strides": attrs.get("strides", (1, 1)),
+        "dilation": attrs.get("dilation", (1, 1)),
+        "ceil_mode": bool(attrs.get("ceil_mode", False)),
+    }
+    if avg:
+        attributes["count_include_pad"] = bool(attrs.get("count_include_pad", False))
+    return Workload(
+        name[3:],
+        (x,),
+        (_axes(out, result),),
+        Arithmetic(count, 0, steps if avg else 0, 0 if avg else steps, count if avg else 0),
+        attributes,
+        {"KH": kh, "KW": kw},
+    )
+
+
+def _transform(name, attrs, x, out, count):
+    if name in ("reshape", "nn.batch_flatten"):
+        if all(isinstance(d, int) for d in out.shape):
+            attrs = {"newshape": out.shape}
+        else:
+            attrs = {**attrs, "result_shape": out.shape}
+    elif name == "transpose":
+        axes = attrs["axes"]
+        rank = len(x.shape)
+        attrs = {
+            "axes": tuple(reversed(range(rank))) if axes is None else tuple(a % rank for a in axes)
+        }
+    return Workload(name.removeprefix("nn."), (x,), (out,), Arithmetic(count, 0, 0, 0, 0), attrs)
+
+
 def operation(name, attrs, inputs, outputs):
     """Describe one Relay call. Keep unknown operators and their ports visible."""
     out = outputs[0]
     count = _product(out.shape)
+    if name == "nn.conv2d":
+        conv = _conv(attrs, inputs, out, count)
+        if conv is not None:
+            return conv
+    if name in _POOL:
+        pooled = _pool(name, attrs, inputs, out, count)
+        if pooled is not None:
+            return pooled
+    if name in (
+        "reshape",
+        "nn.batch_flatten",
+        "transpose",
+        "cast",
+        "squeeze",
+        "expand_dims",
+        "layout_transform",
+    ):
+        return _transform(name, attrs, inputs[0], out, count)
+    if name == "nn.bias_add":
+        return Workload(
+            "bias_add",
+            inputs,
+            outputs,
+            Arithmetic(count, 0, count, 0, 0),
+            {"axis": attrs["axis"] % len(out.shape)},
+        )
+    if name in ("nn.relu", "clip"):
+        comparisons = _product((count, 2 if name == "clip" else 1))
+        return Workload(
+            name.removeprefix("nn."),
+            inputs,
+            outputs,
+            Arithmetic(count, 0, 0, comparisons, 0),
+            attrs,
+        )
     if name == "add":
         broadcast = tuple(_broadcast(t, out) for t in inputs[:2])
         return Workload(

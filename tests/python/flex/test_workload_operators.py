@@ -48,3 +48,119 @@ def test_broadcast_add():
     assert w.attributes["broadcast_axes"] == ((1,), (0, 2))
     assert w.gemm is None and not w.reduction
     assert w.arithmetic == Arithmetic(30, 0, 30, 0, 0)
+
+
+@pytest.mark.parametrize("layout", ["NCHW", "NHWC"])
+def test_grouped_conv(layout):
+    x = relay.var("x", shape=(2, 4, 8, 7) if layout == "NCHW" else (2, 8, 7, 4))
+    weight = relay.var("w", shape=(10, 2, 3, 2))
+    w = work(
+        relay.nn.conv2d(
+            x,
+            weight,
+            strides=(2, 1),
+            padding=(1, 2, 0, 1),
+            dilation=(2, 1),
+            groups=2,
+            channels=10,
+            data_layout=layout,
+        )
+    )
+    assert w.op == "conv2d" and w.attributes["variant"] == "grouped"
+    assert w.attributes["padding"] == (1, 2, 0, 1)
+    assert w.attributes["dilation"] == (2, 1)
+    assert w.attributes["strides"] == (2, 1)
+    assert w.inputs[0].axes == w.outputs[0].axes == tuple(layout)
+    assert w.inputs[1].axes == tuple("OIHW")
+    assert w.gemm == Gemm(2, 54, 5, 12)
+    assert w.reduction == {"KH": 3, "KW": 2, "IC": 2}
+    assert w.arithmetic == Arithmetic(540, 6480, 0, 0, 0)
+
+
+def test_pointwise_and_regular_normalization():
+    x = relay.var("x", shape=(2, 4, 8, 7))
+    weight = relay.var("w", shape=(5, 4, 1, 1))
+    w = work(relay.nn.conv2d(x, weight))
+    assert w.attributes["variant"] == "pointwise"
+    assert w.gemm == Gemm(1, 112, 5, 4)
+    assert (
+        w.id
+        == work(relay.nn.conv2d(x, weight, channels=5, kernel_size=(1, 1), out_layout="NCHW")).id
+    )
+    assert w.id != work(relay.nn.conv2d(x, weight, strides=2)).id
+    other = relay.var("other", shape=(5, 4, 3, 3))
+    regular = work(relay.nn.conv2d(x, other, padding=(1, 1)))
+    assert regular.attributes["variant"] == "regular"
+    assert regular.gemm == Gemm(1, 112, 5, 36)
+    assert regular.id != work(relay.nn.conv2d(x, other, padding=(0, 2, 2, 0))).id
+    altered = work(relay.nn.conv2d(x, other, padding=(1, 1), out_layout="NHWC"))
+    assert altered.outputs[0].axes == tuple("NHWC") and altered.gemm == regular.gemm
+
+
+@pytest.mark.parametrize(
+    "layout,shape", [("OIHW", (6, 1, 3, 3)), ("HWOI", (3, 3, 3, 2)), ("HWIO", (3, 3, 1, 6))]
+)
+def test_depthwise_multiplier(layout, shape):
+    x = relay.var("x", shape=(1, 7, 9, 3))
+    weight = relay.var("w", shape=shape)
+    w = work(
+        relay.nn.conv2d(
+            x,
+            weight,
+            groups=3,
+            channels=6,
+            data_layout="NHWC",
+            kernel_layout=layout,
+            kernel_size=(3, 3),
+        )
+    )
+    assert w.op == "depthwise_conv2d" and w.gemm is None
+    assert w.attributes["channel_multiplier"] == 2 and w.attributes["groups"] == 3
+    assert w.reduction == {"KH": 3, "KW": 3}
+    assert w.arithmetic == Arithmetic(210, 1890, 0, 0, 0)
+
+
+def test_dynamic_batch():
+    x = relay.var("x", shape=(tvm.tir.Any(), 4, 7, 7))
+    weight = relay.var("w", shape=(8, 4, 3, 3))
+    w = work(relay.nn.conv2d(x, weight))
+    assert w.gemm == Gemm(1, None, 8, 36)
+    assert w.arithmetic == Arithmetic(None, None, 0, 0, 0)
+
+
+def test_pooling_reductions_and_padding():
+    x = relay.var("x", shape=(1, 3, 6, 7))
+    kwargs = {"pool_size": (2, 3), "strides": (2, 2), "padding": (0, 1), "ceil_mode": True}
+    maximum = work(relay.nn.max_pool2d(x, **kwargs))
+    avg = work(relay.nn.avg_pool2d(x, **kwargs))
+    assert maximum.op == "max_pool2d" and avg.op == "avg_pool2d"
+    assert maximum.gemm is None and avg.gemm is None
+    assert maximum.reduction == avg.reduction == {"KH": 2, "KW": 3}
+    assert maximum.arithmetic == Arithmetic(36, 0, 0, 180, 0)
+    assert avg.arithmetic == Arithmetic(36, 0, 180, 0, 36)
+    assert avg.attributes["ceil_mode"] is True and avg.attributes["count_include_pad"] is False
+    assert avg.id != work(relay.nn.avg_pool2d(x, **kwargs, count_include_pad=True)).id
+    global_avg = work(relay.nn.global_avg_pool2d(x))
+    assert global_avg.arithmetic == Arithmetic(3, 0, 123, 0, 3)
+
+
+def test_reshape_and_epilogues():
+    x = relay.var("x", shape=(2, 3, 4))
+    bias = relay.var("bias", shape=(3,))
+    flat = work(relay.reshape(x, (0, -1)))
+    assert flat.op == "reshape" and flat.attributes["newshape"] == (2, 12)
+    assert flat.id == work(relay.reshape(x, (2, 12))).id
+    assert flat.arithmetic == Arithmetic(24, 0, 0, 0, 0)
+    epilogue = work(relay.nn.bias_add(x, bias, axis=-2))
+    assert epilogue.attributes["axis"] == 1
+    assert epilogue.arithmetic == Arithmetic(24, 0, 24, 0, 0)
+    assert work(relay.nn.relu(x)).arithmetic == Arithmetic(24, 0, 0, 24, 0)
+    assert work(relay.clip(x, 0, 6)).attributes["a_max"] == 6.0
+    assert work(relay.transpose(x)).attributes["axes"] == (2, 1, 0)
+
+
+def test_blocked_layout_is_reported_conservatively():
+    x = relay.var("x", shape=(1, 2, 7, 7, 4))
+    report = describe(tvm.IRModule.from_expr(relay.nn.max_pool2d(x, (2, 2), layout="NCHW4c")))
+    w = next(iter(report.workloads.values()))
+    assert not w.supported and w.arithmetic.comparisons is None and report.warnings
