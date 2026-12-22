@@ -1088,6 +1088,9 @@ class RPCClientSession : public RPCSession, public DeviceAPI {
   }
 
   void CopyToRemote(void* local_from_bytes, DLTensor* remote_to, uint64_t nbytes) final {
+    // Preserve caller offsets when this session forwards an already chunked transfer.
+    DLTensor transfer = *remote_to;
+    const uint64_t base_offset = remote_to->byte_offset;
     RPCCode code = RPCCode::kCopyToRemote;
     uint64_t overhead = RemoteCopyCalculatePacketOverheadSize(remote_to, code, nbytes);
     uint64_t rpc_max_size = GetRPCMaxTransferSize();
@@ -1098,22 +1101,25 @@ class RPCClientSession : public RPCSession, public DeviceAPI {
     void* from_bytes;
 
     for (block_count = 0; block_count < num_blocks; block_count++) {
-      remote_to->byte_offset = block_count * block_size;
+      transfer.byte_offset = base_offset + block_count * block_size;
       from_bytes = reinterpret_cast<void*>(
           (reinterpret_cast<uint8_t*>(local_from_bytes) + block_count * block_size));
-      endpoint_->CopyToRemote(from_bytes, remote_to, block_size);
+      endpoint_->CopyToRemote(from_bytes, &transfer, block_size);
     }
 
     const uint64_t remainder_bytes = nbytes % block_size;
     if (remainder_bytes != 0) {
-      remote_to->byte_offset = block_count * block_size;
+      transfer.byte_offset = base_offset + block_count * block_size;
       from_bytes = reinterpret_cast<void*>(
           (reinterpret_cast<uint8_t*>(local_from_bytes) + block_count * block_size));
-      endpoint_->CopyToRemote(from_bytes, remote_to, remainder_bytes);
+      endpoint_->CopyToRemote(from_bytes, &transfer, remainder_bytes);
     }
   }
 
   void CopyFromRemote(DLTensor* remote_from, void* local_to_bytes, uint64_t nbytes) final {
+    // Preserve caller offsets when this session forwards an already chunked transfer.
+    DLTensor transfer = *remote_from;
+    const uint64_t base_offset = remote_from->byte_offset;
     RPCCode code = RPCCode::kCopyFromRemote;
     uint64_t overhead = RemoteCopyCalculatePacketOverheadSize(remote_from, code, nbytes);
     uint64_t rpc_max_size = GetRPCMaxTransferSize();
@@ -1124,18 +1130,18 @@ class RPCClientSession : public RPCSession, public DeviceAPI {
     void* to_bytes;
 
     for (block_count = 0; block_count < num_blocks; block_count++) {
-      remote_from->byte_offset = block_count * block_size;
+      transfer.byte_offset = base_offset + block_count * block_size;
       to_bytes = reinterpret_cast<void*>(
           (reinterpret_cast<uint8_t*>(local_to_bytes) + block_count * block_size));
-      endpoint_->CopyFromRemote(remote_from, to_bytes, block_size);
+      endpoint_->CopyFromRemote(&transfer, to_bytes, block_size);
     }
 
     const uint64_t remainder_bytes = nbytes % block_size;
     if (remainder_bytes != 0) {
-      remote_from->byte_offset = block_count * block_size;
+      transfer.byte_offset = base_offset + block_count * block_size;
       to_bytes = reinterpret_cast<void*>(
           (reinterpret_cast<uint8_t*>(local_to_bytes) + block_count * block_size));
-      endpoint_->CopyFromRemote(remote_from, to_bytes, remainder_bytes);
+      endpoint_->CopyFromRemote(&transfer, to_bytes, remainder_bytes);
     }
   }
 
