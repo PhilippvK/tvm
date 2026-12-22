@@ -18,6 +18,7 @@
 """Direct implementation of dense."""
 
 from tvm import te
+from tvm.target import Target
 from tvm.topi.utils import traverse_inline, get_const_tuple
 
 from .micro_kernel.gemm import (
@@ -78,9 +79,12 @@ def dense_dsp_schedule(cfg, outs):
 
         sched[dense].reorder(x_o, y_o, k_o, x_i, y_i, k_i)
 
-        gemm, uniq_id = intrin_gemm_MxKxN(M, K, N, data.dtype, output.dtype, stride_w=1)
-        sched[output].tensorize(x_i, gemm)
-        sched[output].pragma(x_o, "import_c", gemm_MxKxN_impl(M, K, N, uniq_id))
+        # Reuse the loop schedule on non-Arm targets without importing ACLE.
+        target = Target.current(allow_none=True)
+        if target is None or "portable_mprofile" not in target.keys:
+            gemm, uniq_id = intrin_gemm_MxKxN(M, K, N, data.dtype, output.dtype, stride_w=1)
+            sched[output].tensorize(x_i, gemm)
+            sched[output].pragma(x_o, "import_c", gemm_MxKxN_impl(M, K, N, uniq_id))
 
     traverse_inline(sched, outs[-1].op, _callback)
     return sched

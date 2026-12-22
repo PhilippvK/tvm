@@ -105,6 +105,42 @@ def _is_simd_aligned(dtype, dimensions, padding=None):
     )
 
 
+# Opt in to the M-profile compute and loop order independently of LLVM's
+# target CPU. Leave other operators on the target's normal dispatch path.
+@conv2d_strategy.register("portable_mprofile")
+def conv2d_strategy_portable_mprofile(attrs, inputs, out_type, target):
+    """Use the portable M-profile template for regular NHWC:HWOI convolution."""
+    if (
+        attrs.data_layout != "NHWC"
+        or attrs.kernel_layout != "HWOI"
+        or attrs.groups != 1
+        or tuple(attrs.get_int_tuple("dilation")) != (1, 1)
+        or inputs[0].dtype not in ("int8", "int16")
+    ):
+        raise ValueError("portable_mprofile requires regular INT8/16 NHWC:HWOI convolution")
+    strategy = _op.OpStrategy()
+    strategy.add_implementation(
+        wrap_compute_conv2d(topi.arm_cpu.conv2d_nhwc_dsp),
+        wrap_topi_schedule(topi.arm_cpu.schedule_conv2d_nhwc_dsp),
+        name="conv2d_nhwc_dsp.portable_mprofile",
+    )
+    return strategy
+
+
+@dense_strategy.register("portable_mprofile")
+def dense_strategy_portable_mprofile(attrs, inputs, out_type, target):
+    """Keep the M-profile dense loop order without an Arm microkernel."""
+    if inputs[0].dtype not in ("int8", "int16"):
+        raise ValueError("portable_mprofile requires INT8/16 dense inputs")
+    strategy = _op.OpStrategy()
+    strategy.add_implementation(
+        wrap_compute_dense(topi.arm_cpu.dense_dsp),
+        wrap_topi_schedule(topi.arm_cpu.schedule_dense_dsp),
+        name="dense_dsp.portable_mprofile",
+    )
+    return strategy
+
+
 @conv2d_strategy.register("arm_cpu")
 def conv2d_strategy_arm_cpu(attrs, inputs, out_type, target):
     """conv2d arm cpu strategy"""

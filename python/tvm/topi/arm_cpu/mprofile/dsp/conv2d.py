@@ -20,6 +20,7 @@
 from tvm import autotvm
 from tvm.autotvm.task import deserialize_args
 from tvm import te
+from tvm.target import Target
 from tvm.topi.utils import simplify, traverse_inline
 from tvm.topi.nn.pad import pad
 from tvm.topi.nn.utils import get_pad_tuple
@@ -179,9 +180,12 @@ def conv2d_nhwc_dsp_schedule(cfg, outs):
 
         cfg["reorder_0_simd"].apply(sched, conv, [n, oh, owo, owi, coo, coi, kh, kw, cio, cii])
 
-        gemm, uniq_id = intrin_gemm_MxKxN(M, K, N, data_vec.dtype, output.dtype, stride_w)
-        sched[output].tensorize(owi, gemm)
-        sched[output].pragma(n, "import_c", gemm_MxKxN_impl(M, K, N, uniq_id))
+        # Reuse the loop schedule on non-Arm targets without importing ACLE.
+        target = Target.current(allow_none=True)
+        if target is None or "portable_mprofile" not in target.keys:
+            gemm, uniq_id = intrin_gemm_MxKxN(M, K, N, data_vec.dtype, output.dtype, stride_w)
+            sched[output].tensorize(owi, gemm)
+            sched[output].pragma(n, "import_c", gemm_MxKxN_impl(M, K, N, uniq_id))
 
         # this is the scope to attach global config inside this kernel
         kernel_scope = n
