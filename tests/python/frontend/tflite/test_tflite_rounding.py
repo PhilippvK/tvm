@@ -372,3 +372,27 @@ def test_workload_tflite_cli_and_callbacks(tmp_path, capsys):
     actual = flex.run(package, device="cpu", inputs=inputs).outputs["output_0"]
     np.testing.assert_array_equal(actual, [[-128, -2, 2, 127]])
     assert callbacks == [report]
+
+
+@tvm.testing.requires_llvm
+def test_workload_global_average(tmp_path):
+    """The rounding fix expands global pooling into several separate Relay calls."""
+    from tvm.driver import flex
+
+    path = tmp_path / "pool.tflite"
+    data = np.array([[[[-2, 1, 0], [0, 0, 1]], [[0, 0, 1], [0, 1, 2]]]], "int8")
+    path.write_bytes(pool_model(data.shape, (2, 2)))
+    ordinary = flex.describe(flex.load(str(path)))
+    assert not ordinary.warnings and not ordinary.tflite_double_rounding
+    assert "nn.avg_pool2d" in [c.operator for c in ordinary.occurrences]
+    model = flex.load(str(path), tflite_double_rounding=True)
+    report = flex.describe(model)
+    assert report.tflite_double_rounding and not report.warnings
+    assert [c.operator for c in report.occurrences] == [
+        "cast", "sum", "greater_equal", "add", "subtract", "where", "divide", "cast"
+    ]
+    total, ge = [report.workloads[c.workload_id] for c in report.occurrences[1:3]]
+    assert total.reduction == {"D1": 2, "D2": 2}
+    assert total.arithmetic.adds == 9 and ge.arithmetic.comparisons == 3
+    result = compile_run(tmp_path, model, {"x": data}, True)
+    np.testing.assert_array_equal(result, [[[[-1, 1, 1]]]])

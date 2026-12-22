@@ -164,3 +164,18 @@ def test_blocked_layout_is_reported_conservatively():
     report = describe(tvm.IRModule.from_expr(relay.nn.max_pool2d(x, (2, 2), layout="NCHW4c")))
     w = next(iter(report.workloads.values()))
     assert not w.supported and w.arithmetic.comparisons is None and report.warnings
+
+
+def test_reduction_axes_and_conditional():
+    x = relay.var("x", shape=(2, 3, 4))
+    a = work(relay.sum(x, axis=(0, -1), keepdims=True))
+    b = work(relay.sum(x, axis=(1,), keepdims=True, exclude=True))
+    assert a.id == b.id and a.reduction == {"D0": 2, "D2": 4}
+    assert a.arithmetic == Arithmetic(3, 0, 21, 0, 0)
+    mean = work(relay.mean(x))
+    assert mean.arithmetic == Arithmetic(1, 0, 23, 0, 1)
+    dyn = relay.var("x", shape=(1, tvm.tir.Any(), 3))
+    assert work(relay.sum(dyn, axis=1)).arithmetic == Arithmetic(3, 0, None, 0, 0)
+    sign = relay.greater_equal(x, relay.const(0.0))
+    assert work(sign).arithmetic.comparisons == 24
+    assert work(relay.where(sign, x, x)).arithmetic == Arithmetic(24, 0, 0, 0, 0)

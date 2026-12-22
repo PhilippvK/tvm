@@ -163,6 +163,29 @@ def _transform(name, attrs, x, out, count):
     return Workload(name.removeprefix("nn."), (x,), (out,), Arithmetic(count, 0, 0, 0, 0), attrs)
 
 
+def _reduction(name, attrs, x, out, count):
+    rank = len(x.shape)
+    axes = attrs["axis"]
+    selected = set(range(rank)) if axes is None else {a % rank for a in axes}
+    if attrs.get("exclude", False):
+        selected = set(range(rank)) - selected
+    labels = tuple(f"D{i}" for i in range(rank))
+    axes = tuple(sorted(selected))
+    domain = {labels[i]: x.shape[i] for i in axes}
+    size = _product(tuple(domain.values()))
+    steps = _product((count, max(0, size - 1) if size is not None else None))
+    keep = bool(attrs["keepdims"])
+    result = labels if keep else tuple(label for i, label in enumerate(labels) if i not in selected)
+    return Workload(
+        name,
+        (_axes(x, labels),),
+        (_axes(out, result),),
+        Arithmetic(count, 0, steps, 0, count if name == "mean" else 0),
+        {"axis": axes, "keepdims": keep},
+        domain,
+    )
+
+
 def operation(name, attrs, inputs, outputs):
     """Describe one Relay call. Keep unknown operators and their ports visible."""
     out = outputs[0]
@@ -202,13 +225,18 @@ def operation(name, attrs, inputs, outputs):
             Arithmetic(count, 0, 0, comparisons, 0),
             attrs,
         )
-    if name in ("add", "subtract", "multiply", "divide"):
+    if name in ("sum", "mean"):
+        return _reduction(name, attrs, inputs[0], out, count)
+    if name == "where":
+        return Workload(name, inputs, outputs, Arithmetic(count, 0, 0, 0, 0))
+    compares = ("equal", "not_equal", "less", "less_equal", "greater", "greater_equal")
+    if name in ("add", "subtract", "multiply", "divide", *compares):
         broadcast = tuple(_broadcast(t, out) for t in inputs[:2])
         counts = Arithmetic(
             count,
             0,
             count if name in ("add", "subtract") else 0,
-            0,
+            count if name in compares else 0,
             count if name == "divide" else 0,
             count if name == "multiply" else 0,
         )
