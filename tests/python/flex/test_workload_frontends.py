@@ -96,7 +96,8 @@ def run(model, inputs, tmp_path, target="llvm"):
 
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("kind", ["fp32", "qoperator", "qdq"])
-def test_add_frontend_equivalence(tmp_path, kind):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_add_frontend_equivalence(tmp_path, kind, target):
     model = add_model(tmp_path, kind)
     report = describe(model.mod, model.params, source_format="onnx")
     assert Report.from_json(report.to_json()) == report
@@ -108,11 +109,12 @@ def test_add_frontend_equivalence(tmp_path, kind):
     a = np.array([[-127, -5, 2, 127]], dtype)
     b = np.array([[-16, 4, 0, 9]], dtype)
     expected = a + b if kind == "fp32" else np.clip(a.astype("int32") + b, -128, 127).astype("int8")
-    np.testing.assert_array_equal(run(model, {"x": a, "z": b}, tmp_path), expected)
+    np.testing.assert_array_equal(run(model, {"x": a, "z": b}, tmp_path, target), expected)
 
 
 @tvm.testing.requires_llvm
-def test_per_channel_qlinearconv(tmp_path):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_per_channel_qlinearconv(tmp_path, target):
     make = helper.make_tensor_value_info
     dtype = onnx.TensorProto.INT8
     data = np.arange(-4, 4, dtype="int8").reshape(1, 2, 2, 2)
@@ -139,7 +141,7 @@ def test_per_channel_qlinearconv(tmp_path):
     assert layer.weight.analysis.elements == weights.size
     expected = np.einsum("nich,oi->noch", data.astype("int32"), weights[:, :, 0, 0])
     expected *= np.array([1, 2, 4], dtype="int32")[None, :, None, None]
-    np.testing.assert_array_equal(run(model, {"x": data}, tmp_path), expected.astype("int8"))
+    np.testing.assert_array_equal(run(model, {"x": data}, tmp_path, target), expected.astype("int8"))
 
 
 def test_onnx_public_dtype_api(monkeypatch):
@@ -174,7 +176,8 @@ def test_onnx_cli_and_loaded_model_metadata(tmp_path, capsys):
 
 
 @tvm.testing.requires_llvm
-def test_distinct_onnx_rounding_boundaries(tmp_path):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_distinct_onnx_rounding_boundaries(tmp_path, target):
     """Keep the inherited per-operand rounding boundary visible."""
     x = np.array([[2, -2, 6, -6]], "int8")
     inputs = {"x": x, "z": x}
@@ -184,8 +187,8 @@ def test_distinct_onnx_rounding_boundaries(tmp_path):
     exact = (x.astype("int32") // 2).astype("int8")
     separately_rounded = (2 * ((x.astype("int32") + 2) // 4)).astype("int8")
     assert not np.array_equal(exact, separately_rounded)
-    np.testing.assert_array_equal(run(qdq, inputs, tmp_path), exact)
-    np.testing.assert_array_equal(run(qoperator, inputs, tmp_path), separately_rounded)
+    np.testing.assert_array_equal(run(qdq, inputs, tmp_path, target), exact)
+    np.testing.assert_array_equal(run(qoperator, inputs, tmp_path, target), separately_rounded)
     direct_report = flex.describe(qoperator)
     qdq_report = flex.describe(qdq)
     assert direct_report.workloads.keys().isdisjoint(qdq_report.workloads)

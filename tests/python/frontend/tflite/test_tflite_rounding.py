@@ -160,7 +160,8 @@ def q31(values, multiplier):
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("scales", [(0.125, 0.25, 0.5), (0.117, 0.059, 0.031)])
 @pytest.mark.parametrize("relu", [False, True])
-def test_int8_residual(tmp_path, scales, relu):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_int8_residual(tmp_path, scales, relu, target):
     lhs = np.arange(-128, 128, dtype="int8").reshape(16, 16)
     rhs = np.arange(-120, 120, 15, dtype="int8")[None, :]
     a, b, out = map(float, np.array(scales, dtype="float32"))
@@ -177,7 +178,7 @@ def test_int8_residual(tmp_path, scales, relu):
     model = tvmc.load(str(path), tflite_double_rounding=True)
     assert "qnn.add" not in str(model.mod)
     assert str(model.mod).count("qnn.requantize") == 3
-    actual = compile_run(tmp_path, model, {"x": lhs, "z": rhs}, True)
+    actual = compile_run(tmp_path, model, {"x": lhs, "z": rhs}, True, target)
     scale = 2 * max(a, b)
     left = q31((lhs.astype("int64") + 7) << 20, a / scale)
     right = q31((rhs.astype("int64") - 13) << 20, b / scale)
@@ -243,7 +244,8 @@ def pool_model(shape, size, dtype="INT8", padding="VALID", relu=False):
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("height, width", [(1, 2), (1, 3), (2, 2), (1, 5)])
 @pytest.mark.parametrize("relu", [False, True])
-def test_int8_global_average(tmp_path, height, width, relu):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_int8_global_average(tmp_path, height, width, relu, target):
     size = height * width
     data = np.zeros((2, height, width, 8), dtype="int8")
     # Include both signs of ties, values next to ties, saturation boundaries and zero.
@@ -254,7 +256,7 @@ def test_int8_global_average(tmp_path, height, width, relu):
     model = tvmc.load(str(path), tflite_double_rounding=True)
     total = data.astype("int64").sum(axis=(1, 2), keepdims=True)
     expected = np.sign(total) * ((np.abs(total) + size // 2) // size)
-    actual = compile_run(tmp_path, model, {"x": data}, True)
+    actual = compile_run(tmp_path, model, {"x": data}, True, target)
     np.testing.assert_array_equal(actual, expected.clip(-3 if relu else -128, 127).astype("int8"))
     assert "nn.avg_pool2d" in str(tvmc.load(str(path)).mod)
 
@@ -290,7 +292,8 @@ def test_large_global_average_widens_before_sum(tmp_path):
 
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("dtype", ["FLOAT32", "INT8"])
-def test_workload_add(tmp_path, dtype):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_workload_add(tmp_path, dtype, target):
     from tvm.flex.workload import describe
 
     quantized = dtype == "INT8"
@@ -310,7 +313,7 @@ def test_workload_add(tmp_path, dtype):
     a = np.array([[-127, -5, 2, 127]], dtype.lower())
     b = np.array([[-16, 4, 0, 9]], dtype.lower())
     expected = (a.astype("int32") + b).clip(-128, 127).astype("int8") if quantized else a + b
-    actual = compile_run(tmp_path, model, {"x": a, "z": b}, False)
+    actual = compile_run(tmp_path, model, {"x": a, "z": b}, False, target)
     np.testing.assert_array_equal(actual, expected)
     if quantized:
         enabled = tvmc.load(str(path), tflite_double_rounding=True)
@@ -322,7 +325,8 @@ def test_workload_add(tmp_path, dtype):
 
 
 @tvm.testing.requires_llvm
-def test_workload_int8_fully_connected(tmp_path):
+@pytest.mark.parametrize("target", ["llvm", "llvm -device=flex_cpu"])
+def test_workload_int8_fully_connected(tmp_path, target):
     from tvm.flex.workload import describe
 
     data = np.array([[1, 2, -3], [-4, 1, 0]], "int8")
@@ -343,7 +347,7 @@ def test_workload_int8_fully_connected(tmp_path):
     assert report.workloads[dense.workload_id].accumulator.dtype == "int32"
     assert dense.weight.analysis.raw_bytes == weights.nbytes
     assert report.tflite_double_rounding and not report.warnings
-    actual = compile_run(tmp_path, model, {"x": data}, True)
+    actual = compile_run(tmp_path, model, {"x": data}, True, target)
     np.testing.assert_array_equal(actual, (data.astype("int32") @ weights.T).astype("int8"))
 
 
