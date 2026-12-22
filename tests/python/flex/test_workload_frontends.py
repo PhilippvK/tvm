@@ -139,3 +139,18 @@ def test_per_channel_qlinearconv(tmp_path):
     expected = np.einsum("nich,oi->noch", data.astype("int32"), weights[:, :, 0, 0])
     expected *= np.array([1, 2, 4], dtype="int32")[None, :, None, None]
     np.testing.assert_array_equal(run(model, {"x": data}, tmp_path), expected.astype("int8"))
+
+
+def test_onnx_public_dtype_api(monkeypatch):
+    # Some ONNX packages no longer install the legacy onnx.mapping module.
+    import sys
+    from tvm.relay.frontend.onnx import Cast, get_type
+
+    if not hasattr(onnx.helper, "tensor_dtype_to_np_dtype"):
+        pytest.skip("Legacy ONNX dtype mapping")
+    monkeypatch.setitem(sys.modules, "onnx.mapping", None)
+    assert get_type(onnx.TensorProto.BFLOAT16) == "bfloat16"
+    assert get_type(onnx.TensorProto.INT8) == "int8"
+    x = relay.var("x", shape=(1, 3))
+    cast = Cast._impl_v6([x], {"to": onnx.TensorProto.INT32}, {})
+    assert cast.attrs.dtype == "int32"

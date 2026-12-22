@@ -105,20 +105,18 @@ def get_type(elem_type):
         return elem_type
 
     try:
-        from onnx.mapping import TENSOR_TYPE_TO_NP_TYPE
+        from onnx import TensorProto, helper
     except ImportError as e:
         raise ImportError(f"Unable to import onnx which is required {e}")
 
-    try:
-        from onnx import TensorProto
-    except ImportError as e:
-        raise ImportError(f"Unable to import TensorProto from onnx {e}")
-
-    # Onnx mapping converts bfloat16 to float16 because
-    # numpy does not have a bfloat16 data type. However,
-    # tvm has one, so we force the return type to be bfloat16
     if elem_type == int(TensorProto.BFLOAT16):
         return "bfloat16"
+    if hasattr(helper, "tensor_dtype_to_np_dtype"):
+        return str(helper.tensor_dtype_to_np_dtype(elem_type))
+
+    # Older ONNX releases predate the public helper.
+    from onnx.mapping import TENSOR_TYPE_TO_NP_TYPE
+
     return str(TENSOR_TYPE_TO_NP_TYPE[elem_type])
 
 
@@ -2521,23 +2519,7 @@ class Cast(OnnxOpConverter):
 
     @classmethod
     def _impl_v6(cls, inputs, attr, params):
-        try:
-            from onnx import TensorProto
-        except ImportError as e:
-            raise ImportError(f"Unable to import TensorProto from onnx {e}")
-
-        # If onnx mapping is used, bfloat16 gets converted to float16
-        # which is not the desired behavior
-        if attr["to"] == int(TensorProto.BFLOAT16):
-            attr["to"] = "bfloat16"
-        else:
-            try:
-                from onnx.mapping import TENSOR_TYPE_TO_NP_TYPE
-
-                attr["to"] = str(TENSOR_TYPE_TO_NP_TYPE[attr["to"]])
-            except ImportError as e:
-                raise ImportError(f"Unable to import onnx.mapping which is required {e}")
-
+        attr["to"] = get_type(attr["to"])
         return AttrCvt(op_name="cast", transforms={"to": "dtype"})(inputs, attr)
 
 
