@@ -34,3 +34,4 @@ from .model import (
 )
 from .profiles import load_profile, profile_names
 from .binding import Resolution, resolve
+from .legality import Assessment, Layer, Recode, assess, exact_recode
