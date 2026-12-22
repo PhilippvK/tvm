@@ -485,6 +485,13 @@ def helper_align_up(value, aligner):
 ########################
 
 
+@qnn_conv2d_legalize.register("flex_cpu")
+@qnn_dense_legalize.register("flex_cpu")
+def _keep_flex_qnn(attrs, inputs, types):
+    """Leave scalar QNN to canonicalization unless a verified kernel requires a rewrite."""
+    return None
+
+
 @qnn_conv2d_legalize.register("arm_cpu")
 def _qnn_conv2d_legalize_arm_cpu(attrs, inputs, types):
     target = tvm.target.Target.current(allow_none=False)
