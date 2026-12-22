@@ -154,3 +154,19 @@ def test_onnx_public_dtype_api(monkeypatch):
     x = relay.var("x", shape=(1, 3))
     cast = Cast._impl_v6([x], {"to": onnx.TensorProto.INT32}, {})
     assert cast.attrs.dtype == "int32"
+
+
+def test_onnx_cli_and_loaded_model_metadata(tmp_path, capsys):
+    from tvm.driver.flex.main import main
+
+    model = add_model(tmp_path, "qdq")
+    report = flex.describe(model)
+    assert report.source_format == "onnx"
+    path = str(tmp_path / "model.onnx")
+    args = ["workload", "show", path, "--input-shapes", "x:[1,4] z:[1,4]", "--json"]
+    assert main(args) == 0
+    assert Report.from_json(capsys.readouterr().out) == report
+    (tmp_path / "model.onnx").write_bytes(b"malformed")
+    assert main(args) == 4
+    captured = capsys.readouterr()
+    assert captured.err and not captured.out and "Traceback" not in captured.err

@@ -345,3 +345,30 @@ def test_workload_int8_fully_connected(tmp_path):
     assert report.tflite_double_rounding and not report.warnings
     actual = compile_run(tmp_path, model, {"x": data}, True)
     np.testing.assert_array_equal(actual, (data.astype("int32") @ weights.T).astype("int8"))
+
+
+def test_workload_tflite_cli_and_callbacks(tmp_path, capsys):
+    from tvm.driver import flex
+    from tvm.driver.flex.main import main
+    from tvm.flex.workload import Report
+
+    path = tmp_path / "policy.tflite"
+    tensors = [(name, (1, 4), 0.25, 0) for name in ("x", "z", "y")]
+    path.write_bytes(model_bytes("ADD", tensors, [0, 1], ("AddOptions", {})))
+    args = ["workload", "show", str(path), "--tflite-double-rounding", "--json"]
+    assert main(args) == 0
+    report = Report.from_json(capsys.readouterr().out)
+    model = flex.load(str(path), tflite_double_rounding=True)
+    assert report.source_format == "tflite" and report.tflite_double_rounding
+    assert report == flex.describe(model)
+    callbacks = []
+    package = flex.compile(
+        model,
+        target="llvm",
+        workload_callback=callbacks.append,
+        package_path=str(tmp_path / "add.tar"),
+    )
+    inputs = {n: np.array([[-127, -1, 1, 127]], dtype="int8") for n in ("x", "z")}
+    actual = flex.run(package, device="cpu", inputs=inputs).outputs["output_0"]
+    np.testing.assert_array_equal(actual, [[-128, -2, 2, 127]])
+    assert callbacks == [report]
