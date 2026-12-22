@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import argparse
 import platform
 import pytest
 import os
@@ -21,7 +22,6 @@ import os
 from unittest import mock
 
 from os import path
-from pathlib import Path
 
 import tvm
 import tvm.testing
@@ -173,18 +173,25 @@ def test_tune_tasks__invalid_tuner(onnx_mnist, tmpdir_factory):
 @mock.patch("tvm.driver.tvmc.autotuner.auto_scheduler.HardwareParams", return_value=None)
 @mock.patch("tvm.driver.tvmc.autotuner.tune_model", return_value=None)
 @mock.patch("tvm.driver.tvmc.frontends.load_model", return_value=None)
-def test_tune_rpc_tracker_parsing(mock_load_model, mock_tune_model, mock_auto_scheduler):
-    cli_args = mock.MagicMock()
-    cli_args.rpc_tracker = "10.0.0.1:9999"
-    # FILE is not used but it's set to a valid value here to avoid it being set
-    # by mock to a MagicMock class, which won't pass the checks for valid FILE.
-    fake_input_file = "./fake_input_file.tflite"
-    Path(fake_input_file).touch()
-    cli_args.FILE = fake_input_file
-
+def test_tune_rpc_tracker_parsing(mock_load_model, mock_tune_model, mock_auto_scheduler, tmp_path):
+    parser = argparse.ArgumentParser()
+    tvmc.autotuner.add_tune_args(parser)
+    model = tmp_path / "input.tflite"
+    model.touch()
+    cli_args = parser.parse_args(
+        [
+            "--rpc-tracker",
+            "10.0.0.1:9999",
+            "--rpc-key",
+            "test-device",
+            "--target",
+            "llvm",
+            "-o",
+            str(tmp_path / "records"),
+            str(model),
+        ]
+    )
     tvmc.autotuner.drive_tune(cli_args)
-
-    os.remove(fake_input_file)
 
     mock_tune_model.assert_called_once()
 
