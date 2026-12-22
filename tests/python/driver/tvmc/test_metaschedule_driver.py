@@ -43,10 +43,12 @@ def model():
 
 @pytest.mark.parametrize("with_db", [False, True])
 def test_compile_equality(monkeypatch, with_db):
+    from tvm.meta_schedule.database import db_utils
+
     database = ms.database.MemoryDatabase()
     load = Mock(return_value=database)
     memory = Mock(return_value=database)
-    monkeypatch.setattr(compiler, "load_ms_db_wrapper", load)
+    monkeypatch.setattr(db_utils, "load_ms_db_wrapper", load)
     monkeypatch.setattr(ms.database, "MemoryDatabase", memory)
 
     def build(*args, **kwargs):

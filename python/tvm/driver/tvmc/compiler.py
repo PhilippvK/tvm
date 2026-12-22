@@ -73,7 +73,6 @@ from tvm.relay.backend import Executor, Runtime
 from tvm.relay.analysis.operations_distribution import analyze_operations_distribution
 from tvm.relay.transform.suffixes import tag_suffixes
 from tvm import meta_schedule as ms
-from tvm.meta_schedule.database.db_utils import load_ms_db_wrapper
 
 from . import composite_target, frontends, TVMCException
 from .model import TVMCModel, TVMCPackage
@@ -558,6 +557,9 @@ def compile_model(
     if ms_db is None or (isinstance(ms_db, str) and not ms_db):
         ms_db = ms.database.MemoryDatabase(module_equality=metascheduler_module_equality)
     else:
+        # Loading the legacy replay helpers registers architecture-specific tensor intrinsics.
+        from tvm.meta_schedule.database.db_utils import load_ms_db_wrapper
+
         config.setdefault("relay.backend.use_meta_schedule", True)
         config["relay.backend.use_meta_schedule_dispatch"] = metascheduler_dispatch
         ms_db = load_ms_db_wrapper(ms_db, module_equality=metascheduler_module_equality)
