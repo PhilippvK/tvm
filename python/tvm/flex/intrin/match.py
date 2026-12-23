@@ -1,0 +1,252 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Deterministic matching over profile and workload data, without TVM registry side effects."""
+
+from dataclasses import dataclass, replace
+from typing import Optional, Tuple
+
+from .schema import Layout, Record
+
+
+@dataclass(frozen=True)
+class Rejection(Record):
+    code: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Candidate(Record):
+    family: str
+    kernel_id: Optional[str]
+    kernel_digest: Optional[str]
+    reasons: Tuple[Rejection, ...]
+    shifts: Tuple[int, ...] = ()
+    packed_bytes: int = 0
+
+
+def implementation_checks(entry):
+    """Distinguish expressible descriptors from the exact contracts of compiled providers."""
+    op = entry.instruction.op
+    provider = entry.implementation.provider
+    if entry.instruction.layout != Layout():
+        yield Rejection("layout", "provider requires contiguous MK, NK and MN tiles with no tails")
+    if op.reduction != "update":
+        yield Rejection("reduction", "the reference schedules initialize separately")
+    templates = {
+        "dot_i8_v1": ("dot", 1, op.k == 4, "int8", "value", None),
+        "multi_i8_v1": ("multi_dot", op.n, 2 <= op.n <= 16 and op.k <= 64, "int8", "pointer", None),
+        "dot_f32_v1": ("dot", 1, op.k <= 64, "float32", "value", None),
+        "arm_smlad_v1": ("dot", 1, op.k == 2, "int8", "value", "int16"),
+    }
+    kind, n, k_ok, dtype, passing, lane = templates[provider]
+    if (
+        op.m != 1
+        or op.n != n
+        or op.kind != kind
+        or not k_ok
+        or op.lhs != dtype
+        or op.rhs != dtype
+        or entry.abi.passing != passing
+        or entry.instruction.lane_dtype != lane
+    ):
+        yield Rejection("implementation", f"unsupported tile or ABI for {provider}")
+    options = entry.options
+    if provider in ("dot_i8_v1", "arm_smlad_v1") and any(
+        (options.unroll, options.vectorize, options.interleave)
+    ):
+        yield Rejection("options", "fixed unrolled code has no loop for hints")
+    if provider == "arm_smlad_v1" and "packed_dotp" not in entry.requirements.extensions:
+        yield Rejection("extension", "SMLAD requires an explicit packed_dotp extension")
+
+
+def target_checks(entry, resolution):
+    """Filter before considering a layer. Unknown resource availability is insufficient."""
+    yield from implementation_checks(entry)
+    req = entry.requirements
+    core = resolution.profile.core
+    isa = core.isa
+    if resolution.kind not in req.kinds:
+        yield Rejection("backend", str(resolution.kind))
+    if resolution.runtime.mode not in req.runtimes:
+        yield Rejection("runtime", resolution.runtime.mode)
+    for name in req.extensions:
+        if name not in isa.extensions:
+            yield Rejection("extension", name)
+    if entry.implementation.provider == "arm_smlad_v1" and (
+        resolution.options.get("mcpu") not in ("cortex-m4", "cortex-m7")
+        or not str(resolution.options.get("mtriple", "")).startswith("thumbv7em-")
+    ):
+        yield Rejection(
+            "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
+        )
+    if entry.family not in resolution.requested:
+        yield Rejection("request", entry.family)
+    family = next((f for f in resolution.profile.families if f.name == entry.family), None)
+    if family is None:
+        yield Rejection("family", "family absent from profile")
+    elif core.groups or family.group != "all":
+        yield Rejection("affinity", "no verified pinning adapter is attached to this lowering")
+    needed = {entry.abi.lhs, entry.abi.rhs, entry.abi.accumulator}
+    if entry.instruction.lane_dtype:
+        needed.add(entry.instruction.lane_dtype)
+    if not needed.issubset(isa.scalar_dtypes):
+        yield Rejection("dtype", f"unavailable storage or lane types {sorted(needed)}")
+    if req.scope != "global":
+        yield Rejection("memory", "reference tile buffers use global memory")
+    if req.workspace:
+        yield Rejection("workspace", "no external scratch allocation in the reference schedule")
+    natural = 4 if entry.abi.lhs == "float32" else 1
+    if req.alignment > natural:
+        yield Rejection("alignment", f"only natural {natural}-byte alignment is guaranteed")
+
+
+def entries_for(resolution, family):
+    """Use only the frozen catalog. Legacy targets have no implementation snapshot."""
+    profile = resolution.profile
+    if profile.version == 1:
+        return ()
+    found = profile.catalog.find(family=family)
+    return tuple(sorted(found, key=lambda k: (-k.priority, k.id)))
+
+
+def inventory(resolution):
+    """Report statically available families without inferring workload compatibility."""
+    enabled = []
+    unavailable = {}
+    for family in resolution.requested:
+        entries = entries_for(resolution, family)
+        errors = [tuple(target_checks(e, resolution)) for e in entries]
+        if any(not reasons for reasons in errors):
+            enabled.append(family)
+        elif not entries:
+            unavailable[family] = "no registered kernel implementation"
+        else:
+            unavailable[family] = ", ".join(dict.fromkeys(r.code for rs in errors for r in rs))
+    return replace(resolution, enabled=tuple(enabled), unavailable=unavailable)
+
+
+def _geometry(work):
+    if work.op == "dense":
+        if len(work.inputs[0].shape) != 2:
+            return Rejection("shape", "reference dense expects rank two")
+    elif work.op == "conv2d":
+        attrs = work.attributes
+        if not (
+            attrs.get("variant") == "pointwise"
+            and attrs["data_layout"] == attrs["out_layout"] == "NHWC"
+            and attrs["kernel_layout"] == "HWIO"
+            and attrs["strides"] == attrs["dilation"] == (1, 1)
+            and not any(attrs["padding"])
+        ):
+            return Rejection(
+                "layout", "pointwise needs NHWC/HWIO, unit stride and dilation, no padding"
+            )
+    else:
+        return Rejection("operation", work.op)
+    return None
+
+
+def _match(entry, resolution, work, occurrence, layer):
+    from ..target.legality import exact_recode
+
+    reasons = list(target_checks(entry, resolution))
+    reason = _geometry(work)
+    if reason is not None:
+        reasons.append(reason)
+    for text in layer.scalar_errors:
+        reasons.append(Rejection("scalar", text))
+    for text in layer.rewrite_blockers:
+        reasons.append(Rejection("accumulator" if "accumulator" in text else "workload", text))
+    op = entry.instruction.op
+    product = work.gemm
+    packed = 0
+    shifts = [0, 0]
+    if product:
+        if (
+            product.groups != 1
+            or not product.m
+            or not product.n
+            or not product.k
+            or product.m % op.m
+            or product.n % op.n
+            or product.k % op.k
+        ):
+            reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
+        if work.outputs[0].dtype != op.accumulator:
+            reasons.append(Rejection("dtype", f"requires {op.accumulator} accumulation"))
+        for index, dest in enumerate((op.lhs, op.rhs)):
+            if not work.quantization:
+                if work.inputs[index].dtype != dest:
+                    reasons.append(Rejection("dtype", f"input {index} requires {dest}"))
+                continue
+            q = work.quantization[index]
+            try:
+                proof = exact_recode(q, dest)
+            except ValueError as err:
+                reasons.append(Rejection("dtype", str(err)))
+                continue
+            if any(proof.destination.zero_point):
+                reasons.append(
+                    Rejection("zero_point", f"input {index} requires nonzero compensation")
+                )
+            shifts[index] = proof.delta
+        if any(shifts) and "int16" not in resolution.profile.core.isa.scalar_dtypes:
+            reasons.append(Rejection("dtype", "signedness conversion requires a widened temporary"))
+        if op.n > 1 or work.op == "conv2d" or shifts[1]:
+            if occurrence.weight is None:
+                reasons.append(
+                    Rejection("packing", "offline weight transformation needs a constant")
+                )
+            else:
+                packed = occurrence.weight.analysis.raw_bytes
+    elif reason is None:
+        reasons.append(Rejection("shape", "missing contraction geometry"))
+    return Candidate(entry.family, entry.id, entry.digest, tuple(reasons), tuple(shifts), packed)
+
+
+def select(resolution, work, occurrence, layer):
+    """Choose one unambiguous entry by requested family order and descending priority."""
+    candidates = []
+    valid = {}
+    for family in resolution.requested:
+        entries = entries_for(resolution, family)
+        if not entries:
+            candidates.append(
+                Candidate(
+                    family, None, None, (Rejection("unavailable", resolution.unavailable[family]),)
+                )
+            )
+        for entry in entries:
+            match = _match(entry, resolution, work, occurrence, layer)
+            candidates.append(match)
+            if not match.reasons:
+                valid.setdefault(family, []).append(entry)
+    selected = None
+    if valid:
+        first = next(iter(valid.values()))
+        best = [entry.id for entry in first if entry.priority == first[0].priority]
+        if len(best) == 1:
+            selected = best[0]
+        else:
+            tie = Rejection("ambiguous", "equal priority matches " + ", ".join(best))
+            candidates = [
+                replace(c, reasons=(tie,)) if c.kernel_id in best else c for c in candidates
+            ]
+    return replace(
+        layer, candidates=tuple(candidates), selected=selected, eligible_families=tuple(valid)
+    )

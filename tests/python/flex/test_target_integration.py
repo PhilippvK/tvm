@@ -167,7 +167,7 @@ def _modules(lib):
     "spec,arch,elf_class,machine",
     [
         ("spacemit_k1 -intrinsics=ime1,rvv", "riscv64", 2, 243),
-        ("cortex_m4 -intrinsics=packed_dotp", "thumb", 1, 40),
+        ("cortex_m4", "thumb", 1, 40),
         ("esp32_p4 -intrinsics=pie", "riscv32", 1, 243),
         ("cv32e40p_verilator -intrinsics=corev_packed", "riscv32", 1, 243),
     ],
@@ -179,7 +179,9 @@ def test_scalar_cross_codegen(tmp_path, kind, spec, arch, elf_class, machine):
         pytest.skip(f"LLVM was built without {arch}")
     target = Target(f"{kind} -device=flex_cpu -profile={spec}")
     state = resolve(target)
-    assert not state.enabled and state.requested
+    # The M4 now has a kernel. Keep this scalar control free of requests.
+    assert not state.enabled
+    assert bool(state.requested) == (arch != "thumb")
     opts = {}
     if state.runtime.mode == "crt":
         opts = dict(runtime=Runtime("crt", {"system-lib": True}), executor=Executor("aot"))

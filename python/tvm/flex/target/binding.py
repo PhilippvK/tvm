@@ -220,7 +220,7 @@ def resolve(target, *, runtime=None):
     requested = _requests(profile, options)
     _toolchain(profile, kind, options)
     attrs = {k: _plain(v) for k, v in options.items() if k not in ("profile", _DATA, "intrinsics")}
-    return Resolution(
+    state = Resolution(
         profile,
         kind,
         selected,
@@ -230,3 +230,8 @@ def resolve(target, *, runtime=None):
         (),
         {name: "no registered kernel implementation" for name in requested},
     )
+    if requested and profile.version == 2:
+        from ..intrin.match import inventory
+
+        return inventory(state)
+    return state

@@ -18,9 +18,10 @@
 """Join source workload evidence with a resolved target before target-specific rewrites."""
 
 from dataclasses import dataclass, replace
-from typing import Tuple
+from typing import Optional, Tuple
 
 from .._schema import _Node
+from ..intrin.match import Candidate, select
 from ..workload import Quantization, Report
 from ..workload.schema import integer_range
 from .binding import Resolution, resolve
@@ -76,6 +77,8 @@ class Layer(_Node):
     rewrite_blockers: Tuple[str, ...]
     weight_spaces: Tuple[str, ...]
     eligible_families: Tuple[str, ...]
+    candidates: Tuple[Candidate, ...] = ()
+    selected: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +136,8 @@ def _layer(resolution, occurrence, work):
         elif not acc.fits:
             blockers.append(f"possible {acc.dtype} accumulator overflow")
     # Requested families alone never establish an implementation match.
-    return Layer(occurrence.id, occurrence.workload_id, tuple(errors), tuple(blockers), spaces, ())
+    layer = Layer(occurrence.id, occurrence.workload_id, tuple(errors), tuple(blockers), spaces, ())
+    return select(resolution, work, occurrence, layer) if resolution.requested else layer
 
 
 def assess(target, report, *, runtime=None):
