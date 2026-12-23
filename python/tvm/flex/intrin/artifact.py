@@ -196,12 +196,18 @@ def _llvm(source, symbol, context, entry, compiler):
     return canonicalize(text, symbol, context, entry)
 
 
+@lru_cache(maxsize=256)
+def _identity(entry, context):
+    template = source_code(entry, "flex_placeholder", external=context.backend == "llvm")
+    key = _hash("flex.import.v1", entry.digest, context.digest, template)
+    symbol = "flex_uk_" + key[:32]
+    return key, symbol, template
+
+
 @lru_cache(maxsize=128)
 def _materialize(entry, context, executable):
     external = context.backend == "llvm"
-    template = source_code(entry, "flex_placeholder", external=external)
-    key = _hash("flex.import.v1", entry.digest, context.digest, template)
-    symbol = "flex_uk_" + key[:32]
+    key, symbol, template = _identity(entry, context)
     source = template.replace("flex_placeholder", symbol)
     payload = _llvm(source, symbol, context, entry, executable) if external else source
     return Artifact(
@@ -225,3 +231,26 @@ def artifact(resolution, entry_id, *, compiler=None):
         raise ValueError(f"{entry_id}: {problems[0].code} ({problems[0].detail})")
     context, executable = _context(resolution, compiler)
     return _materialize(entry, context, executable)
+
+
+def lookup_symbols(resolution, symbols):
+    """Resolve emitted symbols without registering intrinsics or compiling unused entries."""
+    pending = set(symbols)
+    if not pending:
+        return {}
+    if resolution.profile.version != 2:
+        raise ValueError("kernel symbols require a version 2 profile")
+    context, executable = _context(resolution, None)
+    matched = {}
+    for entry in resolution.profile.catalog.entries:
+        if entry.family not in resolution.enabled or any(target_checks(entry, resolution)):
+            continue
+        _, symbol, _ = _identity(entry, context)
+        if symbol in pending:
+            matched[symbol] = entry, _materialize(entry, context, executable)
+            pending.remove(symbol)
+            if not pending:
+                break
+    if pending:
+        raise ValueError(f"unrecognized or disabled FLEX symbols {sorted(pending)}")
+    return matched
