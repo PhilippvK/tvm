@@ -21,3 +21,5 @@ from .sites import Analysis, Site, View, inspect
 from .schema import MODES, Schema
 from .extractor import extractor
 from .audit import Audit, StudyAudit, audit, audit_study
+from .cost import ModelSpec, model
+from .split import Example, Split, split
