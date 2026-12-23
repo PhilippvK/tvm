@@ -86,6 +86,7 @@ def _te_intrinsic(binding):
 
 def schedule_packed_dense(outs, state):
     """Tensorize the spatial and reduction tile while leaving outer loops serial."""
+    from tvm.flex import FlexTargetError
     from tvm.flex.intrin.tensorize import register
 
     schedule = te.create_schedule([out.op for out in outs])
@@ -93,7 +94,10 @@ def schedule_packed_dense(outs, state):
         op = stage.op
         if op.tag != _TAG:
             continue
-        binding = register(state, str(op.attrs["flex.kernel_id"]))
+        try:
+            binding = register(state, str(op.attrs["flex.kernel_id"]))
+        except ValueError as err:
+            raise FlexTargetError(str(err)) from err
         if binding.kernel.digest != str(op.attrs["flex.kernel_digest"]):
             raise ValueError("kernel definition changed after compute construction")
         tile = binding.kernel.instruction.op

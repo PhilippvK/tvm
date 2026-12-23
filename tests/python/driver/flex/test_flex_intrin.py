@@ -93,3 +93,19 @@ def test_errors_and_missing_entry(capsys):
     assert main(args + ["llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=ime1"]) == 0
     text = capsys.readouterr().out
     assert "ime1" in text and "no registered kernel" in text
+
+
+def test_missing_clang_diagnostic(tmp_path, monkeypatch, capsys):
+    x = relay.var("x", shape=(3, 8), dtype="int8")
+    w = relay.const(np.arange(32, dtype="int8").reshape(4, 8))
+    mod = tvm.IRModule.from_expr(relay.nn.dense(x, w, out_dtype="int32"))
+    path = tmp_path / "test.relay"
+    path.write_text(mod.astext(show_meta_data=True))
+    output = tmp_path / "lib.tar"
+    monkeypatch.setenv("PATH", "")
+    status = main(
+        ["compile", "--target", SPEC, "--input-shapes", "x:[3,8]", "-o", str(output), str(path)]
+    )
+    error = capsys.readouterr().err
+    assert status == 4 and not output.exists()
+    assert "missing compiler clang-" in error and "Traceback" not in error
