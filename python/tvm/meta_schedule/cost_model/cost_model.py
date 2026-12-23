@@ -171,6 +171,9 @@ class _PyCostModel(CostModel):
 
         def f_predict(context: TuneContext, candidates: List[MeasureCandidate], return_ptr) -> None:
             n = len(candidates)
+            if n == 0:
+                # The native vector may expose a null data pointer for an empty batch.
+                return
             return_ptr = ctypes.cast(return_ptr, ctypes.POINTER(ctypes.c_double))
             array_wrapper = np.ctypeslib.as_array(return_ptr, shape=(n,))
             res = predict_func(context, candidates)

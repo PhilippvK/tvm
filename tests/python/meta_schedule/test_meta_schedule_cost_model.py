@@ -88,12 +88,13 @@ def test_meta_schedule_cost_model():
             pass
 
         def predict(self, context: TuneContext, candidates: List[MeasureCandidate]) -> np.ndarray:
-            return np.random.rand(10)
+            return np.random.rand(len(candidates))
 
     model = FancyCostModel()
     model.save("fancy_test_location")
     model.load("fancy_test_location")
     model.update(TuneContext(), [], [])
+    assert model.predict(TuneContext(), []).shape == (0,)
     results = model.predict(
         TuneContext(), [MeasureCandidate(Schedule(mod=Matmul), []) for _ in range(10)]
     )
