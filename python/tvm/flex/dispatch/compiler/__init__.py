@@ -22,3 +22,4 @@ from .history import Observation, Selection, observe, select
 from .build import build, build_default
 from .kernel import kernel_trace
 from .choices import Alternative, Group, Implementation
+from .source import SourceMap

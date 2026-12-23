@@ -78,7 +78,7 @@ class Group(_Node):
                 )
 
 
-def groups_for(assessment, groups, numerical, desired_layout):
+def groups_for(assessment, groups, numerical, desired_layout, names):
     """Supply automatic one-call regions for all uncovered occurrences."""
     state = assessment.resolution
     layers = {layer.occurrence_id: layer for layer in assessment.layers}
@@ -98,7 +98,7 @@ def groups_for(assessment, groups, numerical, desired_layout):
                         key, (Implementation(key),), state.profile.catalog.get(key).priority
                     )
                 )
-        pending.append(Group(name, (name,), options))
+        pending.append(Group(names[name], (name,), options))
     _unique((g.id for g in pending), "group")
     for group in pending:
         r = Region.bind(

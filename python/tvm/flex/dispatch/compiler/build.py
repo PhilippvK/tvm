@@ -25,6 +25,7 @@ from ..model import _digest
 from ..layouts import Conversion
 from .extraction import _tir_digest
 from .history import checked_records
+from .source import prepare
 
 
 class _Materializer:
@@ -77,6 +78,12 @@ class _Materializer:
 
     def materialize(self, typed, graph, assessment):
         """Reassemble the original DAG with one shared value per produced port and view."""
+        ex = self.ex
+        typed, graph, assessment, source = prepare(
+            typed, graph, assessment, ex.target, ex.runtime, ex.config
+        )
+        if source != ex.source:
+            raise ValueError("stale source mapping")
         self.ex.study.validate(assessment)
         main = typed["main"]
         report = assessment.report

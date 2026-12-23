@@ -34,6 +34,7 @@ from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
 from .materialize import Primitive, conversion_primitive, finish, primitive
 from .choices import groups_for
+from .source import SourceMap, prepare
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class Link:
 class Extraction:
     """In-memory TIR, source mappings and evidence needed to reproduce a study."""
 
+    source: SourceMap
     assessment: Assessment
     study: Study
     tasks: Mapping[str, ExtractedTask]
@@ -202,7 +204,8 @@ def extract(
     executor = executor or Executor("graph")
     config = _policy(mod, pass_config, disable_qnn_legalize)
     with tvm.transform.PassContext(opt_level=0, config=config):
-        typed, graph, a = _checked_graph(mod, params, target, runtime, config)
+        original, graph, a = _checked_graph(mod, params, target, runtime, config)
+        _, graph, a, source = prepare(original, graph, a, target, runtime, config)
     if a.resolution.threads != 1:
         raise ValueError("FLEX planned lowering currently requires a serial target")
     snap = Snapshot.capture(
@@ -212,7 +215,13 @@ def extract(
         protocol=protocol,
         resources=Resources(a.resolution.runtime.mode, 1, 0),
     )
-    specs = list(groups_for(a, tuple(groups), numerical, desired_layout))
+    names = {live: name for name, live in source.preserved.items()}
+    specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
+    # Even if two different original graphs normalize to identical primitives,
+    # their observational assumptions remain bound to the source they came from.
+    options_for_task = dict(config)
+    if source.folded:
+        options_for_task["original_source"] = source.digest
     calls = {
         ref.source: c
         for c, ref in graph.refs.items()
@@ -265,7 +274,7 @@ def extract(
                     abi,
                     numerical,
                     reuse_proof,
-                    config,
+                    options_for_task,
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
@@ -274,7 +283,7 @@ def extract(
                 steps.append(Step(t.id, (name,)))
                 primitives[vid, name] = p
                 sites[t.id].add(name)
-                links.append(Link(region.id, vid, (name,), t.id, 1))
+                links.append(Link(region.id, vid, (names[name],), t.id, 1))
             variant = Variant(vid, region.id, region.interface, steps, opt.priority, opt.control)
             required = conversions(a, region, variant, tasks.values())
             charges = []
@@ -305,6 +314,7 @@ def extract(
     edge_bodies = {key: conversion_primitive(a.report, edge) for key, edge in edges.items()}
     lowered_edges = _lower(edge_bodies, target, config)
     return Extraction(
+        source=source,
         assessment=a,
         study=study,
         tasks=MappingProxyType(native_tasks),
@@ -315,7 +325,7 @@ def extract(
         executor=executor,
         runtime=runtime,
         config=MappingProxyType(config),
-        _typed=typed,
+        _typed=original,
         _primitives=MappingProxyType(primitives),
         _views=MappingProxyType({key: v[0].function for key, v in lowered_edges.items()}),
     )

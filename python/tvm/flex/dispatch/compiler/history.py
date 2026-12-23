@@ -30,6 +30,7 @@ from ..result import Result
 from ..selection import select as _select
 from .extraction import _tir_digest
 from .kernel import checked_binding
+from .source import SourceMap
 
 
 @dataclass(frozen=True)
@@ -49,11 +50,17 @@ class Observation(_Document):
 class Selection(_Document):
     """Portable evidence and assignments. The caller retains its own native database."""
 
+    source: SourceMap
     observations: Tuple[Observation, ...]
     result: Result
     errors: Mapping[str, Tuple[str, ...]]
     scheduled: Mapping[str, str]
     version: int = VERSION
+
+    @property
+    def assignments(self):
+        """Join the normalized study to the original source namespace."""
+        return {name: self.result.assignments[live] for name, live in self.source.preserved.items()}
 
 
 def _trace_value(value):
@@ -227,7 +234,7 @@ def _resolve(ex, observations, database, baseline):
             issues[o.id] = tuple(sorted(set(problems)))
         trials.append(replace(o.trial, replayed=not problems))
     result = _select(ex.assessment, ex.study, trials, baseline=baseline)
-    return Selection(observations, result, issues, scheduled), records
+    return Selection(ex.source, observations, result, issues, scheduled), records
 
 
 def select(extraction, observations, *, database=None, baseline="both"):
@@ -241,7 +248,7 @@ def select(extraction, observations, *, database=None, baseline="both"):
 
 def checked_records(ex, plan, database):
     """Re-establish every selected association, including after process restart."""
-    if plan.result.study != ex.study:
+    if plan.source != ex.source or plan.result.study != ex.study:
         raise ValueError("stale study, source, target or compiler mismatch")
     if plan.result.estimate.unresolved:
         raise ValueError("cannot compile an incomplete selection")
