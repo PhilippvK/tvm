@@ -54,10 +54,8 @@ int TVMBackendFreeWorkspace(int device_type, int device_id, void* ptr) {
 
 #ifndef IDF_BACKEND_PARALLEL_LAUNCH
 int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_task) {
-  TVMParallelGroupEnv env;
-  env.num_task = 1;
-  flambda(0, &env, cdata);
-  return 0;
+  TVMParallelGroupEnv env = {.num_task = 1};
+  return flambda(0, &env, cdata);
 }
 #endif
 

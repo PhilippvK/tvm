@@ -125,9 +125,7 @@ int TVMAotExecutor_Run(TVMAotExecutor* executor) {
     return status;
   }
 
-  CHECK_EQ(tvm_main.Call(&tvm_main), 0, "call to %s failed", tvm_main_name);
-
-  return 0;
+  return tvm_main.Call(&tvm_main);
 }
 
 int TVMAotExecutor_Init(TVMAotExecutor* executor, TVMModuleHandle module_handle,

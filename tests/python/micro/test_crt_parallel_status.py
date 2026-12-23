@@ -19,6 +19,7 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 
 import numpy as np
@@ -101,3 +102,25 @@ def test_aot_launch_error(tmp_path, kind, interface):
         flags.append("-DLLVM_PACKED")
     exe = _compile(tmp_path, "aot.c", sources, *flags)
     subprocess.run([exe], check=True)
+
+
+@tvm.testing.requires_micro
+@pytest.mark.parametrize("component", ["serial", "executor"])
+def test_crt_callback_status(tmp_path, component):
+    """Compile the real CRT code with minimal stand-ins for the model and platform."""
+    crt = Path(tvm.micro.get_standalone_crt_dir())
+    src = crt / "src/runtime/crt"
+    # Drop unused entry points that would otherwise pull in the entire platform.
+    link = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    exe = _compile(
+        tmp_path,
+        "runtime.c",
+        [src / "common/crt_backend_api.c", src / "aot_executor/aot_executor.c"],
+        "-I",
+        Path(tvm.micro.get_microtvm_template_projects("crt")) / "crt_config",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-ffunction-sections",
+        "-fdata-sections",
+        link,
+    )
+    subprocess.run([exe, component], check=True)
