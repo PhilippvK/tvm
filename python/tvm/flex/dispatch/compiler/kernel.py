@@ -28,22 +28,26 @@ def kernel_trace(extraction, task_id):
     if task is None or task.kernel is None or task.schedule != "tensorize":
         raise ValueError(f"{task_id} is not a tensorizable kernel task")
     binding = register(extraction.assessment.resolution, task.kernel.id)
-    op = binding.kernel.instruction.op
     mod = extraction.tasks[task_id].dispatched[0]
     sch = tir.Schedule(mod, seed=1, debug_mask="all")
-    block = sch.get_block("flex_packed_dense")
-    row, col, red = sch.get_loops(block)
+    tensorize_update(sch, sch.get_block("flex_packed_dense"), binding)
+    sch.enter_postproc()
+    return sch.trace
+
+
+def tensorize_update(sch, block, binding, *, column=-1):
+    """Keep arbitrary outer spatial loops and tensorize the complete inner update."""
+    op = binding.kernel.instruction.op
+    *spatial, red = sch.get_loops(block)
     outer, inner = sch.split(red, factors=[None, op.k])
     if op.n > 1:
-        cols, lanes = sch.split(col, factors=[None, op.n])
-        sch.reorder(row, cols, outer, lanes, inner)
+        spatial[column], lanes = sch.split(spatial[column], factors=[None, op.n])
+        sch.reorder(*spatial, outer, lanes, inner)
         tile = lanes
     else:
         tile = inner
     sch.decompose_reduction(block, outer)
     sch.tensorize(tile, binding.name, preserve_unit_iters=False)
-    sch.enter_postproc()
-    return sch.trace
 
 
 def checked_binding(ex, task, record):
