@@ -153,18 +153,34 @@ def assess(target, report, *, runtime=None):
     return Assessment(resolution, report, layers)
 
 
-def check_lowering(mod, params, target, runtime=None, pass_config=None):
+def _checked_graph(mod, params, target, runtime, pass_config):
     """Assess the graph consumed by Relay passes and by MetaSchedule extraction."""
     from tvm.ir.transform import PassContext
     from tvm.flex import FlexTargetError
-    from ..workload import describe
+    from ..workload.graph import _analyze
 
     config = PassContext.current().config if pass_config is None else pass_config
     rounding = bool(
         config.get("tir.tflite_double_rounding") or mod.get_attr("tir.tflite_double_rounding")
     )
     try:
-        report = describe(mod, params, tflite_double_rounding=rounding)
-        return assess(target, report, runtime=runtime).require_scalar()
+        typed, graph, report = _analyze(mod, params, "relay", rounding)
+        return typed, graph, assess(target, report, runtime=runtime).require_scalar()
     except ValueError as err:
         raise FlexTargetError(str(err)) from err
+
+
+def check_lowering(mod, params, target, runtime=None, pass_config=None):
+    """Check without changing the execution plan, including multi-target modules."""
+    return _checked_graph(mod, params, target, runtime, pass_config)[2]
+
+
+def prepare_lowering(mod, params, target, runtime=None, pass_config=None):
+    """Use one typed graph and one assessment for both selection and rewriting."""
+    typed, graph, assessment = _checked_graph(mod, params, target, runtime, pass_config)
+    if not any(layer.selected for layer in assessment.layers):
+        return mod, params
+    from ..intrin.lowering import rewrite
+
+    # All named parameters have already been bound on the private typed copy.
+    return rewrite(typed, graph, assessment), {}

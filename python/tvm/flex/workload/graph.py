@@ -61,7 +61,7 @@ def _prepare(mod, params):
         known[key] = value
     if known:
         private["main"] = relay.build_module.bind_params_by_name(main, known)
-    return relay.transform.InferType()(private)["main"]
+    return relay.transform.InferType()(private)
 
 
 def _flatten(tree):
@@ -283,7 +283,14 @@ def describe(mod, params=None, *, source_format="relay", tflite_double_rounding=
     report : tvm.flex.workload.Report
         Occurrences in postorder, with reusable descriptions and constant evidence.
     """
-    main = _prepare(mod, params or {})
-    if tflite_double_rounding is None:
-        tflite_double_rounding = bool(mod.get_attr("tir.tflite_double_rounding"))
-    return _Graph().extract(main, source_format, tflite_double_rounding)
+    return _analyze(mod, params, source_format, tflite_double_rounding)[2]
+
+
+def _analyze(mod, params, source_format, rounding):
+    """Keep local call references and constant views for optional graph rewrites."""
+    typed = _prepare(mod, params or {})
+    if rounding is None:
+        rounding = bool(mod.get_attr("tir.tflite_double_rounding"))
+    graph = _Graph()
+    report = graph.extract(typed["main"], source_format, rounding)
+    return typed, graph, report
