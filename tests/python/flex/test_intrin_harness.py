@@ -134,3 +134,18 @@ def test_generated_sizes(tmp_path, entry, n, k):
     )
     target = f"llvm -device=flex_cpu -profile={path} -intrinsics={kernel.family}"
     assert harness.check_tile(target, entry).shape == (n,)
+
+
+def test_harness_contract():
+    with pytest.raises(ValueError, match="catalog"):
+        harness.check_tile("c -device=flex_cpu -profile=host_scalar", "i8_dot4")
+    run = harness.build_kernel("c " + HOST, "f32_dot4")
+    a = np.full((4,), 0.5, dtype="float32")
+    b = np.full((1, 4), 2, dtype="float32")
+    for invalid in (a[:1], np.zeros(1, "int32"), np.zeros(4, "float32")):
+        with pytest.raises(ValueError, match="accumulator"):
+            run(a, b, invalid)
+    acc = np.full(1, 0.5, "float32")
+    run(a, b, acc)
+    run(a, b, acc)
+    np.testing.assert_array_equal(acc, [8.5])

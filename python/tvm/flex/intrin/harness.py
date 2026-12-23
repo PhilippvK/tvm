@@ -148,8 +148,10 @@ class _Guarded:
 def check_tile(target, entry_id):
     """Check direct and tensorized updates on edge values and return the verified result."""
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
-    state = _host(target)
-    op = state.profile.catalog.get(entry_id).instruction.op
+    # Validate provider bounds and the host ABI before sizing any buffers.
+    direct = build_kernel(target, entry_id)
+    scheduled = build_tile(target, entry_id)
+    op = resolve(target).profile.catalog.get(entry_id).instruction.op
     values = np.array([-128, 127, -1, 0, 1, -127, 3, 64], dtype=op.lhs)
     if op.lhs == "float32":
         values /= 8
@@ -157,11 +159,10 @@ def check_tile(target, entry_id):
     b = np.resize(np.roll(values, -1), (op.n, op.k))
     initial = np.arange(op.n, dtype=op.accumulator) - 17
     expected = initial + b.astype(op.accumulator) @ a.astype(op.accumulator)
-    for build in (build_kernel, build_tile):
-        run = build(target, entry_id)
+    for run, dlpack in ((direct, False), (scheduled, True)):
         buffers = [_Guarded(x) for x in (a, b, initial)]
         args = [buf.view for buf in buffers]
-        if build is build_tile:
+        if dlpack:
             # DLPack shares the actual guarded allocation with TVM.
             run(*(tvm.nd.from_dlpack(x) for x in args))
         else:
@@ -171,4 +172,4 @@ def check_tile(target, entry_id):
         for source, received in zip((a, b), args[:2]):
             np.testing.assert_array_equal(received, source, err_msg="kernel modified an input")
         np.testing.assert_array_equal(args[2], expected)
-    return expected
+    return args[2].copy()
