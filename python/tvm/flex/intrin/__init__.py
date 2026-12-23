@@ -28,3 +28,4 @@ from .schema import (
     Operation,
     Requirements,
 )
+from .catalog import Catalog, builtin_catalog, load_catalog
