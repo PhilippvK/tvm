@@ -29,6 +29,7 @@ from tvm.meta_schedule.relay_integration import _extract_flex_primitives
 from tvm.relay.backend import Executor, Runtime
 from tvm.tir.analysis import estimate_tir_flops
 
+from ..._schema import canonical_json
 from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
@@ -71,6 +72,22 @@ class Extraction:
 def _tir_digest(mod):
     # Compare structural equality as well before sharing or replaying a record.
     return _digest("tir", mod.script(show_meta=True))
+
+
+def _abi(target, executor, runtime):
+    """Runtime.__str__ omits options such as CRT system-lib."""
+
+    def describe(item):
+        return {"name": str(item.name), "attrs": {str(k): str(v) for k, v in item.attrs.items()}}
+
+    return canonical_json(
+        {
+            "executor": describe(executor),
+            "runtime": describe(runtime),
+            "host": str(target.host) if target.host is not None else None,
+            "keys": tuple(map(str, target.keys)),
+        }
+    )
 
 
 def _bind(assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config):
@@ -200,8 +217,8 @@ def extract(
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
         raise ValueError("planned extraction requires -device=flex_cpu")
-    runtime = runtime or Runtime("cpp")
-    executor = executor or Executor("graph")
+    runtime = runtime or mod.get_attr("runtime") or Runtime("cpp")
+    executor = executor or mod.get_attr("executor") or Executor("graph")
     config = _policy(mod, pass_config, disable_qnn_legalize)
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
@@ -249,7 +266,7 @@ def extract(
                             config,
                         )
         components = _lower(bodies, target, config)
-    abi = f"{executor}/{runtime}"
+    abi = _abi(target, executor, runtime)
     variants = []
     tasks = {}
     programs = {}

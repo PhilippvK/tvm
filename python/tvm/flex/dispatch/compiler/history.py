@@ -185,6 +185,16 @@ def _issues(ex, task, observation, record):
         yield "native_trace"
     if trial.unit != "s" or trial.samples != tuple(record.run_secs):
         yield "native_samples"
+    samples = {i for i, inst in enumerate(record.instructions) if inst[0].startswith("Sample")}
+    decisions = {
+        d[0]
+        for d in record.trace[1]
+        if isinstance(d, list) and len(d) == 2 and type(d[0]) is int and d[1] is not None
+    }
+    if not samples.issubset(decisions):
+        yield "missing_decision"
+    if len(decisions) != len(record.trace[1]) or decisions - samples:
+        yield "invalid_decision"
     if any(label in ("Parallel", "Bind") for label in trial.trace):
         yield "nonserial_trace"
     if bool(task.kernel) != ("Tensorize" in trial.trace):
@@ -213,6 +223,7 @@ def _resolve(ex, observations, database, baseline):
     checks = review(ex.study, [replace(o.trial, replayed=True) for o in observations])
     issues = {}
     scheduled = {}
+    programs = {}
     trials = []
     for o, check in zip(observations, checks):
         record = rows.get(o.native)
@@ -227,14 +238,15 @@ def _resolve(ex, observations, database, baseline):
                 else:
                     if o.native not in records:
                         records[o.native] = record.replay()
-                    scheduled[o.id] = _tir_digest(_replay(ex, task, records[o.native]))
+                    programs[o.id] = _replay(ex, task, records[o.native])
+                    scheduled[o.id] = _tir_digest(programs[o.id])
             except (tvm.error.TVMError, ValueError, IndexError):
                 problems.append("trace_replay")
         if problems:
             issues[o.id] = tuple(sorted(set(problems)))
         trials.append(replace(o.trial, replayed=not problems))
     result = _select(ex.assessment, ex.study, trials, baseline=baseline)
-    return Selection(ex.source, observations, result, issues, scheduled), records
+    return Selection(ex.source, observations, result, issues, scheduled), programs
 
 
 def select(extraction, observations, *, database=None, baseline="both"):
@@ -246,13 +258,13 @@ def select(extraction, observations, *, database=None, baseline="both"):
     return _resolve(extraction, observations, database, baseline)[0]
 
 
-def checked_records(ex, plan, database):
+def checked_programs(ex, plan, database):
     """Re-establish every selected association, including after process restart."""
     if plan.source != ex.source or plan.result.study != ex.study:
         raise ValueError("stale study, source, target or compiler mismatch")
     if plan.result.estimate.unresolved:
         raise ValueError("cannot compile an incomplete selection")
-    current, records = _resolve(ex, plan.observations, database, plan.result.baseline)
+    current, programs = _resolve(ex, plan.observations, database, plan.result.baseline)
     if current != plan:
         raise ValueError("cannot reproduce saved selection from current records")
-    return {o.id: records[o.native] for o in plan.observations if o.id in current.scheduled}
+    return programs

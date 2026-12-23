@@ -493,9 +493,9 @@ class AllocateConstReplaceConstant : public StmtExprMutator {
   NDArrayMap constant_map_;
 };
 
-// A scoped plan supplies selected records directly. In particular an empty plan
-// is a fixed control and must not consult or update an ambient database.
-TVM_REGISTER_PASS_CONFIG_OPTION("relay.backend.flex_records", DictAttrs);
+// Scoped lookup by compiled code identity. Each entry supplies the original TIR
+// and, for replay, the exact module verified by the Python history adapter.
+TVM_REGISTER_PASS_CONFIG_OPTION("relay.backend.flex_programs", DictAttrs);
 
 // Construct a schedule for a given Relay primitive function and target.
 class ScheduleBuilder : public ExprVisitor {
@@ -506,10 +506,10 @@ class ScheduleBuilder : public ExprVisitor {
     // Whether to use auto_scheduler schedule.
     use_auto_scheduler_ = backend::IsAutoSchedulerEnabled();
     if (target_->GetAttr<String>("device").value_or("") == "flex_cpu") {
-      flex_records_ = tvm::transform::PassContext::Current()->GetConfig<DictAttrs>(
-          "relay.backend.flex_records");
+      flex_programs_ = tvm::transform::PassContext::Current()->GetConfig<DictAttrs>(
+          "relay.backend.flex_programs");
     }
-    if (flex_records_) {
+    if (flex_programs_) {
       ICHECK(!use_auto_scheduler_ && !backend::IsMetaScheduleEnabled())
           << "A FLEX plan owns scheduling for every primitive";
     } else {
@@ -556,16 +556,7 @@ class ScheduleBuilder : public ExprVisitor {
           schedule = Downcast<te::Schedule>(obj);
         }
       }
-      Optional<meta_schedule::TuningRecord> selected;
-      if (flex_records_) {
-        auto key = relay_func->GetAttr<String>("flex.code");
-        ICHECK(key.defined()) << "Unplanned primitive during FLEX lowering";
-        if (relay_func->HasNonzeroAttr("flex.replay")) {
-          selected = flex_records_.value().GetAttr<meta_schedule::TuningRecord>(key.value());
-          ICHECK(selected.defined()) << "Missing FLEX record " << key.value();
-        }
-      }
-      if (database_ || selected) {
+      if (database_ || flex_programs_) {
         using tvm::meta_schedule::TuningRecord;
         using tvm::tir::IndexMap;
         using tvm::tir::Instruction;
@@ -580,18 +571,29 @@ class ScheduleBuilder : public ExprVisitor {
           constants.push_back(const_node->data);
         }
         Optional<PrimFunc> f = tir_converter(te_args, constants);
-        ICHECK(!selected || f.defined()) << "Cannot reproduce the selected FLEX TIR";
-        if (f) {
-          IRModule query_mod = backend::PrimFuncToIRModule(f.value());
-          Optional<TuningRecord> opt_record = selected;
-          if (selected) {
-            ICHECK(StructuralEqual()(query_mod, selected.value()->workload->mod))
-                << "The selected FLEX record does not match the final primitive";
-          } else {
-            opt_record =
-                database_.value()->QueryTuningRecord(query_mod, target_, prim_fn_var->name_hint);
+        if (flex_programs_) {
+          auto key = relay_func->GetAttr<String>("flex.code");
+          ICHECK(key.defined() && f.defined()) << "Unplanned or unconvertible FLEX primitive";
+          auto entry = flex_programs_.value().GetAttr<Array<IRModule>>(key.value());
+          ICHECK(entry.defined()) << "Missing FLEX program " << key.value();
+          const auto& programs = entry.value();
+          bool replay = relay_func->HasNonzeroAttr("flex.replay");
+          ICHECK_EQ(programs.size(), replay ? 2U : 1U);
+          ICHECK(StructuralEqual()(backend::PrimFuncToIRModule(f.value()), programs[0]))
+              << "The extracted FLEX TIR does not match the final primitive";
+          if (replay) {
+            // The adapter replayed the full trace with postprocessing. Consume
+            // that module directly, with no second query or random decisions.
+            ICHECK_EQ(programs[1]->functions.size(), 1);
+            prim_func = Downcast<PrimFunc>(programs[1]->Lookup("main"));
+            prim_func = WithAttrs(prim_func, relay_func->attrs->dict);
           }
-          if (opt_record) {
+        } else if (f) {
+          IRModule query_mod = backend::PrimFuncToIRModule(f.value());
+          if (Optional<TuningRecord> opt_record = database_.value()->QueryTuningRecord(
+                  /*mod=*/query_mod,
+                  /*target=*/target_,
+                  /*workload_name=*/prim_fn_var->name_hint)) {
             LayoutFreeConstantCollector const_collector;
             const_collector(f.value()->body);
 
@@ -599,7 +601,6 @@ class ScheduleBuilder : public ExprVisitor {
             TuningRecord record = opt_record.value();
             for (const Instruction& inst : record->trace->insts) {
               if (inst->kind.same_as(kind_transform_layout)) {
-                ICHECK(!selected) << "Unplanned FLEX weight transformation";
                 ICHECK_EQ(inst->inputs.size(), 2);
                 auto index_map = Downcast<IndexMap>(inst->inputs[1]);
 
@@ -752,7 +753,7 @@ class ScheduleBuilder : public ExprVisitor {
     int op_pattern = fpattern[op];
     // Planned FLEX primitives use either a validated trace or the serial
     // create_schedule fallback, even for multiple QNN compensation reductions.
-    if (!use_auto_scheduler_ && !database_.defined() && !flex_records_ &&
+    if (!use_auto_scheduler_ && !database_.defined() && !flex_programs_ &&
         op_pattern >= kCommReduce) {
       ICHECK(!anchor_op_.defined() || anchor_op_pattern_ < kCommReduce)
           << "Cannot apply TOPI schedule to a primitive function with two complicated ops"
@@ -772,7 +773,7 @@ class ScheduleBuilder : public ExprVisitor {
   int anchor_op_pattern_{0};
   bool use_auto_scheduler_;
   Optional<meta_schedule::Database> database_;
-  Optional<DictAttrs> flex_records_;
+  Optional<DictAttrs> flex_programs_;
   std::unique_ptr<meta_schedule::ModuleEquality> mod_eq_structural_;
 };
 

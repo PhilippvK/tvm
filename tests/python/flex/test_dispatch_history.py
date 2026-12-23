@@ -127,3 +127,66 @@ def test_fixed_control_has_no_native_dependency():
         fc.observe(
             ex, get_task(ex, "call0.scalar").id, run_secs=[1e-5], correct=True, launch_ok=True
         )
+
+
+def test_runtime_executor_and_host_are_part_of_the_replay_contract():
+    from tvm.relay.backend import Executor, Runtime
+    from compiler_fixtures import CPU
+
+    mod = one_dense()
+    opts = dict(target="c -device=flex_cpu -profile=portable_crt", executor=Executor("aot"))
+    base = extract(mod, runtime=Runtime("crt"), **opts)
+    alternate = extract(mod, runtime=Runtime("crt", {"system-lib": True}), **opts)
+    assert base.study != alternate.study
+    fixed = get_task(base, "call0.default")
+    obs = fc.observe(base, fixed.id, run_secs=[1e-6, 1e-6], correct=True, launch_ok=True)
+    plan = fc.select(base, [obs])
+    with pytest.raises(ValueError, match="stale"):
+        fc.build(alternate, plan)
+    initial = extract(mod, target=CPU)
+    hosted = extract(mod, target=tvm.target.Target(CPU, host="llvm -mcpu=generic"))
+    assert get_task(initial, "call0.scalar").abi != get_task(hosted, "call0.scalar").abi
+    aot = extract(mod, target=CPU, executor=Executor("aot"))
+    assert get_task(initial, "call0.scalar").abi != get_task(aot, "call0.scalar").abi
+    tagged = mod.with_attr("executor", Executor("aot"))
+    assert extract(tagged).study == aot.study
+
+
+def test_fixed_control_verifies_the_final_native_computation():
+    from tvm import relay
+
+    ex = extract(one_dense())
+    key = ("call0.default", "call0")
+    primitive = ex._primitives[key]
+    fn = primitive.function
+    wrong = replace(
+        primitive, function=relay.function.FunctionWithFields(fn, body=relay.negative(fn.body))
+    )
+    changed = replace(ex, _primitives={**ex._primitives, key: wrong})
+    with pytest.raises((tvm.error.TVMError, ValueError), match="final primitive|TIR"):
+        fc.build_default(changed)
+
+
+def test_sampling_requires_all_decisions_and_preserves_postprocessing():
+    ex = extract(one_dense())
+    db = ms.database.MemoryDatabase()
+    task = get_task(ex, "call0.scalar")
+    sch = tvm.tir.Schedule(ex.tasks[task.id].dispatched[0])
+    block = sch.get_block("flex_dense")
+    loop = sch.get_loops(block)[0]
+    factors = sch.sample_perfect_tile(loop, n=2, max_innermost_factor=3, decision=[1, 3])
+    _, inner = sch.split(loop, factors=factors)
+    sch.enter_postproc()
+    sch.unroll(inner)
+    missing = tvm.tir.schedule.Trace(list(sch.trace.insts), {})
+    early = native(db, ex, task, 1, trace=missing)
+    valid = native(db, ex, task, 3, trace=sch.trace)
+    plan = fc.select(ex, [early, valid], database=db)
+    assert "missing_decision" in plan.errors[early.id]
+    assert plan.assignments["call0"].record == valid.id
+    factory = fc.build(ex, plan, database=db)
+    symbol = factory.flex_manifest.invocations[0].symbol
+    prim = next(iter(factory.function_metadata[symbol].tir_primfuncs.values()))
+    nodes = []
+    tvm.tir.stmt_functor.post_order_visit(prim.body, nodes.append)
+    assert sum(isinstance(n, tvm.tir.BufferStore) for n in nodes) == 6

@@ -23,14 +23,14 @@ from ...target.legality import prepare_lowering
 from ...workload import Edge
 from ..model import _digest
 from ..layouts import Conversion
-from .extraction import _tir_digest
-from .history import checked_records
+from .extraction import _abi, _tir_digest
+from .history import checked_programs
 from .source import prepare
 from .audit import Use, audit, ordered_uses
 
 
 class _Materializer:
-    def __init__(self, ex, plan, records):
+    def __init__(self, ex, plan, replayed):
         self.required = set()
         self.ex = ex
         tasks = {t.id: t for t in ex.study.tasks}
@@ -39,7 +39,10 @@ class _Materializer:
         self.uses = {}
         self.expected = ()
         source_names = {live: name for name, live in ex.source.preserved.items()}
-        self.history = {}
+        self.programs = {}
+        abi = _abi(ex.target, ex.executor, ex.runtime)
+        if any(t.abi != abi for t in tasks.values()):
+            raise ValueError("stale executor, target or runtime ABI")
         for region in ex.study.regions:
             for name in region.calls:
                 assignment = plan.result.assignments[name] if plan else None
@@ -50,14 +53,15 @@ class _Materializer:
                 task = tasks[step.task]
                 scheduled = None
                 if task.use_meta_schedule:
-                    if not assignment or assignment.record not in records:
+                    if not assignment or assignment.record not in replayed:
                         raise ValueError(f"missing selected trace for {name}")
                     scheduled = plan.scheduled[assignment.record]
                 # Independent of the source ID and actual constant bytes. The latter
                 # are passed as operands and never substituted across occurrences.
                 code = _digest("code", (task.tir, task.abi, task.kernel, task.options, scheduled))
+                self.programs[code] = [ex.tasks[task.id].dispatched[0]]
                 if scheduled:
-                    self.history[code] = records[assignment.record]
+                    self.programs[code].append(replayed[assignment.record])
                 p = ex._primitives[vid, name]
                 function = p.function.with_attr("flex.code", code)
                 if scheduled:
@@ -84,6 +88,7 @@ class _Materializer:
         if key not in self.views:
             fn = self.ex._views[key]
             code = _digest("conversion", _tir_digest(self.ex.edge_tasks[key].dispatched[0]))
+            self.programs[code] = [self.ex.edge_tasks[key].dispatched[0]]
             self.views[key] = relay.Call(fn.with_attr("flex.code", code), [value])
             self.uses[self.views[key]] = Use(None, None, key, None, code)
         return self.views[key]
@@ -154,15 +159,18 @@ class _Materializer:
         return relay.transform.InferType()(typed)
 
 
-def _build(ex, plan, records, mod_name):
-    builder = _Materializer(ex, plan, records)
+def _build(ex, plan, replayed, mod_name):
+    builder = _Materializer(ex, plan, replayed)
     config = dict(ex.config)
-    config["relay.backend.flex_records"] = builder.history
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
     with transform.PassContext(opt_level=0, config=config):
         mod, params = prepare_lowering(
             ex._typed, {}, ex.target, ex.runtime, ex.config, plan=builder
         )
+    # Conversion programs are discovered while reassembling the graph. The
+    # native pass context takes a copy, so install only the complete table.
+    config["relay.backend.flex_programs"] = builder.programs
+    with transform.PassContext(opt_level=0, config=config):
         factory = relay.build_module._build_prepared(
             mod,
             targets,
@@ -183,5 +191,5 @@ def build_default(extraction, *, mod_name="default"):
 
 def build(extraction, selection, *, database=None, mod_name="default"):
     """Revalidate a complete saved selection and apply only its selected native traces."""
-    records = checked_records(extraction, selection, database)
-    return _build(extraction, selection, records, mod_name)
+    replayed = checked_programs(extraction, selection, database)
+    return _build(extraction, selection, replayed, mod_name)
