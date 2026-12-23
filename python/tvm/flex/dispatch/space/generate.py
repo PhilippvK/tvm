@@ -24,13 +24,15 @@ import tvm
 from tvm import meta_schedule as ms, tir
 
 from ..._schema import _Node
+from ...target import resolve
 from ..compiler.extraction import Extraction, _tir_digest
-from ..model import _Document, VERSION
-from .model import Config, Group
+from ..model import _Document, _digest, VERSION
+from .blocks import dense_owners
+from .model import Config, Group, check_options
 from .native import tune_context
 from .partition import prepare
 from .postproc import finish
-from .rules import Recipe, Program, TAG, decision, program
+from .rules import Choice, Recipe, Program, TAG, decision, program
 
 
 @dataclass(frozen=True)
@@ -195,3 +197,21 @@ def create(extraction, config=Config(), *, seed):
         policy = program(ex, group)
         contexts.append(Context(group, tune_context(policy, ex.target), policy))
     return Spaces(ex, tuple(contexts))
+
+
+def prim_func_context(func, target, config=Config(), *, seed, runtime=None):
+    """Return a native context for independent FLEX dense blocks in one PrimFunc.
+
+    This lower-level route exercises the same mutation and postprocessing policy
+    on a whole TIR function. Only a Relay extraction owns source links and costs.
+    """
+    check_options(config, seed)
+    if not isinstance(func, tir.PrimFunc):
+        raise ValueError("expected a TIR PrimFunc")
+    target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
+    state = resolve(target, runtime=runtime)
+    mod = tvm.IRModule({"main": func})
+    owners = dense_owners(mod, state)
+    identity = "flex." + _digest("space.prim_func", (_tir_digest(mod), state, config, seed))
+    program_spec = Program(identity, config, seed, state, mod, (Choice(identity, owners),))
+    return tune_context(program_spec, target)

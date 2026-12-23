@@ -19,4 +19,13 @@
 
 from .model import Config, Group, Manifest
 from .partition import differences, prepare
-from .generate import Candidate, Context, Outcome, Report, Spaces, Summary, create
+from .generate import (
+    Candidate,
+    Context,
+    Outcome,
+    Report,
+    Spaces,
+    Summary,
+    create,
+    prim_func_context,
+)

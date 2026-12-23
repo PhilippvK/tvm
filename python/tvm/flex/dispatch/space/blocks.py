@@ -18,6 +18,7 @@
 """Identify the contraction and validate the metadata that owns its tile."""
 
 from dataclasses import dataclass
+import re
 from typing import Optional
 
 import tvm
@@ -142,3 +143,57 @@ def compatible_tir(lhs, rhs, a, b):
         if not tvm.ir.structural_equal(sch.mod, expected):
             return False
     return True
+
+
+def dense_owners(mod, state):
+    """Recognize independent, unscheduled dense nests in a standalone TIR module."""
+    schedule = tir.Schedule(mod, seed=1)
+    owners = []
+    loops = []
+    blocks = []
+
+    def visit(node):
+        if isinstance(node, tir.Block) and node.name_hint != "root":
+            blocks.append(node)
+
+    tir.stmt_functor.post_order_visit(mod["main"].body, visit)
+    if not blocks:
+        raise ValueError("no dense blocks")
+    for block in blocks:
+        name = block.name_hint
+        match = re.fullmatch(r"flex_(packed_)?dense(?:_[0-9]+)?", name)
+        if not match or any(b.name == name for b in owners):
+            raise ValueError(f"{name} must be a distinct FLEX dense owner")
+        axes = tuple(block.iter_vars)
+        if (
+            len(axes) != 3
+            or [iv.iter_type for iv in axes]
+            != [tir.IterVar.DataPar, tir.IterVar.DataPar, tir.IterVar.CommReduce]
+            or block.init is None
+        ):
+            raise ValueError(f"{name} requires two spatial axes and one reduction axis")
+        nest = [schedule.get(rv) for rv in schedule.get_loops(schedule.get_block(name))]
+        if len(nest) != 3 or any(loop.same_as(old) for old in loops for loop in nest):
+            raise ValueError(f"{name} requires an independent loop nest")
+        for loop, iv in zip(nest, axes):
+            if (
+                loop.kind != tir.ForKind.SERIAL
+                or not isinstance(loop.extent, tir.IntImm)
+                or not tvm.ir.structural_equal(loop.extent, iv.dom.extent)
+                or not tvm.ir.structural_equal(loop.min, iv.dom.min)
+                or int(loop.extent) <= 0
+                or loop.annotations
+            ):
+                raise ValueError(f"{name} has a scheduled or dynamic loop")
+            loops.append(loop)
+        kernel = None
+        if match[1]:
+            entry = str(block.annotations.get("flex.kernel_id", ""))
+            if not entry or state.profile.catalog is None:
+                raise ValueError(f"{name} has no declared provider")
+            kernel = state.profile.catalog.get(entry)
+            check_kernel(block, kernel, state)
+        elif any(str(key).startswith("flex.") for key in block.annotations):
+            raise ValueError(f"{name} has unexpected FLEX metadata")
+        owners.append(Owner(name, int(axes[0].dom.extent), 0, 1, kernel))
+    return tuple(owners)

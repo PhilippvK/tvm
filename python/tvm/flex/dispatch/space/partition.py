@@ -25,7 +25,7 @@ from tvm.meta_schedule import ExtractedTask
 from ..compiler.extraction import _tir_digest
 from ..model import _digest
 from .blocks import compatible_tir, owner
-from .model import Config, Group, Manifest
+from .model import Config, Group, Manifest, check_options
 
 
 def _contract(task, block):
@@ -101,10 +101,7 @@ def prepare(ex, config=Config(), *, seed):
     """Return a private extraction with versioned task and context identities."""
     if ex.generation is not None:
         raise ValueError("the extraction already has a space policy")
-    if type(seed) is not int or not 0 < seed < 2 ** 31:
-        raise ValueError("seed must be a positive signed 32-bit integer")
-    if not isinstance(config, Config):
-        raise ValueError("expected a serial Config")
+    check_options(config, seed)
     ex.study.validate(ex.assessment)
     groups, excluded = _partition(ex, config)
     tasks = {t.id: t for t in ex.study.tasks}

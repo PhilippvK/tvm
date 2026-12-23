@@ -99,3 +99,10 @@ class Manifest(_Document):
             if task in group.tasks:
                 return group
         raise ValueError(f"no context for {task}")
+
+
+def check_options(config, seed):
+    if type(seed) is not int or not 0 < seed < 2 ** 31:
+        raise ValueError("seed must be a positive signed 32-bit integer")
+    if not isinstance(config, Config):
+        raise ValueError("expected a serial Config")
