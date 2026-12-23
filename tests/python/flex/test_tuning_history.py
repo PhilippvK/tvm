@@ -1,0 +1,61 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Completed evidence must match the admitted candidate, including on restart."""
+
+from dataclasses import replace
+import pytest
+from tvm import meta_schedule as ms
+from tvm.flex.dispatch import compiler as fc, tuning
+
+from compiler_fixtures import get_task, one_dense
+from planning_fixtures import SCALAR, create, option_target, submit_fake
+from space_fixtures import choose, observation
+
+
+def test_rejects_mismatched_valid_candidate_on_the_same_task():
+    spec = create(target=SCALAR, budget=2)
+    db = ms.database.MemoryDatabase()
+    ledger = spec.built(spec.submit(spec.start()), compile_us=2)
+    alternate = spec.candidates[spec.plan.initial[1].id]
+    wrong = observation(db, spec.spaces, alternate, 1)
+    wrong = replace(wrong, trial=replace(wrong.trial, id=ledger.active.id))
+    rejected = spec.complete(ledger, wrong, database=db, run_us=4, wall_us=9)
+    assert rejected.attempts[0].reasons == ("candidate",)
+    accepted = submit_fake(spec, rejected, db, cost=5)
+    assert spec.report(accepted, database=db).selection.result.estimate.total_us == pytest.approx(5)
+    with pytest.raises(ValueError, match="evidence|history"):
+        spec.report(accepted, database=ms.database.MemoryDatabase())
+
+
+def test_compatible_looking_wrong_branch_and_incorrect_success_do_not_win(tmp_path):
+    spec = create(target=option_target(tmp_path / "local"))
+    db = ms.database.MemoryDatabase()
+    ex = spec.extraction
+    a = get_task(ex, "call0.i8_multi4")
+    b = get_task(ex, "call0.unrolled")
+    ctx = spec.spaces.for_task(b.id)
+    cand = choose(ctx, b.id)
+    wrong = observation(db, spec.spaces, cand, 1, task=a.id)
+    valid = observation(db, spec.spaces, cand, 6)
+    ledger = submit_fake(spec, spec.start(), db, cost=0.25, correct=False)
+    report = spec.report(ledger, database=db, observations=[wrong, valid])
+    assert report.selection.errors[wrong.id] == ("generator_branch",)
+    assert report.progress.failed == 1 and report.progress.completed == 0
+    assert report.selection.assignments["call0"].record == valid.id
+    assert report.selection.result.estimate.total_us == pytest.approx(6)
+    assert "correctness" in report.render() and "generator_branch" in report.render()
