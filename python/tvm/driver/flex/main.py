@@ -43,7 +43,7 @@ def _root(argv):
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("compile", "tune", "run", "micro", "db", "workload", "intrin"),
+        choices=("compile", "tune", "run", "micro", "db", "workload", "intrin", "validate"),
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     root = parser.parse_args(remaining)
@@ -125,6 +125,10 @@ def _main(argv):
     root = _root(argv)
     if not root.command:
         return 1
+    if root.command == "validate":
+        from . import plan_args
+
+        return plan_args.validate(root)
     if root.command == "intrin":
         from . import intrin
 

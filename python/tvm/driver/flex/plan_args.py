@@ -99,3 +99,56 @@ def requested(args):
             "Offline options require --flex-plan-only for tuning or --flex-replay for compilation."
         )
     return False
+
+
+def validate(root):
+    """Keep heavy compiler imports out of the help path."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="flex validate",
+        description="Check host outputs using synthetic timings only. No live tuning or device access.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("FILE", help="source model")
+    parser.add_argument("--target", required=True, help="FLEX host or portable CRT target string")
+    parser.add_argument(
+        "--recipe", required=True, metavar="JSON", help="versioned plan and synthetic observations"
+    )
+    parser.add_argument(
+        "--vectors", required=True, metavar="NPZ", help="model and physical task reference tensors"
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("-o", "--output", metavar="DIR", help="create a fresh session")
+    mode.add_argument(
+        "--resume", metavar="DIR", help="recover a session and continue from its next submission"
+    )
+    mode.add_argument(
+        "--verify",
+        metavar="DIR",
+        help="rebuild and recheck a completed session without writing evidence",
+    )
+    parser.add_argument(
+        "--steps", type=int, help="submit at most this many new attempts before stopping"
+    )
+    parser.add_argument("--mlf", metavar="TAR", help="publish a verified CRT model to a fresh path")
+    args = parser.parse_args(root.arguments)
+
+    from tvm.driver.tvmc import TVMCException, TVMCImportError
+    from tvm.error import TVMError
+    from tvm.flex import FlexTargetError
+
+    try:
+        if root.config != "default":
+            raise ValueError("use a versioned validation recipe instead of TVMC config")
+        from .validation import drive
+
+        drive(args)
+        return 0
+    except (ImportError, TVMCImportError) as err:
+        print(str(err), file=sys.stderr)
+        return 5
+    except (OSError, ValueError, TypeError, TVMCException, TVMError, FlexTargetError) as err:
+        print(f"flex validate error. {err}", file=sys.stderr)
+        return 4

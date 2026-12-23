@@ -53,6 +53,17 @@ class Session:
             state = journal.recover(folder, study, journal.load(folder))
         return cls(study, folder, state)
 
+    @classmethod
+    def open_completed(cls, study, folder):
+        """Open terminal evidence for verification without performing any recovery."""
+        folder = Path(folder).resolve()
+        with journal.locked(folder):
+            session = cls(study, folder, journal.load(folder))
+            session._checked()
+            if len(session.ledger.attempts) != session.planner.plan.budget:
+                raise ValueError("incomplete validation session")
+        return session
+
     @property
     def planner(self):
         return self.study.planner
