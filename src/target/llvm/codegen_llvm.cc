@@ -394,13 +394,44 @@ void CodeGenLLVM::HandleImport(const std::string& code) {
     mlib = llvm_target_->GetInstance().ParseIR(code);
   }
 
+  const bool flex_import = std::any_of(mlib->begin(), mlib->end(), [](const llvm::Function& f) {
+    return f.hasFnAttribute("tvm.flex.inline");
+  });
+  if (flex_import) {
+    CHECK(llvm::Triple(mlib->getTargetTriple()).str() == llvm_target_->GetTargetTriple())
+        << "FLEX import triple does not match the consuming target";
+    CHECK(mlib->getDataLayout() == llvm_target_->GetOrCreateTargetMachine()->createDataLayout())
+        << "FLEX import data layout does not match the consuming target";
+    CHECK(!llvm::verifyModule(*mlib, &llvm::errs())) << "Invalid FLEX LLVM import";
+  }
+
 #if TVM_LLVM_VERSION >= 210
   mlib->setTargetTriple(llvm::Triple(llvm_target_->GetTargetTriple()));
 #else
   mlib->setTargetTriple(llvm_target_->GetTargetTriple());
 #endif
   mlib->setDataLayout(llvm_target_->GetOrCreateTargetMachine()->createDataLayout());
-  // mark all the functions as force inline
+  if (flex_import) {
+    // FLEX uses content-derived names. Link-once definitions allow reuse across
+    // tiles and remain callable when the selected policy forbids inlining.
+    bool found_definition = false;
+    for (llvm::Function& f : mlib->functions()) {
+      if (f.isDeclaration()) continue;
+      CHECK(!found_definition && f.hasFnAttribute("tvm.flex.inline"))
+          << "Expected a single FLEX kernel definition";
+      found_definition = true;
+      auto mode = f.getFnAttribute("tvm.flex.inline").getValueAsString();
+      CHECK(mode == "default" || mode == "always" || mode == "never");
+      if (mode == "always") f.addFnAttr(llvm::Attribute::AlwaysInline);
+      if (mode == "never") f.addFnAttr(llvm::Attribute::NoInline);
+      f.removeFnAttr("tvm.flex.inline");
+      f.setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+    }
+    CHECK(found_definition) << "Missing FLEX kernel definition";
+    this->AddLinkModule(std::move(mlib));
+    return;
+  }
+  // Existing imports are always inlined.
   for (llvm::Function& f : mlib->functions()) {
     f.removeFnAttr(llvm::Attribute::OptimizeNone);
     f.removeFnAttr(llvm::Attribute::NoInline);

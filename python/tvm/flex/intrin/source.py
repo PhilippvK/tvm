@@ -1,0 +1,119 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Trusted C providers. All names, dimensions and annotations originate in validated records."""
+
+import re
+from .match import implementation_checks
+
+_CTYPES = {"int8": "int8_t", "float32": "float", "int32": "int32_t"}
+
+
+def _hints(options):
+    parts = []
+    for field, hint in (
+        ("unroll", "unroll_count"),
+        ("vectorize", "vectorize_width"),
+        ("interleave", "interleave_count"),
+    ):
+        size = getattr(options, field)
+        if size:
+            parts.append(f"{hint}({size})")
+    if parts:
+        yield "#ifdef __clang__"
+        yield "#pragma clang loop " + " ".join(parts)
+        yield "#endif"
+
+
+def _sum_lines(kernel):
+    op = kernel.instruction.op
+    out = _CTYPES[op.accumulator]
+    fixed = kernel.implementation.mode == "fixed"
+    for j in range(op.n):
+        acc = f"v{j}"
+        initial = "acc" if kernel.abi.passing == "value" else f"acc[{j}]"
+        yield f"{out} {acc} = {initial};"
+
+        def term(index):
+            return f"{acc} += ({out})a[{index}] * ({out})b[{j*op.k} + {index}];"
+
+        if fixed or kernel.options.explicit_unroll:
+            for i in range(op.k):
+                yield term(i)
+        else:
+            yield from _hints(kernel.options)
+            yield f"for (int i = 0; i < {op.k}; ++i) {{"
+            yield "  " + term("i")
+            yield "}"
+        yield f"return {acc};" if kernel.abi.passing == "value" else f"acc[{j}] = {acc};"
+
+
+def _smlad_lines():
+    # The low and high halfwords are explicitly sign extended. No aligned
+    # word loads, implementation-defined right shifts or aliasing tricks.
+    for ptr in ("a", "b"):
+        yield (
+            f"uint32_t {ptr}2 = (uint32_t)(uint16_t)(int16_t){ptr}[0] | "
+            f"((uint32_t)(uint16_t)(int16_t){ptr}[1] << 16);"
+        )
+    yield "return __builtin_arm_smlad(a2, b2, acc);"
+
+
+def source_code(kernel, symbol, *, external=False):
+    """Emit one guarded definition. Match the void* ABI used by TVM C forward declarations."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
+        raise ValueError(f"invalid C symbol {symbol!r}")
+    errors = list(implementation_checks(kernel))
+    if errors:
+        raise ValueError(f"{kernel.id}: {errors[0].detail}")
+    abi = kernel.abi
+    value = abi.passing == "value"
+    out = _CTYPES[abi.accumulator]
+    args = {
+        "a": "void* a_ptr",
+        "b": "void* b_ptr",
+        "acc": f"{out} acc" if value else "void* acc_ptr",
+    }
+    signature = ", ".join(args[name] for name in abi.order)
+    guard = f"TVM_FLEX_DEFINED_{symbol}"
+    prefix = "" if external else "static "
+    if kernel.options.inline == "never":
+        prefix += "__attribute__((noinline)) "
+    elif kernel.options.inline == "always":
+        prefix += "__attribute__((always_inline)) " + ("" if external else "inline ")
+    lines = [
+        "",
+        f"#ifndef {guard}",
+        f"#define {guard}",
+        "#include <stdint.h>",
+        "#ifdef __cplusplus",
+        'extern "C" {',
+        "#endif",
+        f"{prefix}{out if value else 'void'} {symbol}({signature}) {{",
+    ]
+    for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
+        t = _CTYPES[dtype]
+        lines.append(f"  const {t}* {name} = (const {t}*){name}_ptr;")
+    if not value:
+        lines.append(f"  {out}* acc = ({out}*)acc_ptr;")
+    if kernel.implementation.provider == "arm_smlad_v1":
+        body = _smlad_lines()
+    else:
+        body = _sum_lines(kernel)
+    lines.extend("  " + stmt for stmt in body)
+    lines.extend(["}", "#ifdef __cplusplus", "}", "#endif", "#endif", ""])
+    return "\n".join(lines)

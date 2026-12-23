@@ -741,6 +741,18 @@ TVM_REGISTER_GLOBAL("target.llvm_get_system_triple").set_body_typed([]() -> Stri
   return llvm::sys::getDefaultTargetTriple();
 });
 
+// Describe exactly the target machine that will consume imported LLVM IR.
+TVM_REGISTER_GLOBAL("target.llvm_get_target_layout")
+    .set_body_typed([](const Target& target) -> Array<String> {
+      CHECK_EQ(target->kind->name, "llvm");
+      auto instance = std::make_unique<LLVMInstance>();
+      LLVMTargetInfo info(*instance, target);
+      auto* machine = info.GetOrCreateTargetMachine();
+      const auto& triple = info.GetTargetTriple();
+      return {triple, llvm::Triple::normalize(triple),
+              machine->createDataLayout().getStringRepresentation()};
+    });
+
 TVM_REGISTER_GLOBAL("target.llvm_get_system_cpu").set_body_typed([]() -> String {
   return llvm::sys::getHostCPUName().str();
 });
