@@ -72,6 +72,7 @@ def run_layout(factory, expected_edges, equal=False, branch=False):
     graph = json.loads(factory.get_graph_json())
     names = [node["attrs"]["func_name"] for node in graph["nodes"] if node["op"] == "tvm_op"]
     assert sum("layout_transform" in name for name in names) == expected_edges
+    assert sum(i.call is None for i in factory.flex_manifest.invocations) == expected_edges
     x = np.arange(24, dtype="float32").reshape(1, 4, 2, 3) - 7
     a = conv(x, 4, 0)
     expected = [conv(a, 4 if equal else 8, 2)]

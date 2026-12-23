@@ -26,6 +26,7 @@ from ..layouts import Conversion
 from .extraction import _tir_digest
 from .history import checked_records
 from .source import prepare
+from .audit import Use, audit, ordered_uses
 
 
 class _Materializer:
@@ -35,6 +36,9 @@ class _Materializer:
         tasks = {t.id: t for t in ex.study.tasks}
         variants = {v.id: v for v in ex.study.variants}
         self.bindings = {}
+        self.uses = {}
+        self.expected = ()
+        source_names = {live: name for name, live in ex.source.preserved.items()}
         self.history = {}
         for region in ex.study.regions:
             for name in region.calls:
@@ -58,7 +62,14 @@ class _Materializer:
                 function = p.function.with_attr("flex.code", code)
                 if scheduled:
                     function = function.with_attr("flex.replay", 1)
-                self.bindings[name] = (function, p.arguments, task.layout, region.id)
+                use = Use(
+                    source_names[name],
+                    vid,
+                    task.id,
+                    assignment.record if assignment else None,
+                    code,
+                )
+                self.bindings[name] = (function, p.arguments, task.layout, region.id, use)
                 self.required.update(
                     edge.id for edge in variants[vid].charges if edge.kind == "conversion"
                 )
@@ -74,6 +85,7 @@ class _Materializer:
             fn = self.ex._views[key]
             code = _digest("conversion", _tir_digest(self.ex.edge_tasks[key].dispatched[0]))
             self.views[key] = relay.Call(fn.with_attr("flex.code", code), [value])
+            self.uses[self.views[key]] = Use(None, None, key, None, code)
         return self.views[key]
 
     def materialize(self, typed, graph, assessment):
@@ -98,7 +110,7 @@ class _Materializer:
         formats = {}
         for call in report.occurrences:
             work = report.workloads[call.workload_id]
-            function, args, layout, region = self.bindings[call.id]
+            function, args, layout, region, use = self.bindings[call.id]
             inputs = []
             for index in args:
                 if not isinstance(index, int):
@@ -121,6 +133,7 @@ class _Materializer:
                 inputs.append(value)
             output = Edge(call.id, 0)
             values[output] = relay.Call(function, inputs)
+            self.uses[values[output]] = use
             if layout:
                 formats[output] = (work.attributes["out_layout"], layout.output, region)
 
@@ -134,6 +147,7 @@ class _Materializer:
             return value
 
         body = restore(graph.refs[main.body])
+        self.expected = ordered_uses(body, self.uses)
         if self.views.keys() != self.required:
             raise ValueError("the extracted and materialized conversion sets disagree")
         typed["main"] = relay.function.FunctionWithFields(main, body=body)
@@ -149,7 +163,7 @@ def _build(ex, plan, records, mod_name):
         mod, params = prepare_lowering(
             ex._typed, {}, ex.target, ex.runtime, ex.config, plan=builder
         )
-        return relay.build_module._build_prepared(
+        factory = relay.build_module._build_prepared(
             mod,
             targets,
             autotvm.utils.EmptyContext(),
@@ -158,6 +172,8 @@ def _build(ex, plan, records, mod_name):
             runtime=ex.runtime,
             mod_name=mod_name,
         )
+        factory.flex_manifest = audit(factory, ex, builder.expected)
+        return factory
 
 
 def build_default(extraction, *, mod_name="default"):
