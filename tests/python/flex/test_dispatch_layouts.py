@@ -203,3 +203,48 @@ def test_per_channel_axes_are_physical(groups, shape, layout, axis):
         else:
             assert result.estimate.total_us is None
             assert issue in str(result.regions[0].candidates[0].reasons)
+
+
+def test_cross_region_fanout_requires_an_unconditional_shared_conversion():
+    x = relay.var("x", shape=(1, 4, 2, 3))
+
+    def conv(value):
+        return relay.nn.conv2d(
+            x,
+            relay.const(np.full((4, 4, 1, 1), value, dtype="float32")),
+            channels=4,
+            kernel_size=(1, 1),
+        )
+
+    a = assessment(tvm.IRModule.from_expr(relay.Tuple([conv(1), conv(2)])))
+    regions, tasks, variants = [], [], []
+    for c in a.report.occurrences:
+        r = region(a, c.id, c.id, numerical=FLOAT)
+        layout = d.conv_layout(a.report.workloads[c.workload_id], "NHWC", "HWIO")
+        t = task(
+            a, c.id, c.id, compute="conv2d", layout=layout, numerical=FLOAT, packing="transpose"
+        )
+        v = candidate(r, t)
+        edges = d.conversions(a, r, v, (t,))
+        regions.append(r)
+        tasks.append(t)
+        variants.append(replace(v, charges=tuple(d.Charge(e.id, "conversion", 2) for e in edges)))
+
+    with pytest.raises(ValueError, match="across regions"):
+        d.Study(snapshot(a), regions, tasks, variants)
+    shared = next(e for e in variants[0].charges if e.id.startswith("arg0."))
+    local = [replace(v, charges=tuple(e for e in v.charges if e != shared)) for v in variants]
+    st = d.Study(snapshot(a), regions, tasks, local, shared=(shared,))
+    trials = [trial(st, t, 3) for t in tasks]
+    # Two local output conversions, one common input view and two executions.
+    assert d.select(a, st, trials).estimate.total_us == 12
+    unknown = d.select(a, replace(st, shared=(replace(shared, us=None),)), trials)
+    assert unknown.estimate.total_us is None and unknown.estimate.known_us == 10
+    assert unknown.estimate.unresolved == ("edge:" + shared.id,)
+    more = [replace(t, id=t.id + ".plain", layout=None, packing=None) for t in tasks]
+    optional = [candidate(r, t) for r, t in zip(regions, more)]
+    conditional = replace(st, tasks=tasks + more, variants=local + optional)
+    with pytest.raises(ValueError, match="unconditional"):
+        d.select(a, conditional, trials)
+    with pytest.raises(ValueError, match="unconditional"):
+        d.select(a, replace(st, shared=(replace(shared, id="bogus"),)), trials)

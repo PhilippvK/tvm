@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import replace
 from fractions import Fraction
 
-from .eligibility import check_variant
+from .eligibility import check_edges, check_variant
 from .model import CONTROLS, _digest
 from .records import review
 from .result import Assignment, Counts, Decision, Estimate, Result, Row, StepCost
@@ -202,6 +202,7 @@ def select(assessment, study, trials, *, baseline="both"):
     by_region = defaultdict(list)
     for variant in study.variants:
         by_region[variant.region].append(variant)
+    edges = check_edges(assessment, study, by_region)
     calls = {c.id: c for c in assessment.report.occurrences}
     layers = {layer.occurrence_id: layer for layer in assessment.layers}
     tasks = {t.id: t for t in study.tasks}
@@ -217,6 +218,7 @@ def select(assessment, study, trials, *, baseline="both"):
                     assessment, study.snapshot.resources, region, variant, tasks, calls, layers
                 )
             )
+            blocked.extend(edges[variant.id])
             row, costs[variant.id] = _row(variant, tasks, by_task, blocked, controls)
             rows.append(row)
             eligible += row.status in ("measured", "unmeasured")

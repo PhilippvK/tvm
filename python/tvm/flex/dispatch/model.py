@@ -440,11 +440,17 @@ class Study(_Document):
         shared = {edge.id for edge in self.shared}
         controls = set()
         alternatives = {}
+        owners = {}
         for v in self.variants:
             if v.region not in regions:
                 raise ValueError(f"{v.id} refers to unknown region {v.region}")
             if shared.intersection(edge.id for edge in v.charges):
                 raise ValueError(f"{v.id} duplicates shared work")
+            for edge in v.charges:
+                if owners.setdefault(edge.id, v.region) != v.region:
+                    raise ValueError(
+                        f"{edge.id} occurs across regions. Share fixed work or group dependent alternatives"
+                    )
             if v.control:
                 if (v.region, v.control) in controls:
                     raise ValueError(f"duplicate {v.control} control for {v.region}")

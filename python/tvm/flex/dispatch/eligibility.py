@@ -90,13 +90,29 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 yield from _kernel(assessment.resolution, task, layer)
             if task.layout is not None:
                 yield from layer.rewrite_blockers
-    try:
-        required = {e.id for e in conversions(assessment, region, variant, tasks.values())}
-    except ValueError as err:
-        yield str(err)
-    else:
-        provided = {e.id for e in variant.charges if e.kind == "conversion"}
-        for edge in sorted(required - provided):
-            yield f"missing conversion {edge}"
-        for edge in sorted(provided - required):
-            yield f"unexpected conversion {edge}"
+
+
+def check_edges(assessment, study, by_region):
+    """Deduplicate common views only when some fixed boundary always requires them."""
+    shared = {e.id for e in study.shared if e.kind == "conversion"}
+    guaranteed = set()
+    issues = {}
+    for region in study.regions:
+        variants = by_region[region.id]
+        common = set(shared) if variants else set()
+        for v in variants:
+            try:
+                required = {e.id for e in conversions(assessment, region, v, study.tasks)}
+            except ValueError as err:
+                issues[v.id] = [str(err)]
+                common.clear()
+                continue
+            common.intersection_update(required)
+            provided = {e.id for e in v.charges if e.kind == "conversion"}
+            issues[v.id] = [
+                f"missing conversion {edge}" for edge in sorted(required - provided - shared)
+            ] + [f"unexpected conversion {edge}" for edge in sorted(provided - required)]
+        guaranteed.update(common)
+    if shared - guaranteed:
+        raise ValueError(f"shared conversions must be unconditional: {sorted(shared - guaranteed)}")
+    return issues
