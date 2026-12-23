@@ -33,7 +33,17 @@ HOST = "-device=flex_cpu -profile=host_scalar -intrinsics=portable_dotp,portable
 M4 = "-device=flex_cpu -profile=cortex_m4 -intrinsics=packed_dotp"
 
 
+def _catalog_modules():
+    return {
+        name
+        for name in tuple(sys.modules)
+        if name == "tvm.tir.tensor_intrin" or name.startswith("tvm.tir.tensor_intrin.")
+    }
+
+
 def test_registration_is_local_and_idempotent():
+    # Earlier TuneContexts can load the catalog. test_intrin_worker checks a fresh process.
+    before = _catalog_modules()
     state = resolve("c " + HOST)
     name = "flex_" + artifact(state, "i8_multi4").key
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -41,7 +51,7 @@ def test_registration_is_local_and_idempotent():
     assert all(b.name == name for b in bindings)
     intrinsic = tir.TensorIntrin.get(name)
     assert intrinsic.desc and intrinsic.impl
-    assert "tvm.tir.tensor_intrin" not in sys.modules
+    assert _catalog_modules() == before
     # Match the actual cached definition instead of accepting any existing registration.
     tir.TensorIntrin.register(name, intrinsic.desc, intrinsic.desc, override=True)
     try:
