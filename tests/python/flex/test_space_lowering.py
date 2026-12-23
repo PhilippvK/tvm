@@ -115,3 +115,35 @@ def test_dynamic_kernel_observes_each_runtime_weight(kind, tmp_path):
         w = np.arange(32, dtype="int8").reshape(4, 8) + offset
         rt.run(x=data, w=w)
         np.testing.assert_array_equal(rt.get_output(0).numpy(), data.astype("int32") @ w.T)
+
+
+@pytest.mark.parametrize("leading", [(), (2,)])
+@pytest.mark.parametrize("order", ["mn", "nm"])
+def test_split_rows_are_adjacent_and_preserve_batch_axes(order, leading):
+    from tvm import relay
+
+    shape = leading + (12, 8)
+    x = relay.var("x", shape=shape, dtype="int8")
+    weights = np.arange(40, dtype="int8").reshape(5, 8)
+    mod = tvm.IRModule.from_expr(relay.nn.dense(x, relay.const(weights), out_dtype="int32"))
+    config = space.Config(rules=("tiled",), orders=(order,), row_tiles=(3,), unroll=(3,))
+    study = space.create(extract(mod), config, seed=8)
+    ex = study.extraction
+    task = get_task(ex, "call0.scalar")
+    context = study.for_task(task.id)
+    schedules = context.context.generate_design_space()
+    assert len(schedules) == 2
+    for sch in schedules:
+        loops = sch.get_loops(sch.get_block("flex_dense"))
+        actual = tuple(int(sch.get(loop).extent) for loop in loops)
+        assert actual == leading + ((4, 3, 5, 8) if order == "mn" else (5, 4, 3, 8))
+    candidate = choose(context, task.id)
+    db = ms.database.MemoryDatabase()
+    obs = observation(db, study, candidate, 5)
+    plan = fc.select(ex, [obs], database=db)
+    assert not plan.errors
+    factory = fc.build(ex, plan, database=db)
+    graph = graph_executor.GraphModule(factory["default"](tvm.cpu()))
+    data = np.arange(np.prod(shape), dtype="int8").reshape(shape)
+    graph.run(x=data)
+    np.testing.assert_array_equal(graph.get_output(0).numpy(), data.astype("int32") @ weights.T)

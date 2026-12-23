@@ -95,23 +95,46 @@ def test_dense_choice_executes_and_counts_once(kind, variant, tmp_path):
     )
 
 
-def test_pointwise_scalar_and_packed_outputs():
-    from test_dispatch_pointwise import choices, run_layout
+@pytest.mark.parametrize("kind", ["llvm", "c"])
+@pytest.mark.parametrize("price,winner,expected", [(0.5, "chain.YX", 7), (2, "chain.XX", 9)])
+def test_pointwise_scalar_and_packed_outputs(kind, price, winner, expected, tmp_path):
+    from test_dispatch_pointwise import choices, conv, run_layout
 
     mod = conv_graph()
-    groups = choices(mod, ("YX",), kernels={("YX", 0): "f32_dot4"})
-    base = extract(mod, groups=groups, conversion_us=0.5, numerical=FLOAT)
+    groups = choices(mod, ("XX", "YX"), kernels={("YX", 0): "f32_dot4"})
+    base = extract(
+        mod, target=CPU.replace("llvm", kind), groups=groups, conversion_us=price, numerical=FLOAT
+    )
     study = space.create(base, seed=2)
     ex = study.extraction
     db = ms.database.MemoryDatabase()
-    observations = []
-    for i, cost in enumerate((2, 4)):
-        t = get_task(ex, "chain.YX", i)
-        candidate = choose(study.for_task(t.id), t.id)
-        observations.append(observation(db, study, candidate, cost))
-    selection = fc.select(ex, observations, database=db)
-    assert selection.result.estimate.total_us == pytest.approx(7)
-    run_layout(fc.build(ex, selection, database=db), 2)
+    observations = {}
+    for branch, costs in [("chain.XX", (5, 4)), ("chain.YX", (2, 4))]:
+        for i, cost in enumerate(costs):
+            task = get_task(ex, branch, i)
+            if task.id not in observations:
+                candidate = choose(study.for_task(task.id), task.id)
+                observations[task.id] = observation(db, study, candidate, cost)
+    selection = fc.select(ex, observations.values(), database=db)
+    assert not selection.errors
+    assert selection.result.estimate.total_us == pytest.approx(expected)
+    assert selection.result.regions[0].winner == winner
+    factory = fc.build(ex, selection, database=db)
+    invocations = factory.flex_manifest.invocations
+    assert {i.variant for i in invocations if i.call is not None} == {winner}
+    edges = 2 if winner == "chain.YX" else 0
+    assert sum(i.call is None for i in invocations) == edges
+    if kind == "llvm":
+        run_layout(factory, edges)
+    else:
+        path = str(tmp_path / "pointwise.so")
+        factory.export_library(path, cc="gcc")
+        rt = graph_executor.GraphModule(tvm.runtime.load_module(path)["default"](tvm.cpu()))
+        x = np.arange(24, dtype="float32").reshape(1, 4, 2, 3) - 7
+        rt.run(data=x)
+        np.testing.assert_allclose(
+            rt.get_output(0).numpy(), conv(conv(x, 4, 0), 8, 2), rtol=1e-5, atol=1e-6
+        )
 
 
 def test_generator_contract_and_decisions_are_mandatory():
@@ -163,3 +186,28 @@ def test_simple_and_unsupported_work_keep_fixed_and_identity_controls():
     assert plan.errors == {scalar.id: ("generator_excluded",)}
     assert plan.assignments["call0"].record == trivial.id
     assert fc.build(ex, plan, database=db).flex_manifest.invocations[0].record == trivial.id
+
+
+def test_mutating_a_completed_trace_preserves_its_branch_and_replays():
+    study = space.create(
+        extract(one_dense(m=12)), space.Config(row_tiles=(1, 3), unroll=()), seed=33
+    )
+    ex = study.extraction
+    task = get_task(ex, "call0.i8_multi4")
+    ctx = study.for_task(task.id)
+    cand = choose(ctx, task.id)
+    mutate = next(iter(ctx.context.space_generator.mutator_probs))
+    changed = mutate.apply(cand.trace)
+    assert changed and all(i.kind.name != "EnterPostproc" for i in changed.insts)
+    sch = tvm.tir.Schedule(ctx.context.mod)
+    changed.apply_to_schedule(sch, remove_postproc=False)
+    report = ctx.process([sch])
+    assert not report.rejected
+    (selected,) = report.candidates
+    assert selected.digest != cand.digest
+    db = ms.database.MemoryDatabase()
+    trials = [observation(db, study, cand, 8), observation(db, study, selected, 4)]
+    result = fc.select(ex, trials, database=db)
+    assert not result.errors
+    assert result.assignments["call0"].record == trials[1].id
+    assert result.scheduled[trials[1].id] == selected.digest

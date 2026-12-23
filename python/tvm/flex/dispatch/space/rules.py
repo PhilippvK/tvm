@@ -157,6 +157,9 @@ def prefix(policy, recipe, factor, mod=None):
         loops = schedule.get_loops(rv)
         row = loops[block.row_axis]
         col = loops[block.col_axis]
+        # Reorder intact axes so both parts of the row stay adjacent after splitting.
+        if (block.row_axis < block.col_axis) != (recipe.order == "mn"):
+            schedule.reorder(*((row, col) if recipe.order == "mn" else (col, row)))
         if factor is not None:
             factors = schedule.sample_perfect_tile(
                 row,
@@ -164,11 +167,9 @@ def prefix(policy, recipe, factor, mod=None):
                 max_innermost_factor=max(policy.config.row_tiles),
                 decision=[block.rows // factor, factor],
             )
-            row, inner = schedule.split(row, factors=factors)
+            _, inner = schedule.split(row, factors=factors)
             if recipe.unroll:
                 schedule.unroll(inner)
-        if (block.row_axis < block.col_axis) != (recipe.order == "mn"):
-            schedule.reorder(*((row, col) if recipe.order == "mn" else (col, row)))
     return schedule
 
 

@@ -115,6 +115,11 @@ def owner(ex, task):
             raise ValueError(f"expected exactly one {name} owner")
         return None
     block = blocks[0]
+    if name == "flex_dense":
+        # The last two spatial axes are M and N. Preserve all leading batch axes.
+        row, col = len(block.iter_vars) - 3, len(block.iter_vars) - 2
+        if row < 0:
+            return None
     if kernel:
         check_kernel(block, kernel, state)
     return Owner(name, int(block.iter_vars[row].dom.extent), row, col, kernel)
