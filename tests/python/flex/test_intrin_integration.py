@@ -156,3 +156,93 @@ def test_arm_llvm_aot(tmp_path, profile):
             module.save(str(path))
             code.append(subprocess.check_output(["llvm-objdump-18", "-d", str(path)], text=True))
     assert any("smlad" in asm.lower() for asm in code)
+
+
+@pytest.mark.parametrize("interface", ["c", "packed"])
+def test_crt_archive_on_host(tmp_path, interface):
+    """Compile the generated MLF sources unmodified and execute the AOT entry point."""
+    direct = interface == "c"
+    executor = Executor("aot", {"interface-api": interface, "unpacked-api": direct})
+    runtime = Runtime("crt", {"system-lib": not direct})
+    path = tmp_path / "host-crt.tar"
+    target = "c -device=flex_cpu -profile=portable_crt -intrinsics=portable_multi_dotp"
+    flex.compile(
+        model(),
+        target=target,
+        output_format="mlf",
+        package_path=str(path),
+        executor=executor,
+        runtime=runtime,
+    )
+    with tarfile.open(path) as archive:
+        for name in archive.getnames():
+            if name.startswith(("./codegen/host/", "./runtime/include/")) and name.endswith(
+                (".c", ".h")
+            ):
+                dest = tmp_path / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(archive.extractfile(name).read())
+    host = tmp_path / "codegen/host"
+    sources = list((host / "src").glob("*.c"))
+    assert any("flex_uk_" in src.read_text() for src in sources)
+    # The system library registry requires TVM's packed ABI. The direct C
+    # interface is linked against the generated application header instead.
+    driver = r"""
+#include <stdint.h>
+#ifdef DIRECT
+#include <tvmgen_default.h>
+#else
+#include <tvm/runtime/c_runtime_api.h>
+int32_t tvmgen_default_run(TVMValue*, int*, int, TVMValue*, int*, void*);
+#endif
+int main(void) {
+  _Alignas(64) int8_t x[24];
+  _Alignas(64) int32_t y[24];
+  for (int i = 0; i < 24; ++i) {
+    x[i] = i - 11;
+    y[i] = 123456;
+  }
+#ifdef DIRECT
+  struct tvmgen_default_inputs inputs = {.x=x};
+  struct tvmgen_default_outputs outputs = {.output=y};
+  if (tvmgen_default_run(&inputs, &outputs)) return 1;
+#else
+  int64_t shape[] = {3, 8};
+  DLTensor input = {x, {kDLCPU, 0}, 2, {kDLInt, 8, 1}, shape, 0, 0};
+  DLTensor output = {y, {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, 0, 0};
+  TVMValue args[] = {{.v_handle=&input}, {.v_handle=&output}};
+  int types[] = {kTVMDLTensorHandle, kTVMDLTensorHandle};
+  TVMValue result;
+  int result_type;
+  if (tvmgen_default_run(args, types, 2, &result, &result_type, 0)) return 1;
+#endif
+  for (int m = 0; m < 3; ++m)
+    for (int n = 0; n < 8; ++n) {
+      int32_t expected = n;
+      for (int k = 0; k < 8; ++k)
+        expected += x[m*8+k] * (n*8+k-32);
+      if (y[m*8+n] != expected) return 2;
+    }
+  return 0;
+}
+"""
+    exe = tmp_path / "application"
+    flags = ["-DDIRECT"] if direct else []
+    cmd = [
+        "gcc",
+        "-O2",
+        "-std=c11",
+        *flags,
+        "-I",
+        host / "include",
+        "-I",
+        tmp_path / "runtime/include",
+        *sources,
+        "-x",
+        "c",
+        "-",
+        "-o",
+        exe,
+    ]
+    subprocess.run(cmd, input=driver, text=True, check=True)
+    subprocess.run([exe], check=True)
