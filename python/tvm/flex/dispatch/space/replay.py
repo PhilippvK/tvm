@@ -19,6 +19,8 @@
 
 from dataclasses import replace
 
+from ...intrin.artifact import artifact
+from ...intrin.tensorize import Binding
 from .partition import _bind
 from .postproc import finish
 from .rules import Recipe, TAG, prefix, program
@@ -88,6 +90,33 @@ def _factor(recipe, decisions):
     return factors[0]
 
 
+def _matching_artifacts(policy, recipe, record):
+    """Check all declared import bytes and call identities before touching the registry."""
+    expected = []
+    names = []
+    imported = set()
+    for owner in policy.choice(recipe.task).owners:
+        if owner.kernel:
+            code = artifact(policy.state, owner.kernel.id)
+            binding = Binding(owner.kernel, code, embed_import=False)
+            names.append(binding.name)
+            expected.append(("flex.artifact_digest", '"' + code.integrity + '"'))
+            if code.key not in imported:
+                expected.append(("pragma_" + code.pragma, '"' + code.payload + '"'))
+                imported.add(code.key)
+    found = []
+    for kind, inputs, attrs, _ in record.instructions:
+        if (
+            kind == "Annotate"
+            and attrs
+            and attrs[0] in ("flex.artifact_digest", "pragma_import_c", "pragma_import_llvm")
+        ):
+            if len(inputs) != 2 or len(attrs) != 1:
+                return False
+            found.append((attrs[0], inputs[1]))
+    return found == expected and record.intrinsics == names
+
+
 def expected_program(ex, group, task, record):
     """Regenerate the entire serial trace independently, including imports and options."""
     try:
@@ -103,7 +132,9 @@ def expected_program(ex, group, task, record):
             return None, "generator_trace"
     except (ValueError, TypeError):
         return None, "generator_trace"
-    # This point is the first time a worker may resolve the requested provider.
+    if not _matching_artifacts(policy, recipe, record):
+        return None, "generator_trace"
+    # Only the chosen verified artifacts may enter a worker's registry.
     finish(policy, sch)
     if sch.trace.as_json() != record.trace:
         return None, "generator_trace"

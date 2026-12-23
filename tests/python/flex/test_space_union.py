@@ -81,3 +81,25 @@ def test_options_share_a_real_context_and_replay_both_providers(tmp_path, kind):
     assert result.assignments["call0"].task == b.id and result.estimate.total_us == pytest.approx(4)
     with pytest.raises(ValueError, match="stale"):
         fc.build(separate.extraction, selection, database=db)
+
+
+def test_changed_and_missing_provider_do_not_reuse_winning_trace(tmp_path):
+    study = space.create(extract(one_dense(), target=option_target(tmp_path / "local")), seed=73)
+    ex = study.extraction
+    task = get_task(ex, "call0.unrolled")
+    candidate = choose(study.for_task(task.id), task.id)
+    db = ms.database.MemoryDatabase()
+    obs = observation(db, study, candidate, 1)
+    original = fc.select(ex, [obs], database=db)
+    assert not original.errors
+    for new_base in (
+        extract(one_dense()),
+        extract(one_dense(), target=option_target(tmp_path / "changed", changed=True)),
+    ):
+        updated = space.prepare(new_base, seed=73)
+        rejected = fc.select(updated, [obs], database=db)
+        assert "catalog" in rejected.errors[obs.id]
+        assert "unknown_task" in rejected.errors[obs.id]
+        assert not rejected.scheduled
+        with pytest.raises(ValueError, match="stale"):
+            fc.build(updated, original, database=db)

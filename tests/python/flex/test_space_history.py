@@ -211,3 +211,32 @@ def test_mutating_a_completed_trace_preserves_its_branch_and_replays():
     assert not result.errors
     assert result.assignments["call0"].record == trials[1].id
     assert result.scheduled[trials[1].id] == selected.digest
+
+
+@pytest.mark.parametrize("kind", ["llvm", "c"])
+def test_tampered_import_and_artifact_are_checked_before_registration(kind, monkeypatch):
+    from tvm.flex.dispatch.space import postproc
+
+    study = space.create(extract(one_dense(), target=CPU.replace("llvm", kind)), seed=71)
+    ex = study.extraction
+    task = get_task(ex, "call0.i8_multi4")
+    candidate = choose(study.for_task(task.id), task.id)
+    db = ms.database.MemoryDatabase()
+    observation(db, study, candidate, 5)
+    (record,) = db.get_all_tuning_records()
+    observations = []
+    for key in ("flex.artifact_digest", "pragma_import_" + kind):
+        payload = record.as_json()
+        inst = next(i for i in payload[0][0] if i[0] == "Annotate" and i[2] == [key])
+        inst[1][1] = '"tampered"'
+        forged = ms.database.TuningRecord.from_json(payload, record.workload)
+        db.commit_tuning_record(forged)
+        observations.append(fc.observe(ex, task.id, forged, correct=True, launch_ok=True))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unvalidated payload reached registration")
+
+    monkeypatch.setattr(postproc, "register", unexpected)
+    audit = fc.select(ex, observations, database=db)
+    assert audit.errors == {row.id: ("generator_trace",) for row in observations}
+    assert not audit.scheduled
