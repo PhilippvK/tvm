@@ -305,6 +305,27 @@ def test_call_packed():
     check_global_packed_func()
 
 
+def test_private_parallel_launch_needs_status():
+    """Private void helpers work serially, but cannot propagate a launch error."""
+
+    @I.ir_module
+    class mod:
+        @T.prim_func
+        def main(A: T.Buffer(16, dtype="float32")):
+            mod.subroutine(A.data)
+
+        @T.prim_func(private=True)
+        def subroutine(data: T.handle("float32")):
+            A = T.decl_buffer(16, dtype="float32", data=data)
+            for i in T.parallel(16):
+                A[i] = 42.0
+
+    assert "TVMBackendParallelLaunch(" not in tvm.build(mod, target="c").get_source()
+    with tvm.transform.PassContext(config={"tir.aot_preserve_parallel_for": True}):
+        with pytest.raises(tvm.TVMError, match="subroutine.*cannot propagate a parallel launch"):
+            tvm.build(mod, target="c")
+
+
 def test_subroutine_call():
     @I.ir_module
     class mod:

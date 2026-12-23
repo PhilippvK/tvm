@@ -192,6 +192,7 @@ class CodeGenC : public ExprFunctor<void(const PrimExpr&, std::ostream&)>,
   // todo start
   std::string current_function_name_;
   int parallel_region_counter_{0};
+  bool can_return_launch_status_{false};
   void EmitStackAllocationDecl(const tir::AllocateNode* op);
   void EmitSerialFor(const tir::ForNode* op);
   void EmitRestrictedParallelLaunch(const tir::ForNode* op);

@@ -163,6 +163,10 @@ void CodeGenC::AddFunction(const GlobalVar& gvar, const PrimFunc& f) {
   auto function_name = GetFunctionName(gvar);
   current_function_name_ = function_name;
   parallel_region_counter_ = 0;
+  // A private helper may return void or a computed value instead of an API status.
+  const auto* ret = f->ret_type.as<PrimTypeNode>();
+  can_return_launch_status_ = f->GetAttr<String>(tvm::attr::kGlobalSymbol).defined() && ret &&
+                              ret->dtype == DataType::Int(32);
 
   // clear previous generated state.
   InitFuncState(f);
@@ -1111,6 +1115,9 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
   // TODO: make optional feature?
   // LOG(INFO) << "EmitRestrictedParallelLaunch";
   ICHECK(is_zero(op->min));
+  CHECK(can_return_launch_status_)
+      << "Function " << current_function_name_
+      << " cannot propagate a parallel launch failure. A public int32 status return is required.";
   ICHECK(!parallel_codegen_active_)
       << "Nested parallel loops are not supported by restricted CodeGenC parallel lowering";
   // LOG(INFO) << "current_function_name_=" << current_function_name_;
@@ -1241,7 +1248,8 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
   }
 
   PrintIndent();
-  stream << "TVMBackendParallelLaunch(" << lambda_name << ", &" << closure_name << ", 0);\n";
+  stream << "if (TVMBackendParallelLaunch(" << lambda_name << ", &" << closure_name
+         << ", 0) != 0) return -1;\n";
 }
 
 // void CodeGenC::VisitStmt_(const ForNode* op) {
