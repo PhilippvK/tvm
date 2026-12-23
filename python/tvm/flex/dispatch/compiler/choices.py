@@ -1,0 +1,122 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Finite implementation choices at fixed, disjoint Relay boundaries."""
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+from ..._schema import _Node
+from ..model import CONTROLS, ConvLayout, Region, _calls, _required, _unique
+
+
+@dataclass(frozen=True)
+class Implementation(_Node):
+    """The scalar compute or a specific kernel in the requested physical layout."""
+
+    kernel: Optional[str] = None
+    layout: Optional[ConvLayout] = None
+
+    def _check(self):
+        if self.kernel is not None:
+            _required(self, "kernel")
+
+
+@dataclass(frozen=True)
+class Alternative(_Node):
+    """One implementation per source call, in the group's source order."""
+
+    id: str
+    implementations: Tuple[Implementation, ...]
+    priority: int = 0
+
+    def _check(self):
+        _required(self, "id")
+
+    @property
+    def control(self):
+        return self.id if self.id in CONTROLS else None
+
+    def mode(self, impl):
+        if self.control == "default":
+            return "fixed"
+        if self.control == "trivial":
+            return "identity"
+        return "tensorize" if impl.kernel else "serial"
+
+
+@dataclass(frozen=True)
+class Group(_Node):
+    """Explicit region choices in addition to the two compiler-provided controls."""
+
+    id: str
+    calls: Tuple[str, ...]
+    alternatives: Tuple[Alternative, ...]
+
+    def _check(self):
+        _required(self, "id")
+        _calls(self.calls)
+        _unique((opt.id for opt in self.alternatives), "alternative")
+        for opt in self.alternatives:
+            if opt.control or len(opt.implementations) != len(self.calls):
+                raise ValueError(
+                    f"{opt.id} needs a non-control name and one implementation per source"
+                )
+
+
+def groups_for(assessment, groups, numerical, desired_layout):
+    """Supply automatic one-call regions for all uncovered occurrences."""
+    state = assessment.resolution
+    layers = {layer.occurrence_id: layer for layer in assessment.layers}
+    explicit = {name for group in groups for name in group.calls}
+    if sum(len(g.calls) for g in groups) != len(explicit):
+        raise ValueError("overlapping groups")
+    pending = list(groups)
+    for name, layer in layers.items():
+        if name in explicit:
+            continue
+        options = [Alternative("scalar", (Implementation(),))]
+        for c in layer.candidates:
+            if not c.reasons:
+                key = c.kernel_id
+                options.append(
+                    Alternative(
+                        key, (Implementation(key),), state.profile.catalog.get(key).priority
+                    )
+                )
+        pending.append(Group(name, (name,), options))
+    _unique((g.id for g in pending), "group")
+    for group in pending:
+        r = Region.bind(
+            assessment, group.id, group.calls, numerical=numerical, fallback=group.id + ".default"
+        )
+        if r.calls != group.calls:
+            raise ValueError(f"{r.id} requires calls in source order")
+        default = Alternative("default", tuple(Implementation(layers[n].selected) for n in r.calls))
+        trivial = Alternative("trivial", tuple(Implementation() for n in r.calls))
+        choices = (default, trivial, *group.alternatives)
+        if desired_layout is not None:
+            for opt in choices:
+                for name, impl in zip(r.calls, opt.implementations):
+                    work = assessment.report.workloads[layers[name].workload_id]
+                    if "data_layout" in work.attributes:
+                        layout = impl.layout.data if impl.layout else work.attributes["data_layout"]
+                        if layout != desired_layout:
+                            raise ValueError(
+                                f"global layout {desired_layout} conflicts with {name} in {opt.id}"
+                            )
+        yield r, choices

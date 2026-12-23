@@ -30,8 +30,10 @@ from tvm.relay.backend import Executor, Runtime
 from tvm.tir.analysis import estimate_tir_flops
 
 from ...target.legality import Assessment, _checked_graph
-from ..model import Region, Resources, Snapshot, Step, Study, Task, Variant, _digest
-from .materialize import Primitive, primitive
+from ..layouts import conversions
+from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
+from .materialize import Primitive, primitive, conversion_primitive
+from .choices import groups_for
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,8 @@ class Extraction:
     assessment: Assessment
     study: Study
     tasks: Mapping[str, ExtractedTask]
+    edge_tasks: Mapping[str, ExtractedTask]
+    _views: Mapping[str, relay.Function]
     search_tasks: Tuple[str, ...]
     links: Tuple[Link, ...]
     target: tvm.target.Target
@@ -62,23 +66,13 @@ class Extraction:
     _primitives: Mapping[Tuple[str, str], Primitive]
 
 
-def _automatic(layer, state):
-    # The unmodified priority choice and scalar identity are separate controls.
-    yield "default", layer.selected, "fixed", 0
-    yield "trivial", None, "identity", 0
-    yield "scalar", None, "serial", 0
-    for candidate in layer.candidates:
-        if not candidate.reasons:
-            key = candidate.kernel_id
-            yield key, key, "tensorize", state.profile.catalog.get(key).priority
-
-
 def _tir_digest(mod):
     # Compare structural equality as well before sharing or replaying a record.
     return _digest("tir", mod.script(show_meta=True))
 
 
-def _bind(assessment, occurrence, native, expr, kernel, mode, abi, numerical, proof, config):
+def _bind(assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config):
+    kernel = impl.kernel
     task = Task.bind(
         assessment,
         "pending",
@@ -94,7 +88,8 @@ def _bind(assessment, occurrence, native, expr, kernel, mode, abi, numerical, pr
         packing=expr.packing,
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
-        options=config,
+        options=dict(config, physical_workload=expr.physical) if impl.layout else config,
+        layout=impl.layout,
     )
     return replace(task, id=f"{kernel or 'scalar'}.{mode}.{task.digest[:16]}")
 
@@ -104,6 +99,16 @@ def _infer(primitives):
     mod = tvm.IRModule({f"f{i}": p.function for i, p in enumerate(primitives)})
     typed = relay.transform.InferType()(mod)
     return [replace(p, function=typed[f"f{i}"]) for i, p in enumerate(primitives)]
+
+
+def _lower(bodies, target, config):
+    if not bodies:
+        return {}
+    typed = _infer(bodies.values())
+    extracted = _extract_flex_primitives([p.function for p in typed], target, config)
+    if len(extracted) != len(typed):
+        raise ValueError("incomplete FLEX extraction")
+    return dict(zip(bodies, zip(typed, extracted)))
 
 
 def extract(
@@ -119,8 +124,17 @@ def extract(
     reuse_proof=None,
     include_simple_tasks=False,
     pass_config=None,
+    groups=(),
+    conversion_us=None,
+    desired_layout=None,
 ):
-    """Extract native unscheduled modules and per-occurrence choices. Runs no tuner."""
+    """Extract unscheduled modules and source mappings without running a tuner.
+
+    A Group supplies complete alternatives for its calls. Remaining calls
+    receive automatic one-call regions. Conversion prices may be a fixed
+    duration in microseconds or a mapping by Conversion.id. Unpriced work
+    is unmeasured. The returned search filter never drops a required step.
+    """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
         raise ValueError("planned extraction requires -device=flex_cpu")
@@ -142,29 +156,34 @@ def extract(
         protocol=protocol,
         resources=Resources(a.resolution.runtime.mode, 1, 0),
     )
+    specs = list(groups_for(a, tuple(groups), numerical, desired_layout))
     calls = {
         ref.source: c
         for c, ref in graph.refs.items()
         if isinstance(c, relay.Call) and hasattr(ref, "source")
     }
-    regions = []
-    pending = []
-    constants = {}
-    bodies = []
-    for occ, layer in zip(a.report.occurrences, a.layers):
-        region = Region.bind(
-            a, occ.id, (occ.id,), numerical=numerical, fallback=occ.id + ".default"
-        )
-        regions.append(region)
-        for label, kernel, mode, priority in _automatic(layer, a.resolution):
-            bodies.append(primitive(calls[occ.id], occ, a, graph, constants, kernel))
-            pending.append((region, occ, label, kernel, mode, priority))
-
+    occurrences = {c.id: c for c in a.report.occurrences}
+    if set(calls) != set(occurrences):
+        raise ValueError("planned lowering needs a unique tensor output for each source call")
+    bodies, constants = {}, {}
     with tvm.transform.PassContext(opt_level=0, config=config):
-        bodies = _infer(bodies)
-    extracted = _extract_flex_primitives([p.function for p in bodies], target, config)
-    if len(extracted) != len(pending):
-        raise ValueError("incomplete FLEX extraction")
+        for region, options in specs:
+            for opt in options:
+                for name, impl in zip(region.calls, opt.implementations):
+                    key = (name, impl.to_json())
+                    if key not in bodies:
+                        bodies[key] = primitive(
+                            calls[name],
+                            occurrences[name],
+                            a,
+                            graph,
+                            constants,
+                            impl,
+                            target,
+                            runtime,
+                            config,
+                        )
+        components = _lower(bodies, target, config)
     abi = f"{executor}/{runtime}"
     variants = []
     tasks = {}
@@ -173,25 +192,53 @@ def extract(
     sites = defaultdict(set)
     links = []
     search = set()
-    for (region, occ, label, kernel, mode, priority), native, p in zip(pending, extracted, bodies):
-        t = _bind(a, occ, native, p, kernel, mode, abi, numerical, reuse_proof, config)
-        if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
-            programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
-        ):
-            raise ValueError(f"task collision for {t.id}")
-        vid = f"{region.id}.{label}"
-        steps = (Step(t.id, region.calls),)
-        control = label if label in ("default", "trivial") else None
-        variants.append(Variant(vid, region.id, region.interface, steps, priority, control))
-        primitives[vid, occ.id] = p
-        sites[t.id].add(occ.id)
-        links.append(Link(region.id, vid, region.calls, t.id, 1))
-        if not control and (
-            include_simple_tasks or estimate_tir_flops(native.dispatched[0]) >= 100
-        ):
-            search.add(t.id)
-
-    study = Study(snap, regions, tuple(tasks.values()), variants)
+    edges = {}
+    for region, options in specs:
+        for opt in options:
+            vid = f"{region.id}.{opt.id}"
+            steps = []
+            for name, impl in zip(region.calls, opt.implementations):
+                p, native = components[name, impl.to_json()]
+                t = _bind(
+                    a,
+                    occurrences[name],
+                    native,
+                    p,
+                    impl,
+                    opt.mode(impl),
+                    abi,
+                    numerical,
+                    reuse_proof,
+                    config,
+                )
+                if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
+                    programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
+                ):
+                    raise ValueError(f"task collision for {t.id}")
+                steps.append(Step(t.id, (name,)))
+                primitives[vid, name] = p
+                sites[t.id].add(name)
+                links.append(Link(region.id, vid, (name,), t.id, 1))
+            variant = Variant(vid, region.id, region.interface, steps, opt.priority, opt.control)
+            required = conversions(a, region, variant, tasks.values())
+            charges = []
+            for edge in required:
+                edges[edge.id] = edge
+                cost = (
+                    conversion_us.get(edge.id)
+                    if isinstance(conversion_us, Mapping)
+                    else conversion_us
+                )
+                charges.append(Charge(edge.id, "conversion", cost))
+            variants.append(replace(variant, charges=charges))
+            if not opt.control:
+                # The cutoff belongs to the complete alternative, including tiny components.
+                flops = sum(estimate_tir_flops(programs[s.task].dispatched[0]) for s in steps)
+                if include_simple_tasks or flops >= 100:
+                    search.update(s.task for s in steps)
+    if isinstance(conversion_us, Mapping) and set(conversion_us) - edges.keys():
+        raise ValueError("cost for an unknown conversion")
+    study = Study(snap, [r for r, _ in specs], tuple(tasks.values()), variants)
     study.validate(a)
     native_tasks = {
         key: ExtractedTask(
@@ -199,16 +246,20 @@ def extract(
         )
         for key, v in programs.items()
     }
+    edge_bodies = {key: conversion_primitive(a.report, edge) for key, edge in edges.items()}
+    lowered_edges = _lower(edge_bodies, target, config)
     return Extraction(
-        a,
-        study,
-        MappingProxyType(native_tasks),
-        tuple(sorted(search)),
-        tuple(links),
-        target,
-        executor,
-        runtime,
-        MappingProxyType(config),
-        typed,
-        MappingProxyType(primitives),
+        assessment=a,
+        study=study,
+        tasks=MappingProxyType(native_tasks),
+        edge_tasks=MappingProxyType({key: v[1] for key, v in lowered_edges.items()}),
+        search_tasks=tuple(sorted(search)),
+        links=tuple(links),
+        target=target,
+        executor=executor,
+        runtime=runtime,
+        config=MappingProxyType(config),
+        _typed=typed,
+        _primitives=MappingProxyType(primitives),
+        _views=MappingProxyType({key: v[0].function for key, v in lowered_edges.items()}),
     )

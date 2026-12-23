@@ -19,7 +19,7 @@
 
 from ..target import plan_execution
 from .model import Binding
-from .layouts import conversions
+from .layouts import conversions, physical_workload
 
 
 def _execution(resolution, available, task):
@@ -87,6 +87,19 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
             if task.packing and calls[name].weight is None:
                 yield "packing"
             if task.kernel is not None:
+                if task.layout:
+                    from ..target.legality import _layer
+
+                    call = calls[name]
+                    try:
+                        view = physical_workload(
+                            assessment.report.workloads[call.workload_id], task.layout
+                        )
+                    except ValueError as err:
+                        yield str(err)
+                        continue
+                    if task.options.get("physical_workload") == view.id:
+                        layer = _layer(assessment.resolution, call, view, layer.constant_only)
                 yield from _kernel(assessment.resolution, task, layer)
             if task.layout is not None:
                 yield from layer.rewrite_blockers

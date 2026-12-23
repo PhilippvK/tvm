@@ -17,7 +17,7 @@
 
 """Check explicit convolution assignments and enumerate physical activation conversions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from .._schema import _Node
@@ -82,6 +82,39 @@ def conv_layout(work, data, kernel, output=None):
     return ConvLayout(data, kernel, output, facts.encoding, axes)
 
 
+def physical_workload(work, layout):
+    """Permute an unblocked convolution while retaining its logical channel map."""
+    if layout is None:
+        return work
+    expected = conv_layout(work, layout.data, layout.kernel, layout.output)
+    if expected.axes != layout.axes:
+        raise ValueError("qnn_axis")
+    if expected.encoding != layout.encoding:
+        raise ValueError("channel_encoding")
+    attrs = work.attributes
+
+    def permute(tensor, source, dest):
+        shape = tuple(tensor.shape[source.index(axis)] for axis in dest)
+        return replace(tensor, shape=shape, axes=tuple(dest))
+
+    inputs = list(work.inputs)
+    inputs[0] = permute(inputs[0], attrs["data_layout"], layout.data)
+    inputs[1] = permute(inputs[1], attrs["kernel_layout"], layout.kernel)
+    output = permute(work.outputs[0], attrs["out_layout"], layout.output)
+    quantization = []
+    for q in work.quantization:
+        if q.axis is not None:
+            axes = layout.axes[q.role]
+            q = replace(q, axis=axes[0] if len(axes) == 1 else axes)
+        quantization.append(q)
+    attrs = dict(
+        attrs, data_layout=layout.data, kernel_layout=layout.kernel, out_layout=layout.output
+    )
+    return replace(
+        work, inputs=inputs, outputs=(output,), attributes=attrs, quantization=quantization
+    )
+
+
 @dataclass(frozen=True)
 class Conversion(_Node):
     """One materialized activation view, potentially read by several consumers."""
@@ -133,21 +166,13 @@ def conversions(assessment, region, variant, tasks):
         task = assigned.get(call.id)
         spec = task.layout if task else None
         if spec is not None:
-            expected = conv_layout(work, spec.data, spec.kernel, spec.output)
-            if spec.axes != expected.axes:
-                raise ValueError("qnn_axis")
-            if spec.encoding != expected.encoding:
-                raise ValueError("channel_encoding")
+            view = physical_workload(work, spec)
             attrs = work.attributes
             if spec.kernel != attrs["kernel_layout"] and (not task.packing or call.weight is None):
                 raise ValueError(
                     "packing: a kernel permutation needs an offline constant transform"
                 )
-            if task.kernel and (spec.data, spec.kernel, spec.output) != (
-                attrs["data_layout"],
-                attrs["kernel_layout"],
-                attrs["out_layout"],
-            ):
+            if task.kernel and view != work and task.options.get("physical_workload") != view.id:
                 raise ValueError("kernel needs evidence for the transformed layout")
         for index, (edge, tensor) in enumerate(zip(call.arguments, work.inputs)):
             if spec is not None and index == 1:

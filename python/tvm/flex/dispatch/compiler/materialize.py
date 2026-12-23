@@ -20,7 +20,11 @@
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import tvm
 from tvm import relay
+
+from ...target.legality import _checked_graph
+from ..layouts import conv_geometry, physical_workload
 
 from ...intrin.lowering import packed_call, packed_weight, weight_view
 
@@ -32,6 +36,7 @@ class Primitive:
     function: relay.Function
     arguments: Tuple[object, ...]
     packing: Optional[str]
+    physical: Optional[str]
 
 
 def _parameter(index, expr):
@@ -44,20 +49,75 @@ def _parameter(index, expr):
     return relay.var(f"p{index}", type_annotation=ty)
 
 
-def primitive(call, occurrence, assessment, graph, constants, kernel_id):
+def _physical(call, occurrence, assessment, graph, constants, layout, target, runtime, config):
+    """Infer and assess a fresh typed convolution before using its kernel evidence."""
+    original = assessment.report.workloads[occurrence.workload_id]
+    view = physical_workload(original, layout)
+    if view == original:
+        return call, occurrence, assessment, graph, None
+    facts = conv_geometry(original)
+    if facts.connectivity != "ordinary" or not facts.pointwise:
+        raise ValueError(
+            f"{occurrence.id} only supports a changed layout for ordinary 1x1 convolutions"
+        )
+    attrs = {str(k): call.attrs[k] for k in call.attrs.keys()}
+    attrs.update(data_layout=layout.data, kernel_layout=layout.kernel, out_layout=layout.output)
+    attrs = tvm.ir.make_node(str(call.attrs.type_key), **attrs)
+    data = relay.var("data", shape=view.inputs[0].shape, dtype=view.inputs[0].dtype)
+    weight = call.args[1]
+    converted = None
+    before = original.attributes["kernel_layout"]
+    if layout.kernel != before:
+        source = occurrence.arguments[1].source
+        if source not in graph.arrays:
+            raise ValueError("kernel layout permutation requires a constant weight")
+        key = ("transpose", source, before, layout.kernel)
+        if key not in constants:
+            order = tuple(before.index(c) for c in layout.kernel)
+            constants[key] = relay.const(graph.arrays[source].transpose(order).copy())
+        converted = weight = constants[key]
+    elif not isinstance(weight, relay.Constant):
+        weight = _parameter(1, weight)
+    expr = relay.Call(
+        call.op, [data, weight, *list(call.args)[2:]], attrs, call.type_args, call.span
+    )
+    typed, physical, checked = _checked_graph(
+        tvm.IRModule.from_expr(expr), {}, target, runtime, config
+    )
+    if len(checked.report.occurrences) != 1 or checked.report.occurrences[0].workload_id != view.id:
+        raise ValueError(
+            f"{occurrence.id} transformed workload disagrees with its channel or arithmetic contract"
+        )
+    return typed["main"].body, checked.report.occurrences[0], checked, physical, converted
+
+
+def primitive(call, occurrence, assessment, graph, constants, impl, target, runtime, config):
     """Lift constant arguments out of the function so measurement reuse is explicit."""
+    name = occurrence.id
+    kernel_id = impl.kernel
+    converted = None
+    if impl.layout:
+        call, occurrence, assessment, graph, converted = _physical(
+            call, occurrence, assessment, graph, constants, impl.layout, target, runtime, config
+        )
     work = assessment.report.workloads[occurrence.workload_id]
     state = assessment.resolution
     packing = None
     if kernel_id is None:
-        args = tuple(range(len(call.args)))
+        args = list(range(len(call.args)))
+        if converted is not None:
+            args[1] = converted
+            packing = "transpose"
         params = [_parameter(i, arg) for i, arg in enumerate(call.args)]
         body = relay.Call(call.op, params, call.attrs, call.type_args, call.span)
     else:
         layer = next(layer for layer in assessment.layers if layer.occurrence_id == occurrence.id)
         candidate = next((c for c in layer.candidates if c.kernel_id == kernel_id), None)
         if candidate is None or candidate.reasons:
-            raise ValueError(f"{occurrence.id} cannot use {kernel_id}")
+            why = (
+                "unavailable" if candidate is None else ", ".join(r.code for r in candidate.reasons)
+            )
+            raise ValueError(f"{name} cannot use {kernel_id}: {why}")
         kernel = state.profile.catalog.get(kernel_id)
         source = occurrence.arguments[1].source
         packed = packed_weight(graph.arrays, constants, source, candidate, kernel, work)
@@ -73,4 +133,28 @@ def primitive(call, occurrence, assessment, graph, constants, kernel_id):
         params = [data, weight]
         body = packed_call(data, view, state, candidate, kernel, work, call.span)
     fn = relay.Function(params, body).with_attr("Primitive", 1)
-    return Primitive(fn, args, packing)
+    return Primitive(fn, tuple(args), packing, work.id)
+
+
+def conversion_primitive(report, conversion):
+    """Create one fixed view at the actual shape of the producing edge."""
+    for occ in report.occurrences:
+        work = report.workloads[occ.workload_id]
+        if occ.id == conversion.edge.source:
+            tensor = work.outputs[conversion.edge.port]
+        elif (
+            occ.arguments
+            and occ.arguments[0] == conversion.edge
+            and "data_layout" in work.attributes
+        ):
+            tensor = work.inputs[0]
+        else:
+            continue
+        if not tensor.axes:
+            continue
+        shape = tuple(tensor.shape[tensor.axes.index(axis)] for axis in conversion.before)
+        p = relay.var("data", shape=shape, dtype=tensor.dtype)
+        view = relay.layout_transform(p, conversion.before, conversion.after)
+        fn = relay.Function([p], view).with_attr("Primitive", 1)
+        return Primitive(fn, (0,), None, None)
+    raise ValueError(f"unknown source layout for {conversion.id}")
