@@ -36,7 +36,7 @@ from .model import (
     Variant,
 )
 from .records import Review, review
-from .result import Counts, Decision, Estimate, Result, Row, StepCost
+from .result import Assignment, Counts, Decision, Estimate, Result, Row, StepCost
 from .selection import select
 from .summary import format_summary
 from .layouts import ConvGeometry, Conversion, conv_geometry, conv_layout, conversions

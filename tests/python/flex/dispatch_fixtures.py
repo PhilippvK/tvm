@@ -29,7 +29,7 @@ EXACT = "int32-exact-v1"
 PROOF = "fixture-v1: only shape and dtype affect legality, generated code and timing"
 
 
-def dense_graph(handover=False):
+def dense_graph(handover=False, *, same_weight=False):
     """Build the three handover shapes, or A, B, dynamic C and a second use of A."""
     x = relay.var("x", shape=(3, 8), dtype="int8")
     w = ((np.arange(32) * 5 + 3) % 17 - 8).astype("int8").reshape(4, 8)
@@ -43,7 +43,7 @@ def dense_graph(handover=False):
     else:
         p = relay.var("weight", shape=(4, 8), dtype="int8")
         inputs.append(p)
-        b = relay.nn.dense(x, relay.const(w + 1), out_dtype="int32")
+        b = relay.nn.dense(x, relay.const(w if same_weight else w + 1), out_dtype="int32")
         c = relay.nn.dense(x, p, out_dtype="int32")
         outputs = (a, b, c, a)
     return tvm.IRModule.from_expr(relay.Function(inputs, relay.Tuple(outputs)))
@@ -110,8 +110,8 @@ def trial(study, t, value, **kwargs):
     return d.Trial(**{**args, **kwargs})
 
 
-def dense_case():
-    a = assessment()
+def dense_case(*, same_weight=False):
+    a = assessment(dense_graph(same_weight=same_weight))
     regions = tuple(
         region(a, name, f"call{i}", fallback=name + ".default") for i, name in enumerate("ABC")
     )

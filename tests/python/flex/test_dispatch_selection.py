@@ -303,3 +303,27 @@ def test_equivalence_cannot_hide_a_duplicate_search_variant():
     )
     with pytest.raises(ValueError, match="duplicate alternative"):
         replace(study, variants=extra + tuple(v for v in study.variants if v.region != "A"))
+
+
+@pytest.mark.parametrize("same_weight", [False, True])
+def test_assignment_preserves_content_separately_from_timing_reuse(same_weight):
+    a, study, trials = dense_case(same_weight=same_weight)
+    result = d.select(a, study, trials)
+    assert d.Result.from_json(result.to_json()).assignments == result.assignments
+    left, right, dynamic = [result.assignments[c.id] for c in a.report.occurrences]
+    assert left.region == "A" and right.region == "B"
+    assert left.variant == "A.packed" and right.variant == "B.packed"
+    assert left.workload == right.workload == dynamic.workload
+    assert left.task == right.task == "packed"
+    assert left.record == right.record == "trial.packed"
+    assert left.constant_id == a.report.occurrences[0].weight.constant_id
+    assert (left.constant_id == right.constant_id) == same_weight
+    assert left.packing_key and right.packing_key
+    assert (left.packing_key == right.packing_key) == same_weight
+    assert dynamic.constant_id is dynamic.packing_key is None
+    changed_pack = replace(study, tasks=changed(study.tasks, "packed", packing="blocked-N4-v2"))
+    other = d.select(a, changed_pack, [trial(changed_pack, find(changed_pack.tasks, "packed"), 3)])
+    assert other.assignments["call0"].packing_key != left.packing_key
+    missing = other.assignments["call2"]
+    assert missing.task is missing.variant is missing.record is None
+    assert other.tasks_for("call2", allow_fallback=True)[0].id == "default.dynamic"

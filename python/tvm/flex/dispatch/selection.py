@@ -22,9 +22,9 @@ from dataclasses import replace
 from fractions import Fraction
 
 from .eligibility import check_variant
-from .model import CONTROLS
+from .model import CONTROLS, _digest
 from .records import review
-from .result import Counts, Decision, Estimate, Result, Row, StepCost
+from .result import Assignment, Counts, Decision, Estimate, Result, Row, StepCost
 
 
 def _number(value):
@@ -143,6 +143,48 @@ def _estimate(study, winners, costs):
     return Estimate(None if unresolved else float(total), float(total), tuple(unresolved))
 
 
+def _assignments(study, decisions, calls, layers, tasks):
+    """Retain the actual source and transformation, independently of timing reuse."""
+    owners = {name: region.id for region in study.regions for name in region.calls}
+    selected = {}
+    variants = {v.id: v for v in study.variants}
+    for decision in decisions:
+        if decision.winner is None:
+            continue
+        variant = variants[decision.winner]
+        row = next(r for r in decision.candidates if r.id == variant.id)
+        for step, detail in zip(variant.steps, row.steps):
+            for name in step.calls:
+                selected[name] = (variant.id, step.task, detail.record)
+
+    result = {}
+    for name, call in calls.items():
+        variant, task, record = selected.get(name, (None, None, None))
+        weight = call.weight.constant_id if call.weight else None
+        key = None
+        if task and tasks[task].packing:
+            contract = tasks[task]
+            shifts = ()
+            if contract.kernel:
+                match = next(
+                    c for c in layers[name].candidates if c.kernel_id == contract.kernel.id
+                )
+                shifts = match.shifts
+            key = _digest(
+                "packed-weight",
+                {
+                    "constant": weight,
+                    "view": call.workload_id,
+                    "task": contract.digest,
+                    "shifts": shifts,
+                },
+            )
+        result[name] = Assignment(
+            owners[name], call.workload_id, weight, variant, task, record, key
+        )
+    return result
+
+
 def select(assessment, study, trials, *, baseline="both"):
     """Choose one measured alternative per fixed region and retain every competing row.
 
@@ -201,6 +243,7 @@ def select(assessment, study, trials, *, baseline="both"):
         baseline,
         reviews,
         tuple(decisions),
+        _assignments(study, decisions, calls, layers, tasks),
         _estimate(study, winners, costs),
         {k: _estimate(study, v, costs) for k, v in comparisons.items()},
         counts,

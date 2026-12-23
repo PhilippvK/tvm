@@ -58,6 +58,19 @@ class Decision(_Node):
 
 
 @dataclass(frozen=True)
+class Assignment(_Node):
+    """A source call keeps its own weight identity even when a task or record is shared."""
+
+    region: str
+    workload: str
+    constant_id: Optional[str]
+    variant: Optional[str]
+    task: Optional[str]
+    record: Optional[str]
+    packing_key: Optional[str]
+
+
+@dataclass(frozen=True)
 class Estimate(_Node):
     """Known complete contributions and any unresolved regions or fixed transitions."""
 
@@ -88,6 +101,7 @@ class Result(_Document):
     baseline: str
     trials: Tuple[Review, ...]
     regions: Tuple[Decision, ...]
+    assignments: Mapping[str, Assignment]
     estimate: Estimate
     controls: Mapping[str, Estimate]
     counts: Counts
@@ -99,13 +113,13 @@ class Result(_Document):
 
     def tasks_for(self, call_id, *, allow_fallback=False):
         """Resolve the winning source assignment. Fallbacks require explicit opt-in."""
-        region = next((r for r in self.study.regions if call_id in r.calls), None)
-        if region is None:
+        item = self.assignments.get(call_id)
+        if item is None:
             raise ValueError(f"unknown source call {call_id}")
-        row = next(r for r in self.regions if r.id == region.id)
-        name = row.winner or (row.fallback if allow_fallback else None)
-        if name is None:
-            return ()
-        variant = next(v for v in self.study.variants if v.id == name)
-        tasks = {t.id: t for t in self.study.tasks}
-        return tuple(tasks[s.task] for s in variant.steps if call_id in s.calls)
+        task = item.task
+        if task is None and allow_fallback:
+            fallback = next(r.fallback for r in self.regions if r.id == item.region)
+            if fallback is not None:
+                variant = next(v for v in self.study.variants if v.id == fallback)
+                task = next(s.task for s in variant.steps if call_id in s.calls)
+        return tuple(t for t in self.study.tasks if t.id == task)
