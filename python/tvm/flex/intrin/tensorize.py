@@ -37,6 +37,7 @@ class Binding:
 
     kernel: Kernel
     artifact: Artifact
+    embed_import: bool = True
 
     def __post_init__(self):
         if self.kernel.digest != self.artifact.kernel_digest:
@@ -44,7 +45,7 @@ class Binding:
 
     @property
     def name(self):
-        return "flex_" + self.artifact.key
+        return "flex_" + self.artifact.key + ("" if self.embed_import else "_call")
 
 
 def update(binding, a, b, acc):
@@ -93,20 +94,26 @@ def _pair(binding):
     desc = _description(binding.kernel.instruction.op)
     root = desc.body.block
     a, b, c = [desc.buffer_map[v] for v in desc.params]
-    body = tir.AttrStmt(
-        tir.const(0, "int32"),
-        "pragma_" + binding.artifact.pragma,
-        tir.StringImm(binding.artifact.payload),
-        update(binding, a, b, c),
-    )
+    body = update(binding, a, b, c)
+    if binding.embed_import:
+        body = tir.AttrStmt(
+            tir.const(0, "int32"),
+            "pragma_" + binding.artifact.pragma,
+            tir.StringImm(binding.artifact.payload),
+            body,
+        )
     impl = tir.Block([], root.reads, root.writes, "root", body)
     return desc, desc.with_body(tir.BlockRealize([], True, impl))
 
 
-def register(resolution, entry_id, *, compiler=None):
-    """Register only a selected implementation. Never overwrite another definition."""
+def register(resolution, entry_id, *, compiler=None, embed_import=True):
+    """Register only a selected implementation. Never overwrite another definition.
+
+    Schedules placing the import outside unrolled loops use a distinct call-only
+    implementation. In that case the caller owns the import pragma.
+    """
     imported = artifact(resolution, entry_id, compiler=compiler)
-    binding = Binding(resolution.profile.catalog.get(entry_id), imported)
+    binding = Binding(resolution.profile.catalog.get(entry_id), imported, embed_import)
     with _REGISTRY_LOCK:
         desc, impl = _pair(binding)
         existing = tir.TensorIntrin.get(binding.name, allow_missing=True)
@@ -125,4 +132,10 @@ def tensorized_tile(binding):
     schedule = tir.Schedule(ir.IRModule({"main": desc.with_attr("global_symbol", "flex_tile")}))
     loop = schedule.get_loops(schedule.get_block("update"))[0]
     schedule.tensorize(loop, binding.name)
+    if not binding.embed_import:
+        schedule.annotate(
+            schedule.get_block("root"),
+            "pragma_" + binding.artifact.pragma,
+            binding.artifact.payload,
+        )
     return schedule.mod

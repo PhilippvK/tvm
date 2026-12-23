@@ -48,6 +48,7 @@ def tensorize_update(sch, block, binding, *, column=-1):
         tile = inner
     sch.decompose_reduction(block, outer)
     sch.tensorize(tile, binding.name, preserve_unit_iters=False)
+    return spatial[0]
 
 
 def checked_binding(ex, task, record):

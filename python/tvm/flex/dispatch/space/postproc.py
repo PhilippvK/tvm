@@ -73,6 +73,11 @@ def _check_imports(sch, bindings):
             name = node.args[0].value
             if name.startswith("flex_uk_"):
                 calls[name] += 1
+        if isinstance(node, (tir.For, tir.Block)):
+            for key in ("pragma_import_c", "pragma_import_llvm"):
+                if key in node.annotations:
+                    value = node.annotations[key]
+                    imports[(key, getattr(value, "value", str(value)))] += 1
         if isinstance(node, tir.AttrStmt) and node.attr_key in (
             "pragma_import_c",
             "pragma_import_llvm",
@@ -80,13 +85,13 @@ def _check_imports(sch, bindings):
             imports[(node.attr_key, node.value.value)] += 1
 
     tir.stmt_functor.post_order_visit(sch.mod["main"].body, visit)
-    if calls != Counter(b.artifact.symbol for b in bindings) or imports != Counter(
-        ("pragma_" + b.artifact.pragma, b.artifact.payload) for b in bindings
-    ):
+    expected = {("pragma_" + b.artifact.pragma, b.artifact.payload) for b in bindings}
+    if calls != Counter(b.artifact.symbol for b in bindings) or imports != Counter(expected):
         raise ValueError("scheduled imports or kernel calls differ from the selected providers")
 
 
 def _finish(sch, choice, recipe, bindings):
+    imported = set()
     for owner in choice.owners:
         block = sch.get_block(owner.name)
         sch.unannotate(block, TAG)
@@ -95,7 +100,11 @@ def _finish(sch, choice, recipe, bindings):
             # Retain exact payload evidence in the native trace, including LLVM code.
             sch.annotate(block, "flex.artifact_digest", binding.artifact.integrity)
             sch.unannotate(block, "flex.artifact_digest")
-            tensorize_update(sch, block, binding, column=-1 if recipe.order == "mn" else 0)
+            outer = tensorize_update(sch, block, binding, column=-1 if recipe.order == "mn" else 0)
+            # Unrolling the update must never clone the imported microkernel.
+            if binding.artifact.key not in imported:
+                sch.annotate(outer, "pragma_" + binding.artifact.pragma, binding.artifact.payload)
+                imported.add(binding.artifact.key)
     _check_imports(sch, [bindings[b.kernel.id] for b in choice.owners if b.kernel])
 
 
@@ -106,7 +115,7 @@ def finish(policy, sch):
     bindings = {}
     for owner in choice.owners:
         if owner.kernel and owner.kernel.id not in bindings:
-            bindings[owner.kernel.id] = register(policy.state, owner.kernel.id)
+            bindings[owner.kernel.id] = register(policy.state, owner.kernel.id, embed_import=False)
     if len(choice.owners) > 1:
         # One malformed late block must not leave the earlier blocks tensorized.
         _finish(sch.copy(), choice, recipe, bindings)
