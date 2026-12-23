@@ -31,9 +31,14 @@ _FAILED_US = 10 ** 10 * _MICROSECONDS["s"]
 
 
 def _samples(trial):
+    return valid_durations_us(trial.samples, trial.unit)
+
+
+def valid_durations_us(samples, unit):
+    """Yield the finite, positive, non-sentinel durations accepted by selection."""
     # Compare decimal input values exactly across units, rounding only for display and JSON.
-    unit = _MICROSECONDS[trial.unit]
-    for value in trial.samples:
+    unit = _MICROSECONDS[unit]
+    for value in samples:
         if value is not None and value > 0:
             us = Fraction(str(value)) * unit
             try:

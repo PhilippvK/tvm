@@ -150,3 +150,37 @@ def test_native_row_with_same_prefix_but_different_evidence_is_never_repaired(
     with pytest.raises(ValueError, match="another result"):
         v.Session.resume(study(), path)
     assert (path / "database_tuning_record.json").read_bytes() == before
+
+
+def test_invalid_pending_evidence_cannot_be_published(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tvm.flex.dispatch.validation import journal
+
+    spec = study(budget=1)
+    path = tmp_path / "study"
+    session = v.Session.create(spec, path)
+
+    def crash(*args):
+        raise PowerLoss()
+
+    with monkeypatch.context() as m:
+        m.setattr(journal, "publish", crash)
+        with pytest.raises(PowerLoss):
+            session.step(samples())
+    saved = journal.load(path)
+    evidence = saved.pending
+    for damaged in (
+        replace(evidence, polls=spec.contract.protocol.max_polls + 1),
+        replace(evidence, imports=(v.Import("fake", "fake", 1, "fake", "fake", "fake"),)),
+    ):
+        journal.save(path, replace(saved, pending=damaged))
+        with pytest.raises(ValueError, match="poll|imports"):
+            v.Session.resume(spec, path)
+        assert not read_records(path)
+    journal.save(path, saved)
+    session = v.Session.resume(spec, path)
+    assert session.ledger.attempts[0].status == "completed"
+    state = journal.load(path)
+    journal.save(path, replace(state, outcomes=(replace(evidence, polls=0),)))
+    with pytest.raises(ValueError, match="poll"):
+        v.Session.open_completed(spec, path)

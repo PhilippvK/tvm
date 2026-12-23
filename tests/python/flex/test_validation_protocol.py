@@ -133,3 +133,9 @@ def test_input_copy_and_bad_vectors():
         create()
     with pytest.raises(ValueError):
         v.Contract.from_json(json.dumps({**json.loads(before), "namespace": "real"}))
+
+
+@pytest.mark.parametrize("value", [1.0e10, 1.0e308])
+def test_native_failure_sentinel_and_unrepresentable_samples(value):
+    with pytest.raises(ValueError, match="samples"):
+        v.Simulation((1e-6, value))

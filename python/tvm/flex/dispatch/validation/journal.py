@@ -59,24 +59,28 @@ class Outcome(_Document):
 
 
 @dataclass(frozen=True)
-class Pending(_Document):
-    """Sufficient data to reconstruct one verified result without rebuilding or invoking it."""
-
-    outcome: Outcome
-    simulation: Simulation
-    version: int = VERSION
-
-
-@dataclass(frozen=True)
 class Checkpoint(_Document):
     ledger: tuning.Ledger
     outcomes: Tuple[Outcome, ...] = ()
-    pending: Optional[Pending] = None
+    simulations: Tuple[Simulation, ...] = ()
+    pending: Optional[Outcome] = None
     version: int = VERSION
 
     def _check(self):
         super()._check()
         active = self.ledger.active
+        for item, request in zip(self.ledger.attempts, self.simulations, strict=True):
+            if item.built and item.compile_us != request.compile_us:
+                raise ValueError("submitted build effort changed")
+            if item.observation:
+                if (
+                    request.fault
+                    or item.observation.trial.samples != request.samples
+                    or item.observation.trial.unit != "s"
+                    or item.run_us != request.run_us
+                    or item.wall_us != request.wall_us
+                ):
+                    raise ValueError("native result differs from the submitted simulation")
         for item, proof in zip(
             self.ledger.attempts[:-1] if active else self.ledger.attempts,
             self.outcomes,
@@ -91,10 +95,9 @@ class Checkpoint(_Document):
             if (
                 not active
                 or not active.built
-                or p.outcome.attempt != active.id
-                or p.outcome.reason
-                or p.simulation.fault
-                or p.simulation.compile_us != active.compile_us
+                or p.attempt != active.id
+                or p.reason
+                or self.simulations[-1].fault
             ):
                 raise ValueError("pending result does not match the active build")
 
@@ -186,6 +189,20 @@ def validate(folder, study, state):
     if tuning.Plan.from_json((folder / "plan.json").read_text()) != planner.plan:
         raise ValueError("incompatible validation plan")
     planner.validate(state.ledger)
+    protocol = study.contract.protocol
+    if any(len(s.samples) != protocol.repeats for s in state.simulations):
+        raise ValueError("submitted sample count disagrees with protocol")
+    catalog = {k.id: k for k in study.contract.kernels}
+    tasks = {t.id: t for t in planner.extraction.study.tasks}
+    proofs = state.outcomes + ((state.pending,) if state.pending else ())
+    for paid, proof in zip(state.ledger.attempts, proofs):
+        if proof.polls > protocol.max_polls or (not proof.reason and not proof.polls):
+            raise ValueError("invalid runner poll count")
+        if not proof.reason:
+            task = tasks[planner.candidates[paid.candidate].task]
+            expected_imports = (catalog[task.kernel.id],) if task.kernel else ()
+            if proof.imports != expected_imports:
+                raise ValueError("standalone imports differ from the paid candidate")
     workloads, _ = _workloads(planner)
     lines = (folder / WORKLOADS).read_text().splitlines()
     if len(lines) != len(workloads):
@@ -218,9 +235,7 @@ def finish(folder, study, state):
     tail = validate(folder, study, state)
     planner = study.planner
     pending = state.pending
-    evidence = pending.simulation
-    if len(evidence.samples) != study.contract.protocol.repeats:
-        raise ValueError("pending sample count disagrees with protocol")
+    evidence = state.simulations[-1]
     db = ms.database.MemoryDatabase()
     # Synthetic timestamps are one-based submission ordinals, never wall-clock times.
     obs = planner.observe(
@@ -243,7 +258,7 @@ def finish(folder, study, state):
         _, slots = _workloads(planner)
         (record,) = db.get_all_tuning_records()
         publish(folder, [slots[obs.trial.context], record.as_json()])
-    final = Checkpoint(ledger, state.outcomes + (pending.outcome,))
+    final = replace(state, ledger=ledger, outcomes=state.outcomes + (pending,), pending=None)
     validate(folder, study, final)
     return save(folder, final)
 
@@ -257,5 +272,8 @@ def recover(folder, study, state):
     if active:
         reason = "interrupted_build" if not active.built else "interrupted_run"
         ledger = study.planner.fail(state.ledger, reason)
-        return save(folder, Checkpoint(ledger, state.outcomes + (Outcome(active.id, reason),)))
+        return save(
+            folder,
+            replace(state, ledger=ledger, outcomes=state.outcomes + (Outcome(active.id, reason),)),
+        )
     return state

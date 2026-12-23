@@ -101,6 +101,13 @@ def test_partial_resume_verify_and_compile(tmp_path, monkeypatch, capsys):
     path.write_text(replace(recipe, simulations=recipe.simulations[::-1]).to_json())
     assert _main(args + ["--resume", str(folder)]) == 4
     assert before == (folder / "checkpoint.json").read_bytes()
+    # Even simultaneous edits to both copies must not relabel paid results.
+    saved = folder / "recipe.json"
+    old = saved.read_bytes()
+    saved.write_text(path.read_text() + "\n")
+    assert _main(args + ["--resume", str(folder)]) == 4
+    assert before == (folder / "checkpoint.json").read_bytes()
+    saved.write_bytes(old)
     path.write_text(recipe.to_json())
     assert _main(args + ["--resume", str(folder)]) == 0
     report = tuning.Report.from_json((folder / "flex-report.json").read_text())

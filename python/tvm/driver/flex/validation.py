@@ -172,7 +172,9 @@ def drive(args):
         _artifact(root / "recipe.json", recipe.to_json(), False)
     else:
         _artifact(root / "recipe.json", recipe.to_json(), True)
-        session = (v.Session.open_completed if verify else v.Session.resume)(spec, root)
+        session = (v.Session.open_completed if verify else v.Session.resume)(
+            spec, root, simulations=recipe.simulations
+        )
     print(f"FLEX synthetic validation {recipe.plan}. No measured durations.")
     paid = len(session.ledger.attempts)
     if not verify:

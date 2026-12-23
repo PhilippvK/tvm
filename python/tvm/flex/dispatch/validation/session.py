@@ -46,20 +46,30 @@ class Session:
         return cls(study, folder, state)
 
     @classmethod
-    def resume(cls, study, folder):
+    def resume(cls, study, folder, *, simulations=None):
         """Restore or reconcile one interrupted submission without resubmitting it."""
         folder = Path(folder).resolve()
         with journal.locked(folder):
-            state = journal.recover(folder, study, journal.load(folder))
+            saved = journal.load(folder)
+            cls._check_requests(saved, simulations)
+            state = journal.recover(folder, study, saved)
         return cls(study, folder, state)
 
+    @staticmethod
+    def _check_requests(state, simulations):
+        if simulations is not None and (
+            state.simulations != tuple(simulations[: len(state.simulations)])
+            or any(item.number != 1 for item in state.ledger.attempts)
+        ):
+            raise ValueError("recipe differs from the paid simulation sequence")
+
     @classmethod
-    def open_completed(cls, study, folder):
+    def open_completed(cls, study, folder, *, simulations=None):
         """Open terminal evidence for verification without performing any recovery."""
         folder = Path(folder).resolve()
         with journal.locked(folder):
             session = cls(study, folder, journal.load(folder))
-            session._checked()
+            cls._check_requests(session._checked(), simulations)
             if len(session.ledger.attempts) != session.planner.plan.budget:
                 raise ValueError("incomplete validation session")
         return session
@@ -99,7 +109,10 @@ class Session:
         with journal.locked(self.folder):
             state = self._checked()
             ledger = self.planner.submit(state.ledger, repeat=repeat)
-            self._state = journal.save(self.folder, replace(state, ledger=ledger))
+            self._state = journal.save(
+                self.folder,
+                replace(state, ledger=ledger, simulations=state.simulations + (simulation,)),
+            )
 
             def built():
                 ledger = self.planner.built(self.ledger, compile_us=simulation.compile_us)
@@ -120,11 +133,10 @@ class Session:
                     run_us=simulation.run_us if self.ledger.active.built else 0,
                     wall_us=simulation.wall_us,
                 )
-                final = journal.Checkpoint(ledger, state.outcomes + (result,))
+                final = replace(self._state, ledger=ledger, outcomes=state.outcomes + (result,))
                 self._state = journal.save(self.folder, final)
             else:
-                pending = journal.Pending(result, simulation)
-                self._state = journal.save(self.folder, replace(self._state, pending=pending))
+                self._state = journal.save(self.folder, replace(self._state, pending=result))
                 self._state = journal.finish(self.folder, self.study, self._state)
             return self.ledger.attempts[-1]
 

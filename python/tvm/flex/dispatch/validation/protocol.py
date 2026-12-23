@@ -23,6 +23,7 @@ from typing import Mapping, Optional, Tuple
 import numpy as np
 from tvm.flex.intrin.harness import _Guarded
 from tvm.flex.workload.weights import constant_id
+from ..records import valid_durations_us
 from ..model import _Document, _Node, Snapshot, VERSION, _digest, _required, _unique
 
 
@@ -90,7 +91,9 @@ class Simulation(_Document):
 
     def _check(self):
         super()._check()
-        if not self.samples or min(self.samples) <= 0:
+        if not self.samples or len(tuple(valid_durations_us(self.samples, "s"))) != len(
+            self.samples
+        ):
             raise ValueError("expected finite positive samples")
         if min(self.compile_us, self.run_us, self.wall_us or 0) < 0:
             raise ValueError("negative simulated effort")
