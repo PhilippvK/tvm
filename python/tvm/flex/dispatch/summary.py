@@ -28,6 +28,11 @@ def _total(estimate):
     return f"{_us(estimate.total_us)} us"
 
 
+def _charge(charge):
+    label = "included" if charge.included else f"x{charge.count} at {_us(charge.us)} us"
+    return f"{charge.kind} {charge.id} {label}"
+
+
 def format_summary(result):
     """Render region contributions once, then indent the alternatives and their tasks."""
     counts = result.counts
@@ -40,6 +45,9 @@ def format_summary(result):
         "    task  record  count  mean (us)  samples  failures  trials  failed trials",
     ]
     variants = {v.id: v for v in result.study.variants}
+    tasks = {t.id: t for t in result.study.tasks}
+    for charge in result.study.shared:
+        lines.append("Shared " + _charge(charge))
     for region, decision in zip(result.study.regions, result.regions):
         label = f"winner={decision.winner or '-'} ({decision.reason})"
         if decision.fallback:
@@ -54,10 +62,19 @@ def format_summary(result):
             lines.append(
                 f"  {v.id}  {v.control or '-'}  {v.priority}  {_us(row.cost_us)}  {row.status}{why}"
             )
-            for step in row.steps:
+            for charge in v.charges:
+                lines.append("    " + _charge(charge))
+            for step, mapping in zip(row.steps, v.steps):
+                task = tasks[step.task]
+                layout = task.layout
+                suffix = f" | {','.join(mapping.calls)} workers={task.execution.threads}"
+                if layout:
+                    suffix += f" {layout.data}/{layout.kernel}/{layout.output} {layout.encoding}"
+                if task.kernel:
+                    suffix += f" {task.kernel.id}"
                 lines.append(
                     f"    {step.task}  {step.record or '-'}  x{step.count}  {_us(step.mean_us)}  "
-                    f"{step.samples}  {step.failures}  {step.trials}  {step.failed_trials}"
+                    f"{step.samples}  {step.failures}  {step.trials}  {step.failed_trials}{suffix}"
                 )
     for item in result.trials:
         if item.reasons:

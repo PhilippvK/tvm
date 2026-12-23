@@ -19,6 +19,7 @@
 
 from ..target import plan_execution
 from .model import Binding
+from .layouts import conversions
 
 
 def _execution(resolution, available, task):
@@ -90,5 +91,15 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 yield "packing"
             if task.kernel is not None:
                 yield from _kernel(assessment.resolution, task, layer)
-        if task.layout is not None:
-            yield "unsupported_layout"
+            if task.layout is not None:
+                yield from layer.rewrite_blockers
+    try:
+        required = {e.id for e in conversions(assessment, region, variant, tasks.values())}
+    except ValueError as err:
+        yield str(err)
+    else:
+        provided = {e.id for e in variant.charges if e.kind == "conversion"}
+        for edge in sorted(required - provided):
+            yield f"missing conversion {edge}"
+        for edge in sorted(provided - required):
+            yield f"unexpected conversion {edge}"

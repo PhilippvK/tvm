@@ -148,3 +148,65 @@ def changed(items, key, **kwargs):
 
 def find(items, key):
     return next(x for x in items if x.id == key)
+
+
+FLOAT = "fp32-rtol-1e-5-atol-1e-6"
+FORMATS = {"X": ("NCHW", "OIHW"), "Y": ("NHWC", "HWIO")}
+
+
+def conv_graph(equal=False, branch=False, change=0):
+    """Two 1x1 calls with explicit weights. Optionally add a second consumer of A."""
+    x = relay.var("data", shape=(1, 4, 2, 3))
+
+    def conv(data, channels, offset):
+        w = (
+            ((np.arange(4 * channels) + offset) % 5 - 2)
+            .astype("float32")
+            .reshape(channels, 4, 1, 1)
+        )
+        return relay.nn.conv2d(
+            data,
+            relay.const(w),
+            channels=channels,
+            kernel_size=(1, 1),
+            data_layout="NCHW",
+            kernel_layout="OIHW",
+        )
+
+    first = conv(x, 4, change)
+    second = conv(first, 4 if equal else 8, 2)
+    return tvm.IRModule.from_expr(relay.Tuple([second, conv(first, 8, 3)]) if branch else second)
+
+
+def layout_case(price=2, *, equal=False, branch=False):
+    a = assessment(conv_graph(equal=equal, branch=branch))
+    ids = tuple(c.id for c in a.report.occurrences)
+    r = region(a, "chain", *ids, numerical=FLOAT)
+    costs = {"AX": 5, "AY": 2, "BX": 4, "BY": 5, "CY": 3, "X": 5, "Y": 2}
+    tasks = {}
+    variants = []
+    for label in ("XYY",) if branch else ("XY", "YX") if equal else ("XX", "YX", "XY", "YY"):
+        steps = []
+        for i, layout in enumerate(label):
+            name = layout if equal else "ABC"[i] + layout
+            work = a.report.workloads[a.report.occurrences[i].workload_id]
+            data, kernel = FORMATS[layout]
+            t = task(
+                a,
+                name,
+                ids[i],
+                compute="conv2d",
+                numerical=FLOAT,
+                layout=d.conv_layout(work, data, kernel),
+                packing="transpose" if layout == "Y" else None,
+                reuse_proof=PROOF if equal else None,
+            )
+            assert tasks.setdefault(name, t) == t
+            steps.append(d.Step(name, (ids[i],)))
+        v = d.Variant(label, r.id, r.interface, tuple(steps))
+        edges = d.conversions(a, r, v, tuple(tasks.values()))
+        charges = tuple(d.Charge(edge.id, "conversion", price) for edge in edges)
+        variants.append(replace(v, charges=charges))
+    study = d.Study(snapshot(a), (r,), tuple(tasks.values()), variants)
+    records = tuple(trial(study, t, costs[name]) for name, t in tasks.items())
+    return a, study, records
