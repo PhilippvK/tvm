@@ -1534,7 +1534,9 @@ void CodeGenCPU::VisitStmt_(const AttrStmtNode* op) {
 #else
       auto bar_callee = RuntimeTVMParallelBarrier();
 #endif
-      builder_->CreateCall(bar_callee, {MakeValue(parallel_env_.task_id), parallel_env_.penv});
+      // A peer may have failed before reaching this barrier. Skip the dependent phase.
+      CheckCallSuccess(
+          builder_->CreateCall(bar_callee, {MakeValue(parallel_env_.task_id), parallel_env_.penv}));
     } else if (op->attr_key == tir::attr::pragma_import_llvm) {
       const StringImmNode* value = op->value.as<StringImmNode>();
       ICHECK(value != nullptr);

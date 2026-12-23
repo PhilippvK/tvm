@@ -57,6 +57,11 @@ int TVMBackendParallelLaunch(FTVMParallelLambda flambda, void* cdata, int num_ta
   TVMParallelGroupEnv env = {.num_task = 1};
   return flambda(0, &env, cdata);
 }
+
+int TVMBackendParallelBarrier(int task_id, TVMParallelGroupEnv* penv) {
+  // The serial launcher has no other participants to wait for.
+  return task_id == 0 && penv->num_task == 1 ? 0 : -1;
+}
 #endif
 
 int TVMBackendRegisterSystemLibSymbol(const char* name, void* ptr) {

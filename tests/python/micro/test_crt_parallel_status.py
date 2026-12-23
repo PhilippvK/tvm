@@ -25,11 +25,24 @@ import tarfile
 import numpy as np
 import pytest
 import tvm
-from tvm import relay
+from tvm import relay, te
 import tvm.micro
 import tvm.testing
 
 FIXTURES = Path(__file__).with_name("parallel_status")
+
+
+def _crt_flags():
+    # Drop unused entry points that would otherwise pull in the entire platform.
+    link = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    return [
+        "-I",
+        Path(tvm.micro.get_microtvm_template_projects("crt")) / "crt_config",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-ffunction-sections",
+        "-fdata-sections",
+        link,
+    ]
 
 
 def _compile(tmp_path, driver, sources, *flags):
@@ -110,17 +123,48 @@ def test_crt_callback_status(tmp_path, component):
     """Compile the real CRT code with minimal stand-ins for the model and platform."""
     crt = Path(tvm.micro.get_standalone_crt_dir())
     src = crt / "src/runtime/crt"
-    # Drop unused entry points that would otherwise pull in the entire platform.
-    link = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
     exe = _compile(
         tmp_path,
         "runtime.c",
         [src / "common/crt_backend_api.c", src / "aot_executor/aot_executor.c"],
-        "-I",
-        Path(tvm.micro.get_microtvm_template_projects("crt")) / "crt_config",
-        "-D_POSIX_C_SOURCE=200809L",
-        "-ffunction-sections",
-        "-fdata-sections",
-        link,
+        *_crt_flags(),
     )
     subprocess.run([exe, component], check=True)
+
+
+@tvm.testing.requires_micro
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("fail", [False, True])
+def test_llvm_parallel_barrier(tmp_path, fail):
+    """Run a two-phase operator with the serial CRT or a failing barrier."""
+    x = te.placeholder((16,), dtype="int32", name="x")
+    mid = te.compute(x.shape, lambda i: x[i] + 1, name="mid")
+    out = te.compute(x.shape, lambda i: mid[i] * 2, name="out")
+    schedule = te.create_schedule(out.op)
+    outer, inner = schedule[out].split(out.op.axis[0], nparts=1)
+    schedule[mid].compute_at(schedule[out], outer)
+    schedule[mid].parallel(mid.op.axis[0])
+    schedule[mid].pragma(mid.op.axis[0], "parallel_barrier_when_finish")
+    schedule[out].parallel(inner)
+    schedule[out].pragma(outer, "parallel_launch_point")
+    module = tvm.build(
+        schedule,
+        [x, out],
+        target="llvm",
+        name="barrier_op",
+        runtime=relay.backend.Runtime("crt", {"system-lib": True}),
+    )
+    # The system library registry references the operator in the imported object.
+    obj = tmp_path / "barrier.o"
+    module.imported_modules[0].save(str(obj))
+    if fail:
+        exe = _compile(tmp_path, "barrier.c", [obj], "-DFAIL_BARRIER")
+    else:
+        crt = Path(tvm.micro.get_standalone_crt_dir())
+        exe = _compile(
+            tmp_path,
+            "barrier.c",
+            [obj, crt / "src/runtime/crt/common/crt_backend_api.c"],
+            *_crt_flags(),
+        )
+    subprocess.run([exe], check=True)

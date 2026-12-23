@@ -34,6 +34,7 @@ static int status;
 static int calls;
 static int callback(int task, TVMParallelGroupEnv* env, void* data) {
   assert(task == 0 && env->num_task == 1 && env->sync_handle == NULL && data == &status);
+  assert(TVMBackendParallelBarrier(task, env) == 0);
   ++calls;
   return status;
 }
