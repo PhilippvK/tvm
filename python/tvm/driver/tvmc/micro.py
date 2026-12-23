@@ -58,7 +58,15 @@ except (ImportError, NameError):
 
 @register_parser
 def add_micro_parser(
-    subparsers, main_parser, json_params, *, argv=None, include_run=False, metaschedule_only=False
+    subparsers,
+    main_parser,
+    json_params,
+    *,
+    argv=None,
+    include_run=False,
+    metaschedule_only=False,
+    configure_tune=None,
+    offline_tune=False,
 ):
     """Includes parser for 'micro' context and associated subcommands:
     create-project (create), build, and flash.
@@ -131,6 +139,8 @@ def add_micro_parser(
     )
     tune_parser.set_defaults(subcommand_handler=tune_handler)
     add_tune_args(tune_parser, micro=True, metaschedule_only=metaschedule_only)
+    if configure_tune is not None:
+        configure_tune(tune_parser)
     for entry in json_params:
         tune_parser.set_defaults(**entry)
 
@@ -173,7 +183,7 @@ def add_micro_parser(
     parser_by_subcmd = {}
     for subcmd, subcmd_parser_handler in subcmds.items():
         subcmd_parser = subcmd_parser_handler[0]
-        subcmd_parser.required = True  # Selecting a platform or template is mandatory
+        subcmd_parser.required = not (subcmd == "tune" and offline_tune)
         parser_by_platform = {}
         for platform in templates:
             new_parser = _add_parser(subcmd_parser, platform)
@@ -191,6 +201,10 @@ def add_micro_parser(
         parser_by_platform["template"] = new_parser
 
         parser_by_subcmd[subcmd] = parser_by_platform
+
+    if offline_tune:
+        # A dry run has no Project API endpoint.
+        return
 
     disposable_parser = TVMCSuppressedArgumentParser(main_parser)
     try:

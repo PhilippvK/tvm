@@ -16,7 +16,19 @@
 # under the License.
 """FLEX driver for the Relay compiler. Import TVMC only on first use."""
 
-__all__ = ["load", "compile", "tune", "run", "describe", "Model", "Package", "Result"]
+__all__ = [
+    "load",
+    "compile",
+    "tune",
+    "run",
+    "describe",
+    "Model",
+    "Package",
+    "Result",
+    "plan",
+    "replay",
+    "PlanInputs",
+]
 
 _ALIASES = {
     "load": "load",
@@ -29,6 +41,10 @@ _ALIASES = {
 
 
 def __getattr__(name):
+    if name in ("plan", "replay", "PlanInputs"):
+        from . import planning
+
+        return getattr(planning, name)
     if name not in _ALIASES:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from tvm.driver import tvmc

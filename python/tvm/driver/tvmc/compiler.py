@@ -245,6 +245,7 @@ def add_compile_parser(subparsers, _, json_params):
         parser.set_defaults(**one_entry)
 
     generate_workspace_pools_args(parser)
+    return parser
 
 
 @pass_instrument

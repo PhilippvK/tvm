@@ -396,6 +396,7 @@ def add_tune_parser(subparsers, _, json_params, *, metaschedule_only=False):
 
     for one_entry in json_params:
         parser.set_defaults(**one_entry)
+    return parser
 
 
 def drive_tune(args, *, micro_template_dir=None, micro_project_options=None):

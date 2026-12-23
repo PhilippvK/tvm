@@ -72,20 +72,35 @@ def _dispatch(root):
     except (OSError, ValueError, TypeError, KeyError) as err:
         raise TVMCException(f"Invalid configuration {root.config!r}. {err}") from err
 
+    from . import plan_args
+
     argv = [root.command, *root.arguments]
     parser = argparse.ArgumentParser(prog="flex", add_help=False, allow_abbrev=False)
     commands = parser.add_subparsers()
     if root.command == "compile":
-        compiler.add_compile_parser(commands, parser, defaults)
+        plan_args.add_replay(compiler.add_compile_parser(commands, parser, defaults))
     elif root.command == "tune":
-        autotuner.add_tune_parser(commands, parser, defaults, metaschedule_only=True)
+        plan_args.add_plan(
+            autotuner.add_tune_parser(commands, parser, defaults, metaschedule_only=True)
+        )
     elif root.command == "run":
         runner.add_run_parser(commands, parser, defaults, argv=argv)
     else:
         if not micro.SUPPORT_MICRO:
             raise TVMCException("Build TVM with USE_MICRO=ON for micro commands.")
         micro.add_micro_parser(
-            commands, parser, defaults, argv=argv, include_run=True, metaschedule_only=True
+            commands,
+            parser,
+            defaults,
+            argv=argv,
+            include_run=True,
+            metaschedule_only=True,
+            configure_tune=plan_args.add_plan,
+            offline_tune=root.arguments[:1] == ["tune"]
+            and (
+                "--flex-plan-only" in root.arguments
+                or any(d.get("flex_plan_only") is True for d in defaults)
+            ),
         )
 
     args = parser.parse_args(argv)
@@ -93,6 +108,14 @@ def _dispatch(root):
     previous = logger.level
     try:
         logger.setLevel(logging.ERROR - 10 * min(3, root.verbose + getattr(args, "verbose", 0)))
+        if plan_args.requested(args):
+            from .planning import drive
+
+            return drive(
+                args,
+                trials_set=any(a.split("=", 1)[0] == "--trials" for a in argv)
+                or any("trials" in d for d in defaults),
+            )
         return args.func(args) or 0
     finally:
         logger.setLevel(previous)
