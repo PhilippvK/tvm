@@ -115,14 +115,14 @@ def locked(folder):
         os.close(fd)
 
 
-def atomic(path, data):
+def _atomic(path, data, commit):
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         try:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
-            os.replace(stream.name, path)
+            commit(stream.name, path)
             fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -131,6 +131,15 @@ def atomic(path, data):
         finally:
             if os.path.exists(stream.name):
                 os.unlink(stream.name)
+
+
+def atomic(path, data):
+    _atomic(path, data, os.replace)
+
+
+def publish_new(path, data):
+    """Expose a complete artifact without replacing an existing file or symlink."""
+    _atomic(path, data, os.link)
 
 
 def save(folder, state):

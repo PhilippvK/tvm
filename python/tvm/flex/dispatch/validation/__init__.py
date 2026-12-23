@@ -20,3 +20,5 @@
 from .protocol import Case, Check, Contract, Import, Protocol, Simulation, Tensor, check
 from .study import Study, create
 from .session import Session
+from .verify import CRTReport, Verification
+from .rounding import check_rounding
