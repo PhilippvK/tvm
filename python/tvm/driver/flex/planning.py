@@ -209,11 +209,13 @@ def _history(args):
     return None
 
 
-def _write(directory, report):
+def _write(directory, report, audit):
     folder = Path(directory)
     folder.mkdir(exist_ok=True, parents=True)
     files = {"flex-report.json": report.to_json(), "flex-summary.txt": report.render()}
-    if any((folder / name).exists() for name in files):
+    if audit is not None:
+        files["flex-features.json"] = audit.to_json()
+    if any((folder / name).exists() for name in (*files, "flex-features.json")):
         raise ValueError("report files already exist. Use another output directory")
     for name, value in files.items():
         with (folder / name).open("x") as stream:
@@ -244,9 +246,17 @@ def _plan(args, model, target, options, database, trials_set):
             (database / "selection.json").read_text()
         ).observations
     report = planner.report(ledger, observations=observations, database=database)
+    audit = None
+    if args.flex_features:
+        from tvm.flex.dispatch import features
+
+        modes = features.MODES if args.flex_features == "all" else (args.flex_features,)
+        audit = features.audit_study(planner, modes=modes)
     if args.output:
-        _write(args.output, report)
+        _write(args.output, report, audit)
     print(report.render())
+    if audit is not None:
+        print(audit.render())
 
 
 def _compile(args, model, target, options, database):

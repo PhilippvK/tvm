@@ -352,3 +352,28 @@ def test_history_is_evidence_without_billing_previous_attempts(tmp_path, monkeyp
     assert report.progress.submitted == 0 and len(report.pending) == 2
     assert report.selection == previous.selection
     assert files == {p: p.read_bytes() for p in tmp_path.glob("*.json")}
+
+
+def test_opt_in_feature_audit_covers_full_queue_without_spending_budget(
+    tmp_path, monkeypatch, capsys
+):
+    from tvm.flex.dispatch import features, tuning
+
+    forbid_measurement(monkeypatch)
+    path, model, config, options = fixture(tmp_path)
+    planner = flex.plan(model, HOST, budget=0, config=config)
+    expected = features.audit_study(planner)
+    assert sum(len(c.proposals) for c in expected.contexts) == len(planner.plan.candidates) > 0
+    args = ["tune", "--target", HOST, "--trials", "0", "--flex-space", str(options), str(path)]
+    assert _main([*args, "--flex-features", "kernel"]) == 4
+    out = tmp_path / "study"
+    assert _main([*args, "--flex-plan-only", "--flex-features", "all", "-o", str(out)]) == 0
+    saved = features.StudyAudit.from_json((out / "flex-features.json").read_text())
+    assert expected == saved and saved.render() in capsys.readouterr().out
+    assert planner.report() == tuning.Report.from_json((out / "flex-report.json").read_text())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unrequested extraction")
+
+    monkeypatch.setattr(features, "audit_study", forbidden)
+    assert _main([*args, "--flex-plan-only"]) == 0

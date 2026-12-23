@@ -38,6 +38,11 @@ def add_plan(parser):
         action="store_true",
         help="plan --trials across all tasks without tuning. -o writes a new report directory",
     )
+    group.add_argument(
+        "--flex-features",
+        choices=("stock", "constant", "abi", "geometry", "kernel", "all"),
+        help="audit row coverage and collisions across the eligible queue without fitting a model",
+    )
     group.add_argument("--flex-seed", type=int, help="positive 32-bit generator seed (default 1)")
     group.add_argument("--flex-space", metavar="JSON", help="versioned generator options")
     group.add_argument(
@@ -73,19 +78,23 @@ def requested(args):
 
     if getattr(args, "flex_plan_only", False) or getattr(args, "flex_replay", None):
         return True
-    if any(
-        getattr(args, name, None) is not None
-        for name in (
-            "flex_inputs",
-            "flex_history",
-            "flex_seed",
-            "flex_space",
-            "baseline",
-            "flex_resume",
-            "flex_ledger",
-            "flex_manifest",
+    if (
+        any(
+            getattr(args, name, None) is not None
+            for name in (
+                "flex_inputs",
+                "flex_history",
+                "flex_features",
+                "flex_seed",
+                "flex_space",
+                "baseline",
+                "flex_resume",
+                "flex_ledger",
+                "flex_manifest",
+            )
         )
-    ) or (hasattr(args, "flex_replay") and args.include_simple_tasks):
+        or (hasattr(args, "flex_replay") and args.include_simple_tasks)
+    ):
         raise TVMCException(
             "Offline options require --flex-plan-only for tuning or --flex-replay for compilation."
         )
