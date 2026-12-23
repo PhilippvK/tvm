@@ -17,7 +17,7 @@
 
 """Typed Relay primitives shared by extraction and strict lowering."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 import tvm
@@ -47,6 +47,31 @@ def _parameter(index, expr):
     if not isinstance(ty, relay.TensorType) or any(not hasattr(dim, "value") for dim in ty.shape):
         raise ValueError("FLEX extraction needs statically shaped tensor operands")
     return relay.var(f"p{index}", type_annotation=ty)
+
+
+class _LiftConstants(relay.ExprMutator):
+    """Keep generated compensation constants at the primitive boundary."""
+
+    def __init__(self, parameters, arguments):
+        super().__init__()
+        self.parameters = list(parameters)
+        self.arguments = list(arguments)
+
+    def visit_constant(self, const):
+        # Also lift scalars. A zero-dimensional TE compute would otherwise
+        # introduce a constant block in the middle of the tensorization trace.
+        param = _parameter(len(self.parameters), const)
+        self.parameters.append(param)
+        self.arguments.append(const)
+        return param
+
+
+def finish(primitive, fn):
+    """Finalize the prototype after QNN canonicalization has consumed metadata."""
+    lift = _LiftConstants(fn.params, primitive.arguments)
+    body = lift.visit(fn.body)
+    func = relay.Function(lift.parameters, body).with_attr("Primitive", 1)
+    return replace(primitive, function=func, arguments=tuple(lift.arguments))
 
 
 def _physical(call, occurrence, assessment, graph, constants, layout, target, runtime, config):
@@ -104,12 +129,22 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
     state = assessment.resolution
     packing = None
     if kernel_id is None:
-        args = list(range(len(call.args)))
+        # Keep QNN scales and zero points in the body until canonicalization.
+        # Data and weights stay explicit so a constant can be packed or shared.
+        op = str(call.op.name)
+        count = len(call.args)
+        if op.startswith("qnn."):
+            count = 2 if op in ("qnn.conv2d", "qnn.dense", "qnn.add") else 1
+        data = list(call.args)[:count]
+        metadata = list(call.args)[count:]
+        if not all(isinstance(arg, relay.Constant) for arg in metadata):
+            raise ValueError(f"{name} requires static quantization parameters")
+        args = list(range(count))
         if converted is not None:
             args[1] = converted
             packing = "transpose"
-        params = [_parameter(i, arg) for i, arg in enumerate(call.args)]
-        body = relay.Call(call.op, params, call.attrs, call.type_args, call.span)
+        params = [_parameter(i, arg) for i, arg in enumerate(data)]
+        body = relay.Call(call.op, params + metadata, call.attrs, call.type_args, call.span)
     else:
         layer = next(layer for layer in assessment.layers if layer.occurrence_id == occurrence.id)
         candidate = next((c for c in layer.candidates if c.kernel_id == kernel_id), None)
@@ -132,7 +167,7 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
             packing = "NK-nk"
         params = [data, weight]
         body = packed_call(data, view, state, candidate, kernel, work, call.span)
-    fn = relay.Function(params, body).with_attr("Primitive", 1)
+    fn = relay.Function(params, body)
     return Primitive(fn, tuple(args), packing, work.id)
 
 
@@ -155,6 +190,6 @@ def conversion_primitive(report, conversion):
         shape = tuple(tensor.shape[tensor.axes.index(axis)] for axis in conversion.before)
         p = relay.var("data", shape=shape, dtype=tensor.dtype)
         view = relay.layout_transform(p, conversion.before, conversion.after)
-        fn = relay.Function([p], view).with_attr("Primitive", 1)
+        fn = relay.Function([p], view)
         return Primitive(fn, (0,), None, None)
     raise ValueError(f"unknown source layout for {conversion.id}")

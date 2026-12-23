@@ -32,7 +32,7 @@ from tvm.tir.analysis import estimate_tir_flops
 from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
-from .materialize import Primitive, primitive, conversion_primitive
+from .materialize import Primitive, conversion_primitive, finish, primitive
 from .choices import groups_for
 
 
@@ -88,23 +88,79 @@ def _bind(assessment, occurrence, native, expr, impl, mode, abi, numerical, proo
         packing=expr.packing,
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
+        disable_qnn_legalize=_LEGALIZE in config,
         options=dict(config, physical_workload=expr.physical) if impl.layout else config,
         layout=impl.layout,
     )
     return replace(task, id=f"{kernel or 'scalar'}.{mode}.{task.digest[:16]}")
 
 
+_ROUNDING = "tir.tflite_double_rounding"
+_LEGALIZE = "relay.qnn.disable_legalize_ops"
+_QNN_OPS = ("qnn.dense", "qnn.conv2d")
+
+
+def _policy(mod, pass_config, disable_qnn_legalize):
+    """Make numerical options explicit for both canonicalization and final codegen."""
+    supplied = dict(pass_config or {})
+    if set(supplied) - {_ROUNDING, _LEGALIZE}:
+        raise ValueError("unsupported pass configuration for planned lowering")
+    if _ROUNDING in supplied and not isinstance(supplied[_ROUNDING], bool):
+        raise ValueError(f"{_ROUNDING} must be a boolean")
+    current = tvm.transform.PassContext.current().config
+    config = {}
+    if mod.get_attr(_ROUNDING) and _ROUNDING in supplied and not supplied[_ROUNDING]:
+        raise ValueError("cannot disable required TFLite double rounding")
+    if mod.get_attr(_ROUNDING) or supplied.get(_ROUNDING, current.get(_ROUNDING)):
+        config[_ROUNDING] = True
+    disabled = supplied.get(_LEGALIZE, current.get(_LEGALIZE, ()))
+    if not isinstance(disabled, (tuple, list, tvm.ir.Array)) or (
+        disabled and set(disabled) != set(_QNN_OPS)
+    ):
+        raise ValueError("planned QNN legalization must cover dense and conv2d together")
+    if disable_qnn_legalize is not None:
+        if not isinstance(disable_qnn_legalize, bool):
+            raise ValueError("disable_qnn_legalize must be a boolean")
+        if _LEGALIZE in supplied and bool(disabled) != disable_qnn_legalize:
+            raise ValueError("conflicting QNN legalization settings")
+        disabled = disable_qnn_legalize
+    if disabled:
+        config[_LEGALIZE] = _QNN_OPS
+    return config
+
+
 def _infer(primitives):
-    # Run inference on the actual function objects subsequently used by the build.
-    mod = tvm.IRModule({f"f{i}": p.function for i, p in enumerate(primitives)})
+    # Apply only the passes required by these boundaries. A Sequential at
+    # opt_level=0 would silently skip the two QNN passes.
+    funcs = [p.function for p in primitives]
+    if any(
+        isinstance(fn.body, relay.Call) and str(fn.body.op.name).startswith("qnn.") for fn in funcs
+    ):
+        mod = tvm.IRModule({f"f{i}": fn for i, fn in enumerate(funcs)})
+        for transform in (
+            relay.transform.InferType(),
+            relay.qnn.transform.Legalize(),
+            relay.transform.InferType(),
+            relay.qnn.transform.CanonicalizeOps(),
+            relay.transform.FoldConstant(),
+        ):
+            mod = transform(mod)
+        funcs = [mod[f"f{i}"] for i in range(len(funcs))]
+    prepared = [finish(p, fn) for p, fn in zip(primitives, funcs)]
+    mod = tvm.IRModule({f"f{i}": p.function for i, p in enumerate(prepared)})
+    # The Relay build prefix also simplifies redundant casts at opt_level=0.
+    # Run it on each finalized primitive before committing to its TIR identity.
     typed = relay.transform.InferType()(mod)
-    return [replace(p, function=typed[f"f{i}"]) for i, p in enumerate(primitives)]
+    typed = relay.transform.SimplifyExpr()(typed)
+    typed = relay.transform.InferType()(typed)
+    return [replace(p, function=typed[f"f{i}"]) for i, p in enumerate(prepared)]
 
 
 def _lower(bodies, target, config):
     if not bodies:
         return {}
-    typed = _infer(bodies.values())
+    with target, tvm.transform.PassContext(opt_level=0, config=dict(config)):
+        typed = _infer(bodies.values())
     extracted = _extract_flex_primitives([p.function for p in typed], target, config)
     if len(extracted) != len(typed):
         raise ValueError("incomplete FLEX extraction")
@@ -124,6 +180,7 @@ def extract(
     reuse_proof=None,
     include_simple_tasks=False,
     pass_config=None,
+    disable_qnn_legalize=None,
     groups=(),
     conversion_us=None,
     desired_layout=None,
@@ -134,17 +191,16 @@ def extract(
     receive automatic one-call regions. Conversion prices may be a fixed
     duration in microseconds or a mapping by Conversion.id. Unpriced work
     is unmeasured. The returned search filter never drops a required step.
+    disable_qnn_legalize controls target legalization of dense and conv2d
+    together. QNN canonicalization is mandatory. By default inherit the
+    surrounding rounding and legalization flags in a private pass context.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
         raise ValueError("planned extraction requires -device=flex_cpu")
     runtime = runtime or Runtime("cpp")
     executor = executor or Executor("graph")
-    config = dict(pass_config or {})
-    if set(config) - {"tir.tflite_double_rounding"}:
-        raise ValueError("unsupported pass configuration for planned lowering")
-    if mod.get_attr("tir.tflite_double_rounding"):
-        config["tir.tflite_double_rounding"] = True
+    config = _policy(mod, pass_config, disable_qnn_legalize)
     with tvm.transform.PassContext(opt_level=0, config=config):
         typed, graph, a = _checked_graph(mod, params, target, runtime, config)
     if a.resolution.threads != 1:

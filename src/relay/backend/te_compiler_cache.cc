@@ -750,7 +750,10 @@ class ScheduleBuilder : public ExprVisitor {
     }
 
     int op_pattern = fpattern[op];
-    if (!use_auto_scheduler_ && !database_.defined() && op_pattern >= kCommReduce) {
+    // Planned FLEX primitives use either a validated trace or the serial
+    // create_schedule fallback, even for multiple QNN compensation reductions.
+    if (!use_auto_scheduler_ && !database_.defined() && !flex_records_ &&
+        op_pattern >= kCommReduce) {
       ICHECK(!anchor_op_.defined() || anchor_op_pattern_ < kCommReduce)
           << "Cannot apply TOPI schedule to a primitive function with two complicated ops"
           << " anchor=" << anchor_op_ << " current=" << op;
