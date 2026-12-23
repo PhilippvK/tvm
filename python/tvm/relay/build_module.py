@@ -368,9 +368,33 @@ def build(
 
     raw_targets = Target.canon_multi_target_and_host(Target.target_or_current(target), target_host)
     assert len(raw_targets) > 0
-    target_host = raw_targets[0].host
-
     context, ir_mod, params = _dispatch_context(ir_mod, params, raw_targets, runtime)
+    return _build_prepared(
+        ir_mod,
+        raw_targets,
+        context,
+        params=params,
+        executor=executor,
+        runtime=runtime,
+        workspace_memory_pools=workspace_memory_pools,
+        constant_memory_pools=constant_memory_pools,
+        mod_name=mod_name,
+    )
+
+
+def _build_prepared(
+    ir_mod,
+    raw_targets,
+    context,
+    *,
+    params,
+    executor,
+    runtime,
+    workspace_memory_pools=None,
+    constant_memory_pools=None,
+    mod_name="default",
+):
+    """Build an already dispatched graph without running target selection a second time."""
     with context:
         bld_mod = BuildModule()
         graph_json, runtime_mod, params = bld_mod.build(

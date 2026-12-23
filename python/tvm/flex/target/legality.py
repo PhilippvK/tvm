@@ -189,9 +189,11 @@ def check_lowering(mod, params, target, runtime=None, pass_config=None):
     return _checked_graph(mod, params, target, runtime, pass_config)[2]
 
 
-def prepare_lowering(mod, params, target, runtime=None, pass_config=None):
+def prepare_lowering(mod, params, target, runtime=None, pass_config=None, *, plan=None):
     """Use one typed graph and one assessment for both selection and rewriting."""
     typed, graph, assessment = _checked_graph(mod, params, target, runtime, pass_config)
+    if plan is not None:
+        return plan.materialize(typed, graph, assessment), {}
     if not any(layer.selected for layer in assessment.layers):
         return mod, params
     from ..intrin.lowering import rewrite

@@ -17,5 +17,6 @@
 
 """Opt-in Relay extraction and strict MetaSchedule replay for FLEX CPU targets."""
 
-
 from .extraction import Extraction, Link, extract
+from .history import Observation, Selection, observe, select
+from .build import build, build_default

@@ -43,3 +43,34 @@ def one_dense(m=3, n=4, k=8, *, dynamic=False):
         else relay.const(np.arange(n * k, dtype="int8").reshape(n, k))
     )
     return tvm.IRModule.from_expr(relay.nn.dense(x, w, out_dtype="int32"))
+
+
+def pair_dense(same_weight=False):
+    x = relay.var("x", shape=(3, 8), dtype="int8")
+    w = np.arange(32, dtype="int8").reshape(4, 8)
+    left = relay.nn.dense(x, relay.const(w), out_dtype="int32")
+    right = relay.nn.dense(x, relay.const(w if same_weight else w + 1), out_dtype="int32")
+    return tvm.IRModule.from_expr(relay.Tuple([left, right, left]))
+
+
+def native(db, ex, task, cost, *, target=None, trace=None, args=None, unroll=False):
+    from tvm import meta_schedule as ms
+
+    native_task = ex.tasks[task.id]
+    mod = native_task.dispatched[0]
+    if trace is None:
+        sch = tvm.tir.Schedule(mod)
+        if unroll:
+            block = sch.get_block("flex_dense")
+            sch.unroll(sch.get_loops(block)[0])
+        sch.enter_postproc()
+        trace = sch.trace
+    record = ms.database.TuningRecord(
+        trace,
+        db.commit_workload(mod),
+        [cost * 1e-6] * 2,
+        native_task.target if target is None else tvm.target.Target(target),
+        ms.arg_info.ArgInfo.from_prim_func(mod["main"]) if args is None else args,
+    )
+    db.commit_tuning_record(record)
+    return fc.observe(ex, task.id, record, correct=True, launch_ok=True)

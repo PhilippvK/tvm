@@ -493,6 +493,10 @@ class AllocateConstReplaceConstant : public StmtExprMutator {
   NDArrayMap constant_map_;
 };
 
+// A scoped plan supplies selected records directly. In particular an empty plan
+// is a fixed control and must not consult or update an ambient database.
+TVM_REGISTER_PASS_CONFIG_OPTION("relay.backend.flex_records", DictAttrs);
+
 // Construct a schedule for a given Relay primitive function and target.
 class ScheduleBuilder : public ExprVisitor {
  public:
@@ -501,7 +505,16 @@ class ScheduleBuilder : public ExprVisitor {
         mod_eq_structural_(meta_schedule::ModuleEquality::Create("ignore-ndarray")) {
     // Whether to use auto_scheduler schedule.
     use_auto_scheduler_ = backend::IsAutoSchedulerEnabled();
-    database_ = meta_schedule::Database::Current();
+    if (target_->GetAttr<String>("device").value_or("") == "flex_cpu") {
+      flex_records_ = tvm::transform::PassContext::Current()->GetConfig<DictAttrs>(
+          "relay.backend.flex_records");
+    }
+    if (flex_records_) {
+      ICHECK(!use_auto_scheduler_ && !backend::IsMetaScheduleEnabled())
+          << "A FLEX plan owns scheduling for every primitive";
+    } else {
+      database_ = meta_schedule::Database::Current();
+    }
     if (backend::IsMetaScheduleEnabled()) {
       CHECK(database_.defined()) << "ValueError: `use_meta_schedule` is enabled in Relay "
                                     "build, but no `meta_schedule.Database` context is provided. ";
@@ -543,7 +556,16 @@ class ScheduleBuilder : public ExprVisitor {
           schedule = Downcast<te::Schedule>(obj);
         }
       }
-      if (database_) {
+      Optional<meta_schedule::TuningRecord> selected;
+      if (flex_records_) {
+        auto key = relay_func->GetAttr<String>("flex.code");
+        ICHECK(key.defined()) << "Unplanned primitive during FLEX lowering";
+        if (relay_func->HasNonzeroAttr("flex.replay")) {
+          selected = flex_records_.value().GetAttr<meta_schedule::TuningRecord>(key.value());
+          ICHECK(selected.defined()) << "Missing FLEX record " << key.value();
+        }
+      }
+      if (database_ || selected) {
         using tvm::meta_schedule::TuningRecord;
         using tvm::tir::IndexMap;
         using tvm::tir::Instruction;
@@ -557,12 +579,19 @@ class ScheduleBuilder : public ExprVisitor {
           te_args.push_back(te_tensor);
           constants.push_back(const_node->data);
         }
-        if (Optional<PrimFunc> f = tir_converter(te_args, constants)) {
+        Optional<PrimFunc> f = tir_converter(te_args, constants);
+        ICHECK(!selected || f.defined()) << "Cannot reproduce the selected FLEX TIR";
+        if (f) {
           IRModule query_mod = backend::PrimFuncToIRModule(f.value());
-          if (Optional<TuningRecord> opt_record = database_.value()->QueryTuningRecord(
-                  /*mod=*/query_mod,
-                  /*target=*/target_,
-                  /*workload_name=*/prim_fn_var->name_hint)) {
+          Optional<TuningRecord> opt_record = selected;
+          if (selected) {
+            ICHECK(StructuralEqual()(query_mod, selected.value()->workload->mod))
+                << "The selected FLEX record does not match the final primitive";
+          } else {
+            opt_record =
+                database_.value()->QueryTuningRecord(query_mod, target_, prim_fn_var->name_hint);
+          }
+          if (opt_record) {
             LayoutFreeConstantCollector const_collector;
             const_collector(f.value()->body);
 
@@ -570,6 +599,7 @@ class ScheduleBuilder : public ExprVisitor {
             TuningRecord record = opt_record.value();
             for (const Instruction& inst : record->trace->insts) {
               if (inst->kind.same_as(kind_transform_layout)) {
+                ICHECK(!selected) << "Unplanned FLEX weight transformation";
                 ICHECK_EQ(inst->inputs.size(), 2);
                 auto index_map = Downcast<IndexMap>(inst->inputs[1]);
 
@@ -739,6 +769,7 @@ class ScheduleBuilder : public ExprVisitor {
   int anchor_op_pattern_{0};
   bool use_auto_scheduler_;
   Optional<meta_schedule::Database> database_;
+  Optional<DictAttrs> flex_records_;
   std::unique_ptr<meta_schedule::ModuleEquality> mod_eq_structural_;
 };
 
