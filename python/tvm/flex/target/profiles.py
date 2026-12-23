@@ -31,6 +31,7 @@ def _scalar(name, arch, modes):
         Board(name, "host" if host else "portable"),
         Toolchain(),
         modes,
+        families=(Family("portable_dotp", ()), Family("portable_multi_dotp", ())),
         provenance="FLEX scalar compiler control",
     )
 
@@ -127,6 +128,6 @@ def load_profile(reference):
     if path.suffix != ".json" or not path.is_file():
         raise ValueError(f"unknown FLEX profile {reference!r}")
     try:
-        return Profile.from_json(path.read_text(encoding="utf-8"))
+        return Profile.from_json(path.read_text(encoding="utf-8"), base_dir=path.parent)
     except (OSError, ValueError) as err:
         raise ValueError(f"invalid profile {reference!r}: {err}") from err

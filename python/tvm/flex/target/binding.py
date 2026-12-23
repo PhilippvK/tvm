@@ -35,13 +35,13 @@ _DATA = "flex-profile-data"
 def _encode(profile):
     # URL-safe ASCII without '=' survives TVM string export and TVMC tokenization.
     data = base64.urlsafe_b64encode(profile.to_json().encode()).decode().rstrip("=")
-    return "v1_" + data
+    return f"v{profile.version}_" + data
 
 
 @lru_cache(maxsize=128)
 def _decode(value):
     try:
-        if value.startswith("v1_"):
+        if value.startswith(("v1_", "v2_")):
             encoded = value[3:]
             data = base64.b64decode(
                 encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
@@ -157,7 +157,12 @@ def bind_config(options):
         raise ValueError(f"conflicting keys={keys} for -device=flex_cpu")
     profile = _profile(config)
     _toolchain(profile, str(config["kind"]), config)
-    if not _requests(profile, config):
+    requests = _requests(profile, config)
+    if _DATA not in config and (requests or profile.version == 2):
+        from .catalog import select_catalog
+
+        profile = select_catalog(profile, requests)
+    if not requests:
         config.pop("intrinsics", None)
     config["num-cores"] = _threads(profile, config)
     config["profile"] = profile.name

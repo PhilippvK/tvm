@@ -311,6 +311,7 @@ class Toolchain(_Node):
 class Profile(_Node):
     """Validated profile, independent of file location or active runtime."""
 
+    FORMAT = VERSION
     name: str
     core: Core
     board: Board
@@ -327,15 +328,19 @@ class Profile(_Node):
         return hashlib.sha256(self.to_json().encode()).hexdigest()
 
     @classmethod
-    def from_json(cls, text):
+    def from_json(cls, text, *, base_dir=None):
         raw = json.loads(text, object_pairs_hook=_unique_pairs)
         if not isinstance(raw, dict) or "version" not in raw:
             raise ValueError("profile version is required")
+        if raw["version"] == 2:
+            from .catalog import read_profile
+
+            return read_profile(raw, base_dir)
         return _convert(raw, cls, "profile")
 
     def _check(self):
         _name(self.name)
-        if self.version != VERSION:
+        if self.version != self.FORMAT:
             raise ValueError(f"unsupported profile version {self.version}")
         if self.evidence not in ("described", "cross-compiled", "host-executed"):
             raise ValueError("unknown evidence level")

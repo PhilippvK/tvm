@@ -81,3 +81,78 @@ print(b.digest)
         subprocess.check_output([sys.executable, "-c", code], text=True).strip()
         == builtin_catalog().digest
     )
+
+
+def test_requested_catalog_snapshot(tmp_path):
+    from tvm.flex.target import Profile, load_profile, resolve
+
+    portable = "llvm -device=flex_cpu -profile=host_scalar"
+    base = load_profile("host_scalar")
+    assert base.version == 1
+    assert {family.name for family in base.families} == {"portable_dotp", "portable_multi_dotp"}
+    plain = tvm.target.Target(portable)
+    assert str(plain.attrs["flex-profile-data"]).startswith("v1_")
+    target = tvm.target.Target(portable + " -intrinsics=portable_dotp")
+    assert str(target.attrs["flex-profile-data"]).startswith("v2_")
+    profile = resolve(target).profile
+    assert profile.version == 2 and Profile.from_json(profile.to_json()) == profile
+    assert {e.id for e in profile.catalog.entries} == {"i8_dot4", "f32_dot4"}
+    assert tvm.ir.structural_equal(tvm.target.Target(str(target)), target)
+    assert resolve(tvm.target.Target(target.export())) == resolve(target)
+    assert resolve(tvm.ir.load_json(tvm.ir.save_json(target))) == resolve(target)
+    # Adding a request to an old, already embedded v1 profile never pulls in new code.
+    attrs = dict(plain.export())
+    attrs["intrinsics"] = ["portable_dotp"]
+    old = resolve(tvm.target.Target(attrs))
+    assert old.profile.version == 1 and not old.enabled
+
+
+def test_local_catalog_snapshot(tmp_path):
+    from tvm.flex.target import load_profile, resolve
+
+    contract = load_profile("host_scalar").to_dict()
+    contract.update(version=2, catalog="lib/entries.json")
+    path = tmp_path / "lab.json"
+    path.write_text(json.dumps(contract))
+    with pytest.raises(ValueError, match="catalog"):
+        load_profile(path)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    entries = lib / "entries.json"
+    kernel = builtin_catalog().get("i8_dot4")
+    custom = replace(kernel, id="private_i8", options=Codegen(inline="never"))
+    entries.write_text(Catalog((custom,)).to_json())
+    spec = f"c -device=flex_cpu -profile={path} -intrinsics=portable_dotp"
+    target = tvm.target.Target(spec)
+    snap = resolve(target)
+    assert snap.profile.catalog.entries == (custom,)
+    assert str(tmp_path) not in snap.to_json()
+    entries.write_text(Catalog((kernel,)).to_json())
+    assert resolve(spec).digest != snap.digest
+    path.rename(tmp_path / "moved.json")
+    entries.rename(tmp_path / "moved-catalog.json")
+    assert resolve(str(target)) == snap
+    code = """
+import sys
+from tvm.flex.target import resolve
+snapshot=resolve(sys.argv[1])
+assert snapshot.profile.catalog.entries[0].id=="private_i8"
+assert "tvm.flex.intrin.tensorize" not in sys.modules
+assert "tvm.flex.workload" not in sys.modules
+print(snapshot.digest)
+"""
+    assert (
+        subprocess.check_output([sys.executable, "-c", code, str(target)], text=True).strip()
+        == snap.digest
+    )
+
+
+def test_invalid_catalog_reference(tmp_path):
+    from tvm.flex.target import load_profile
+
+    data = load_profile("host_scalar").to_dict()
+    path = tmp_path / "profile.json"
+    for ref in ("/tmp/catalog.json", "https://invalid.invalid/unknown.json", "bad.py"):
+        path.write_text(json.dumps(dict(data, version=2, catalog=ref)))
+        with pytest.raises(ValueError, match="catalog"):
+            load_profile(path)
