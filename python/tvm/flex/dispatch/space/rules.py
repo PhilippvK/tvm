@@ -100,8 +100,15 @@ class Program:
                         items.append((recipe, factor))
                         if factor in self.config.unroll:
                             items.append((Recipe(self.id, choice.task, rule, order, True), factor))
-            # The order is independent of task enumeration and Python hash randomization.
-            items.sort(key=lambda pair: _digest("space.order", (self.seed, pair)))
+            # Equal seeds allocate the same choices across compatible providers, even
+            # when a comparison changes the partition, task ID or per-task limit.
+            def order_key(pair):
+                recipe, factor = pair
+                return _digest(
+                    "space.order", (self.seed, recipe.rule, recipe.order, recipe.unroll, factor)
+                )
+
+            items.sort(key=order_key)
             rules.append(items)
         return tuple(pair for row in zip_longest(*rules) for pair in row if pair is not None)[
             : self.config.max_schedules
@@ -115,6 +122,8 @@ class Program:
         ):
             return False
         choice = self.choice(recipe.task)
+        if not self.config.mutate_rows:
+            return (recipe, factor) in self.prefixes(choice)
         if not any(spec == recipe for spec, _ in self.prefixes(choice)):
             return False
         if recipe.rule == "serial":

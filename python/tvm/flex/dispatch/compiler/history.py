@@ -181,6 +181,8 @@ def _issues(ex, task, observation, record, group):
         return
     mod = ex.tasks[task.id].dispatched[0]
     native = mod
+    if ex.generation is not None and group is None and task.schedule != "identity":
+        yield "generator_excluded"
     if group is not None:
         if trial.context != group.id:
             yield "generator_context"

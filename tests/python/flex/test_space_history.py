@@ -146,3 +146,20 @@ def test_generator_contract_and_decisions_are_mandatory():
     mislabeled = fc.observe(initial, original.id, row, correct=True, launch_ok=True)
     refused = fc.select(initial, [mislabeled], database=db)
     assert "generator_context" in refused.errors[mislabeled.id]
+
+
+def test_simple_and_unsupported_work_keep_fixed_and_identity_controls():
+    from compiler_fixtures import native
+
+    ex = space.prepare(extract(one_dense(m=1, n=1, k=4)), seed=16)
+    assert not ex.search_tasks
+    db = ms.database.MemoryDatabase()
+    scalar = native(db, ex, get_task(ex, "call0.scalar"), 1)
+    trivial = native(db, ex, get_task(ex, "call0.trivial"), 8)
+    default = fc.observe(
+        ex, get_task(ex, "call0.default").id, run_secs=[9e-6], correct=True, launch_ok=True
+    )
+    plan = fc.select(ex, [scalar, trivial, default], database=db)
+    assert plan.errors == {scalar.id: ("generator_excluded",)}
+    assert plan.assignments["call0"].record == trivial.id
+    assert fc.build(ex, plan, database=db).flex_manifest.invocations[0].record == trivial.id

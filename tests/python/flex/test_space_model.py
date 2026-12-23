@@ -138,3 +138,36 @@ def test_partition_shares_only_a_reversible_provider_choice(tmp_path):
     assert all(len(group.tasks) == 1 for group in independent.generation.contexts)
     with pytest.raises(ValueError, match="context"):
         prepared.generation.for_task(first.id)
+
+
+def test_context_identity_binds_target_toolchain_and_protocol():
+    spaces = []
+    for opts in (
+        {},
+        {"target": CPU.replace("llvm", "c")},
+        {"toolchain": "different"},
+        {"protocol": "single-repeat"},
+    ):
+        ex = space.prepare(extract(one_dense(), **opts), seed=4)
+        spaces.append(get_task(ex, "call0.scalar").space)
+    assert len(set(spaces)) == len(spaces)
+
+
+def test_same_seed_and_cap_preserve_choices_across_partitions(tmp_path):
+    base = extract(one_dense(m=12), target=option_target(tmp_path / "local"))
+
+    def settings(union, limit, label):
+        study = space.create(base, space.Config(union=union, max_schedules=limit), seed=49)
+        t = get_task(study.extraction, "call0." + label)
+        report = study.for_task(t.id).generate()
+        return {
+            (o.rule, o.order, o.factor, o.unroll)
+            for o in report.summary.outcomes
+            if o.task == t.id and not o.rejection
+        }
+
+    for label in ("i8_multi4", "unrolled"):
+        small = settings(True, 5, label)
+        assert len(small) == 5
+        assert small == settings(False, 5, label)
+        assert small < settings(True, 8, label)

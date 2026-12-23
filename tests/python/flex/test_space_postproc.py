@@ -36,6 +36,8 @@ def packed_context():
         ("digest", "metadata"),
         ("owner", "owner"),
         ("storage", "scope"),
+        ("layout", "shape"),
+        ("fuse", "schedule"),
         ("parallel", "schedule"),
         ("extra_tile", "schedule"),
         ("lost", "owner"),
@@ -54,6 +56,10 @@ def test_bad_annotation_or_loop_change_is_rejected_without_partial_update(damage
         sch.unannotate(block, "flex.generator")
     elif damage == "storage":
         sch.cache_read(block, 0, "local")
+    elif damage == "layout":
+        sch.transform_layout(block, ("read", 1), lambda i, j, l, k: (j, i, l, k))
+    elif damage == "fuse":
+        sch.fuse(*sch.get_loops(block)[:2])
     elif damage == "parallel":
         sch.parallel(sch.get_loops(block)[0])
     elif damage == "extra_tile":
@@ -95,3 +101,27 @@ def test_postproc_requires_a_single_boundary_and_only_declared_instructions():
     repeated.enter_postproc()
     repeated.enter_postproc()
     assert not postproc.apply(repeated)
+
+
+def test_disabled_mutation_rejects_an_unemitted_factor():
+    plan = space.create(
+        extract(one_dense(m=12)),
+        space.Config(
+            rules=("tiled",),
+            orders=("mn",),
+            row_tiles=(1, 3),
+            unroll=(),
+            max_schedules=1,
+            mutate_rows=False,
+        ),
+        seed=3,
+    )
+    ctx = plan.for_task(get_task(plan.extraction, "call0.scalar").id).context
+    (sch,) = ctx.generate_design_space()
+    (sample,) = sch.trace.decisions
+    factor = 3 if int(sch.trace.decisions[sample][-1]) == 1 else 1
+    trace = sch.trace.with_decision(sample, [12 // factor, factor], remove_postproc=True)
+    changed = tir.Schedule(ctx.mod)
+    trace.apply_to_schedule(changed, remove_postproc=False)
+    changed.enter_postproc()
+    assert not ctx.space_generator.postprocs[0].apply(changed)

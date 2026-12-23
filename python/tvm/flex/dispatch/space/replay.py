@@ -38,7 +38,7 @@ def checked_groups(ex):
             raise ValueError("unknown generator task")
         # Extraction uses the scheduling mode as the initial space identity.
         original = [replace(tasks[t], space=tasks[t].schedule) for t in group.tasks]
-        identity, bound = _bind(original, manifest.config, manifest.seed)
+        identity, bound = _bind(original, manifest.config, manifest.seed, manifest.snapshot)
         if identity != group.id or any(tasks[t] != bound[t] for t in group.tasks):
             raise ValueError("generator configuration or task identity changed")
         if tuple(link for link in ex.links if link.task in bound) != group.links:

@@ -86,9 +86,11 @@ def _partition(ex, config):
     return [g for groups in buckets.values() for g in groups], excluded
 
 
-def _bind(tasks, config, seed):
+def _bind(tasks, config, seed, snapshot):
     """Key each task by the complete context, without changing its code or physical ABI."""
-    identity = "flex." + _digest("space.context", (config, seed, tuple(t.digest for t in tasks)))
+    identity = "flex." + _digest(
+        "space.context", (snapshot, config, seed, tuple(t.digest for t in tasks))
+    )
     bound = {}
     for task in tasks:
         new = replace(task, space=identity)
@@ -107,7 +109,7 @@ def prepare(ex, config=Config(), *, seed):
     tasks = {t.id: t for t in ex.study.tasks}
     contexts = []
     for group in groups:
-        identity, bound = _bind(group, config, seed)
+        identity, bound = _bind(group, config, seed, ex.study.snapshot)
         tasks.update(bound)
         links = [replace(link, task=bound[link.task].id) for link in ex.links if link.task in bound]
         contexts.append(Group(identity, [t.id for t in bound.values()], links))
