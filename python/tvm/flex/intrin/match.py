@@ -212,8 +212,17 @@ def _match(entry, resolution, work, occurrence, layer):
                 reasons.append(
                     Rejection("packing", "offline weight transformation needs a constant")
                 )
-            else:
-                packed = occurrence.weight.analysis.raw_bytes
+            elif product.n and product.k:
+                # A QDQ weight can describe integer storage for a floating
+                # contraction. Count the bytes of the actual consumer layout.
+                from numpy import dtype
+
+                packed = product.n * product.k * dtype(op.rhs).itemsize
+                original = occurrence.weight.analysis.raw_bytes
+                if packed > original:
+                    reasons.append(
+                        Rejection("storage", f"packing would expand {original} to {packed} bytes")
+                    )
     elif reason is None:
         reasons.append(Rejection("shape", "missing contraction geometry"))
     return Candidate(entry.family, entry.id, entry.digest, tuple(reasons), tuple(shifts), packed)

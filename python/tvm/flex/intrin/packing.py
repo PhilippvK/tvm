@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""An invertible, size-preserving NK to [N/n, K/k, n, k] tile permutation."""
+
+import numpy as np
+
+from .schema import Layout
+
+
+def _check(array, kernel, rank):
+    if kernel.instruction.layout != Layout():
+        raise ValueError("the tile packer requires contiguous NK weights")
+    op = kernel.instruction.op
+    if array.ndim != rank or array.dtype != np.dtype(op.rhs) or not array.size:
+        raise ValueError(f"expected a nonempty rank-{rank} array of {op.rhs} weights")
+    return op.n, op.k
+
+
+def pack_weight(weight, kernel, *, capacity=None):
+    """Tile a logical [N, K] matrix offline. Capacity limits the resulting bytes."""
+    weight = np.asarray(weight)
+    n, k = _check(weight, kernel, 2)
+    rows, cols = weight.shape
+    if rows % n or cols % k:
+        raise ValueError(f"incomplete {n}x{k} weight tiles")
+    if capacity is not None and weight.nbytes > capacity:
+        raise ValueError(f"packed weights require {weight.nbytes} bytes of storage")
+    tiles = weight.reshape(rows // n, n, cols // k, k)
+    return np.ascontiguousarray(tiles.transpose(0, 2, 1, 3))
+
+
+def unpack_weight(packed, kernel):
+    """Recover the logical [N, K] matrix for a reference computation."""
+    packed = np.asarray(packed)
+    n, k = _check(packed, kernel, 4)
+    if packed.shape[2:] != (n, k):
+        raise ValueError(f"expected {n}x{k} weight tiles")
+    blocks, tiles = packed.shape[:2]
+    return np.ascontiguousarray(packed.transpose(0, 2, 1, 3).reshape(blocks * n, tiles * k))
