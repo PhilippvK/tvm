@@ -75,13 +75,10 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
         task = tasks[step.task]
         if task.numerical != region.interface.numerical:
             yield "numerical"
-        if (
-            tuple(
-                Binding.of(assessment.report, calls[name], bool(task.reuse_proof))
-                for name in step.calls
-            )
-            != task.bindings
-        ):
+        bindings = Binding.for_task(
+            assessment.report, (calls[name] for name in step.calls), bool(task.reuse_proof)
+        )
+        if bindings != task.bindings:
             yield "binding"
         yield from _execution(assessment.resolution, available, task)
         for name in step.calls:

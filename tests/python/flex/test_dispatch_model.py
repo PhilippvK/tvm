@@ -190,3 +190,43 @@ def test_fixed_boundaries_and_topology():
     v = d.Variant("reverse", whole.id, whole.interface, reversed_steps)
     with pytest.raises(ValueError, match="order"):
         d.Study(snapshot(a), (whole,), (left, right), (v,)).validate(a)
+
+
+def test_task_identity_retains_wiring_aliases_and_live_outputs():
+    from tvm import relay
+
+    x = relay.var("x", shape=(1, 3))
+    y = relay.var("y", shape=(1, 3))
+    a = assessment(
+        tvm.IRModule.from_expr(relay.Tuple([relay.add(x, x), relay.add(x, y), relay.add(y, x)]))
+    )
+    add = [task(a, "add", c.id, reuse_proof=PROOF) for c in a.report.occurrences]
+    assert add[0].digest != add[1].digest == add[2].digest
+
+    first = relay.nn.relu(x)
+    second = relay.nn.relu(first)
+    graphs = [second, relay.Tuple([first, second]), relay.Tuple([first, relay.nn.relu(x)])]
+    fused = [
+        task(assessment(tvm.IRModule.from_expr(graph)), "two", "call0", "call1", reuse_proof=PROOF)
+        for graph in graphs
+    ]
+    assert len({t.digest for t in fused}) == 3
+    a = assessment(tvm.IRModule.from_expr(graphs[1]))
+    r = region(a, "both", "call0", "call1")
+    wrong = d.Variant("reversed", r.id, r.interface, (d.Step("two", ("call1", "call0")),))
+    with pytest.raises(ValueError, match="order"):
+        d.Study(snapshot(a), (r,), (fused[1],), (wrong,)).validate(a)
+
+
+def test_conflicting_input_views_cannot_share_a_single_region_boundary():
+    from tvm import relay
+
+    x = relay.var("x", shape=(1, 4, 4, 4))
+    w = relay.var("w", shape=(4, 4, 1, 1))
+    outputs = [
+        relay.nn.conv2d(x, w, channels=4, kernel_size=(1, 1), data_layout=layout)
+        for layout in ("NCHW", "NHWC")
+    ]
+    a = assessment(tvm.IRModule.from_expr(relay.Tuple(outputs)))
+    with pytest.raises(ValueError, match="inconsistent input"):
+        region(a, "conflict", "call0", "call1")

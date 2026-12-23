@@ -147,6 +147,15 @@ def _members(report, calls):
     return found
 
 
+def _live_edges(report, names):
+    """Output ports visible to a user outside a region or a fused task."""
+    external = set(report.outputs)
+    for c in report.occurrences:
+        if c.id not in names:
+            external.update(c.arguments)
+    return external
+
+
 @dataclass(frozen=True)
 class Region(_Node):
     """A disjoint set of source calls executed together at a fixed boundary."""
@@ -162,17 +171,27 @@ class Region(_Node):
         report = assessment.report
         members = _members(report, calls)
         names = {c.id for c in members}
-        external = set(report.outputs)
-        for c in report.occurrences:
-            if c.id not in names:
-                external.update(c.arguments)
+        external = _live_edges(report, names)
         inputs = {}
         outputs = []
         for c in members:
             work = report.workloads[c.workload_id]
             for edge, tensor in zip(c.arguments, work.inputs):
                 if edge.source not in names:
-                    inputs.setdefault(edge, Port(edge, tensor))
+                    if edge in inputs:
+                        previous = inputs[edge].tensor
+                        if (
+                            previous.shape != tensor.shape
+                            or previous.dtype != tensor.dtype
+                            or previous.logical_dtype != tensor.logical_dtype
+                            or (previous.axes and tensor.axes and previous.axes != tensor.axes)
+                        ):
+                            raise ValueError(
+                                f"inconsistent input views of {edge.source}.{edge.port}"
+                            )
+                        if previous.axes:
+                            continue
+                    inputs[edge] = Port(edge, tensor)
             for i, tensor in enumerate(work.outputs):
                 edge = Edge(c.id, i)
                 if edge in external:
@@ -206,20 +225,40 @@ class Binding(_Node):
     workload: str
     arguments: Tuple[str, ...]
     weight: Optional[str]
+    outputs: Tuple[int, ...]
 
     @classmethod
-    def of(cls, report, occurrence, reuse):
-        def constant(key):
-            return "constant" if reuse else key
+    def for_task(cls, report, members, reuse):
+        """Name inputs by first use. Internal edges name the producer and its port."""
+        members = tuple(members)
+        slots = {c.id: i for i, c in enumerate(members)}
+        live = _live_edges(report, slots)
+        inputs = {}
 
-        return cls(
-            occurrence.workload_id,
-            tuple(
-                constant(e.source) if e.source in report.constants else "dynamic"
-                for e in occurrence.arguments
-            ),
-            constant(occurrence.weight.constant_id) if occurrence.weight is not None else None,
-        )
+        def argument(edge):
+            if edge.source in slots:
+                return f"op{slots[edge.source]}.{edge.port}"
+            index = inputs.setdefault(edge, len(inputs))
+            if edge.source in report.constants:
+                return f"constant{index}" if reuse else edge.source
+            return f"input{index}"
+
+        result = []
+        for c in members:
+            weight = c.weight.constant_id if c.weight else None
+            result.append(
+                cls(
+                    c.workload_id,
+                    tuple(argument(edge) for edge in c.arguments),
+                    "constant" if weight and reuse else weight,
+                    tuple(
+                        i
+                        for i in range(len(report.workloads[c.workload_id].outputs))
+                        if Edge(c.id, i) in live
+                    ),
+                )
+            )
+        return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -269,7 +308,7 @@ class Task(_Node):
     ):
         """Freeze content by default. Cross-constant reuse requires explicit external evidence."""
         report, resolution = assessment.report, assessment.resolution
-        bindings = tuple(Binding.of(report, c, bool(reuse_proof)) for c in _members(report, calls))
+        bindings = Binding.for_task(report, _members(report, calls), bool(reuse_proof))
         kernel = family = None
         if kernel_id is not None:
             catalog = getattr(resolution.profile, "catalog", None)
@@ -418,13 +457,14 @@ class Study(_Document):
             if sorted(parts) != sorted(regions[v.region].calls):
                 raise ValueError(f"{v.id} must cover its region exactly once")
             key = (v.region, v.steps)
-            previous = alternatives.setdefault(key, v)
-            if previous is not v and (
-                v.control == previous.control
+            previous = alternatives.setdefault(key, {})
+            if previous and (
+                v.control in previous
                 or not v.equivalence
-                or v.equivalence != previous.equivalence
+                or any(v.equivalence != proof for proof in previous.values())
             ):
                 raise ValueError(f"duplicate alternative {v.id} without control equivalence")
+            previous[v.control] = v.equivalence
         for r in self.regions:
             if r.fallback is not None and not any(
                 v.id == r.fallback and v.region == r.id for v in self.variants
@@ -465,7 +505,10 @@ class Study(_Document):
             TopologicalSorter(dependencies).prepare()
         except CycleError as error:
             raise ValueError("cycle in region dependencies") from error
+        order = {name: index for index, name in enumerate(calls)}
         for v in self.variants:
+            if any(tuple(sorted(s.calls, key=order.get)) != s.calls for s in v.steps):
+                raise ValueError(f"{v.id} violates source order inside a step")
             position = {name: i for i, s in enumerate(v.steps) for name in s.calls}
             for name, index in position.items():
                 if any(position.get(edge.source, -1) > index for edge in calls[name].arguments):

@@ -291,3 +291,15 @@ def test_explicit_control_equivalence():
     assert result.counts.trials == 1
     assert result.controls["default"].total_us == result.controls["trivial"].total_us == 10
     assert result.estimate.total_us == 10
+
+
+def test_equivalence_cannot_hide_a_duplicate_search_variant():
+    a, study, _ = dense_case()
+    v = replace(find(study.variants, "A.default"), equivalence="same binary")
+    extra = (
+        v,
+        replace(v, id="A.search", control=None),
+        replace(v, id="A.search.alias", control=None),
+    )
+    with pytest.raises(ValueError, match="duplicate alternative"):
+        replace(study, variants=extra + tuple(v for v in study.variants if v.region != "A"))
