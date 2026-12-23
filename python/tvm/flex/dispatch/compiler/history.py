@@ -120,12 +120,18 @@ def observe(
         ref, trace, samples = None, ("FixedTOPI",), tuple(run_secs)
     if trial_id is None:
         trial_id = "obs." + _digest("observation", (task_id, ref, samples))[:24]
+    if context is None:
+        context = (
+            task.space
+            if extraction.generation is not None and task_id in extraction.search_tasks
+            else task_id
+        )
     trial = Trial(
         id=trial_id,
         task=task_id,
         task_digest=task.digest,
         snapshot=extraction.study.snapshot,
-        context=context if context is not None else task_id,
+        context=context,
         trace=trace,
         placement=task.execution,
         correct=correct,
@@ -164,7 +170,7 @@ def _read(database, observations):
     return rows, records
 
 
-def _issues(ex, task, observation, record):
+def _issues(ex, task, observation, record, group):
     trial = observation.trial
     if not task.use_meta_schedule:
         if observation.native or trial.trace != ("FixedTOPI",):
@@ -174,7 +180,16 @@ def _issues(ex, task, observation, record):
         yield "missing_native_record"
         return
     mod = ex.tasks[task.id].dispatched[0]
-    if not tvm.ir.structural_equal(record.workload.mod, mod) or _tir_digest(mod) != task.tir:
+    native = mod
+    if group is not None:
+        if trial.context != group.id:
+            yield "generator_context"
+        native = ex.tasks[group.tasks[0]].dispatched[0]
+    elif any(
+        inst[0] == "Annotate" and inst[2] == ["flex.generator"] for inst in record.instructions
+    ):
+        yield "generator_context"
+    if not tvm.ir.structural_equal(record.workload.mod, native) or _tir_digest(mod) != task.tir:
         yield "native_workload"
     if record.target is None or not tvm.ir.structural_equal(record.target, ex.target):
         yield "native_target"
@@ -219,6 +234,13 @@ def _resolve(ex, observations, database, baseline):
     _unique((o.id for o in observations), "observation ID")
     ex.study.validate(ex.assessment)
     tasks = {t.id: t for t in ex.study.tasks}
+    groups = {}
+    if ex.generation is not None:
+        from ..space.replay import checked_groups, expected_program
+
+        groups = checked_groups(ex)
+    elif any(t.space.startswith("flex.") for t in tasks.values()):
+        raise ValueError("missing generator description")
     rows, records = _read(database, observations)
     checks = review(ex.study, [replace(o.trial, replayed=True) for o in observations])
     issues = {}
@@ -229,18 +251,32 @@ def _resolve(ex, observations, database, baseline):
         record = rows.get(o.native)
         task = tasks.get(o.trial.task)
         problems = list(check.reasons)
+        group = groups.get(o.trial.task)
         if task is not None:
-            problems.extend(_issues(ex, task, o, record))
+            problems.extend(_issues(ex, task, o, record, group))
         if not problems and task.use_meta_schedule:
             try:
-                if not checked_binding(ex, task, record):
+                expected = None
+                if group is not None:
+                    expected, problem = expected_program(ex, group, task, record)
+                    if problem:
+                        problems.append(problem)
+                elif not checked_binding(ex, task, record):
                     problems.append("kernel_implementation")
-                else:
+                if not problems:
                     if o.native not in records:
                         records[o.native] = record.replay()
-                    programs[o.id] = _replay(ex, task, records[o.native])
-                    scheduled[o.id] = _tir_digest(programs[o.id])
-            except (tvm.error.TVMError, ValueError, IndexError):
+                    # The native workload is the shared context representative. The
+                    # compiler lowers the selected branch's own, possibly distinct TIR.
+                    scheduled_mod = _replay(ex, task, records[o.native])
+                    if expected is not None and not tvm.ir.structural_equal(
+                        scheduled_mod, expected
+                    ):
+                        problems.append("generator_replay")
+                    else:
+                        programs[o.id] = scheduled_mod
+                        scheduled[o.id] = _tir_digest(scheduled_mod)
+            except (tvm.error.TVMError, ValueError, TypeError, IndexError):
                 problems.append("trace_replay")
         if problems:
             issues[o.id] = tuple(sorted(set(problems)))
