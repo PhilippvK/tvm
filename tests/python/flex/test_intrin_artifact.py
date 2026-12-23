@@ -47,7 +47,7 @@ def test_c_source_and_hints():
     code = source_code(replace(k, options=Codegen(explicit_unroll=True)), "tile")
     assert "for (" not in code and "#pragma clang loop" not in code
     swapped = replace(k, abi=replace(k.abi, order=("acc", "b", "a")))
-    assert "void tile(void* acc_ptr, void* b_ptr, void* a_ptr)" in source_code(swapped, "tile")
+    assert "void tile(int32_t* acc, int8_t* b_ptr, int8_t* a_ptr)" in source_code(swapped, "tile")
     with pytest.raises(ValueError, match="symbol"):
         source_code(k, "evil);")
 

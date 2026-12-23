@@ -74,7 +74,7 @@ def _smlad_lines():
 
 
 def source_code(kernel, symbol, *, external=False):
-    """Emit one guarded definition. Match the void* ABI used by TVM C forward declarations."""
+    """Emit one guarded definition. Match the typed pointer ABI used by TVM C forward declarations."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
         raise ValueError(f"invalid C symbol {symbol!r}")
     errors = list(implementation_checks(kernel))
@@ -84,9 +84,9 @@ def source_code(kernel, symbol, *, external=False):
     value = abi.passing == "value"
     out = _CTYPES[abi.accumulator]
     args = {
-        "a": "void* a_ptr",
-        "b": "void* b_ptr",
-        "acc": f"{out} acc" if value else "void* acc_ptr",
+        "a": f"{_CTYPES[abi.lhs]}* a_ptr",
+        "b": f"{_CTYPES[abi.rhs]}* b_ptr",
+        "acc": f"{out} acc" if value else f"{out}* acc",
     }
     signature = ", ".join(args[name] for name in abi.order)
     guard = f"TVM_FLEX_DEFINED_{symbol}"
@@ -107,9 +107,7 @@ def source_code(kernel, symbol, *, external=False):
     ]
     for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
         t = _CTYPES[dtype]
-        lines.append(f"  const {t}* {name} = (const {t}*){name}_ptr;")
-    if not value:
-        lines.append(f"  {out}* acc = ({out}*)acc_ptr;")
+        lines.append(f"  const {t}* {name} = {name}_ptr;")
     if kernel.implementation.provider == "arm_smlad_v1":
         body = _smlad_lines()
     else:
