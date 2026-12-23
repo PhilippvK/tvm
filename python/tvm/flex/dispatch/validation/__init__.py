@@ -19,3 +19,4 @@
 
 from .protocol import Case, Check, Contract, Import, Protocol, Simulation, Tensor, check
 from .study import Study, create
+from .session import Session

@@ -47,6 +47,13 @@ def _host_config(base):
         or any(state.options.get(k) for k in ("mcpu", "mtriple", "march", "mattr", "mabi"))
     ):
         raise ValueError("CRT verification requires the portable C AOT host shim")
+    elif bool(base.runtime.attrs.get("system-lib", False)) and (
+        str(base.executor.attrs.get("interface-api", "packed")) == "c"
+        or bool(base.executor.attrs.get("unpacked-api", False))
+    ):
+        raise ValueError(
+            "the CRT system-lib registry requires packed operators and a packed interface"
+        )
     return {
         "gcc": subprocess.check_output(["gcc", "-dumpfullversion"], text=True).strip(),
         "machine": subprocess.check_output(["gcc", "-dumpmachine"], text=True).strip(),
@@ -130,6 +137,27 @@ class Study:
     cases: Mapping[str, Case]
     inputs: Mapping[str, np.ndarray]
     outputs: Tuple[np.ndarray, ...]
+
+    def validate(self):
+        """Detect changed bindings or mutable ndarray metadata before a submission."""
+        c = self.contract
+        if (
+            self.planner.plan.manifest.snapshot.protocol != c.key
+            or self.planner.plan.manifest.snapshot != self.base.study.snapshot
+            or str(self.base.target) != c.target
+            or _host_config(self.base) != c.host
+            or {k: Tensor.capture(x) for k, x in self.inputs.items()} != c.inputs
+            or tuple(map(Tensor.capture, self.outputs)) != c.outputs
+        ):
+            raise ValueError("changed validation contract or model inputs")
+        if set(self.cases) != set(self.planner.extraction.search_tasks):
+            raise ValueError("invalid task cases")
+        for original, bound in zip(self.base.links, self.planner.extraction.links, strict=True):
+            if (
+                bound.task in self.cases
+                and self.cases[bound.task].signature != c.cases[original.task]
+            ):
+                raise ValueError("validation case no longer matches the contract")
 
     def model(self, mode="kernel", **options):
         """Use a separate cost-model scope even for identical TIR on another protocol."""
