@@ -106,3 +106,31 @@ int main(void) {
         check=True,
     )
     subprocess.run([str(program)], check=True)
+
+
+@pytest.mark.parametrize(
+    "entry,n,k",
+    [("f32_dot4", 1, 1), ("i8_multi4", 2, 1), ("i8_multi4", 3, 5), ("i8_multi4", 4, 32)],
+)
+def test_generated_sizes(tmp_path, entry, n, k):
+    import json
+    from dataclasses import replace
+    from tvm.flex.intrin import builtin_catalog, Catalog, Codegen
+    from tvm.flex.target import load_profile
+
+    base = builtin_catalog().get(entry)
+    tile = replace(base.instruction, op=replace(base.instruction.op, n=n, k=k))
+    options = Codegen(vectorize=4, unroll=2, interleave=2) if k == 32 else Codegen()
+    kernel = replace(base, instruction=tile, options=options)
+    path = tmp_path / "local.json"
+    path.write_text(
+        json.dumps(
+            {
+                **load_profile("host_scalar").to_dict(),
+                "version": 2,
+                "catalog": Catalog((kernel,)).to_dict(),
+            }
+        )
+    )
+    target = f"llvm -device=flex_cpu -profile={path} -intrinsics={kernel.family}"
+    assert harness.check_tile(target, entry).shape == (n,)

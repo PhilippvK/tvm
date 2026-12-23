@@ -17,12 +17,13 @@
 
 """On-demand materialization shared by TIR schedules and Relay's TE schedules."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import threading
 
 from tvm import ir, tir
-from tvm.script import tir as T
+from tvm.script.ir_builder import IRBuilder, tir as T
 
 from .artifact import Artifact, artifact
 from .schema import Kernel
@@ -64,44 +65,27 @@ def update(binding, a, b, acc):
 
 
 def _description(op):
-    n, k = op.n, op.k
-    lhs, rhs, out = op.lhs, op.rhs, op.accumulator
-
-    # A scalar reduction has no spatial iterator. A unit spatial axis
-    # would be dropped when TVM blockizes the consuming loop.
-    if n == 1:
-
-        @T.prim_func
-        def dot(
-            a: T.Buffer((k,), lhs, offset_factor=1),
-            b: T.Buffer((1, k), rhs, offset_factor=1),
-            c: T.Buffer((1,), out, offset_factor=1),
-        ):
+    """Emit the actual varying block axes. TVM blockization drops unit bindings."""
+    n, k, out = op.n, op.k, op.accumulator
+    with IRBuilder() as builder:
+        with T.prim_func():
+            T.func_name("desc")
+            a = T.arg("a", T.Buffer((k,), op.lhs, offset_factor=1))
+            b = T.arg("b", T.Buffer((n, k), op.rhs, offset_factor=1))
+            c = T.arg("c", T.Buffer((n,), out, offset_factor=1))
             with T.block("root"):
-                T.reads(c[0], a[0:k], b[0, 0:k])
-                T.writes(c[0])
-                for r in range(k):
+                T.reads(c[0:n], a[0:k], b[0:n, 0:k])
+                T.writes(c[0:n])
+                rows = T.serial(n) if n > 1 else nullcontext(0)
+                with rows as j, T.serial(k) as r:
                     with T.block("update"):
-                        vr = T.axis.reduce(k, r)
-                        c[0] = c[0] + T.cast(a[vr], out) * T.cast(b[0, vr], out)
-
-        return dot
-
-    @T.prim_func
-    def desc(
-        a: T.Buffer((k,), lhs, offset_factor=1),
-        b: T.Buffer((n, k), rhs, offset_factor=1),
-        c: T.Buffer((n,), out, offset_factor=1),
-    ):
-        with T.block("root"):
-            T.reads(c[0:n], a[0:k], b[0:n, 0:k])
-            T.writes(c[0:n])
-            for j, r in T.grid(n, k):
-                with T.block("update"):
-                    vj, vr = T.axis.remap("SR", [j, r])
-                    c[vj] = c[vj] + T.cast(a[vr], out) * T.cast(b[vj, vr], out)
-
-    return desc
+                        vj = T.axis.spatial(n, j) if n > 1 else 0
+                        vr = T.axis.reduce(k, r) if k > 1 else 0
+                        T.reads(c[vj], a[vr], b[vj, vr])
+                        T.writes(c[vj])
+                        value = c[vj] + a[vr].astype(out) * b[vj, vr].astype(out)
+                        T.buffer_store(c, value, [vj])
+    return builder.get()
 
 
 @lru_cache(maxsize=64)
