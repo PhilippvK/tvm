@@ -41,7 +41,9 @@ def _root(argv):
     parser.add_argument("--version", action="version", version=tvm.__version__)
     parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity")
     parser.add_argument(
-        "command", nargs="?", choices=("compile", "tune", "run", "micro", "db", "workload")
+        "command",
+        nargs="?",
+        choices=("compile", "tune", "run", "micro", "db", "workload", "intrin"),
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     root = parser.parse_args(remaining)
@@ -100,6 +102,10 @@ def _main(argv):
     root = _root(argv)
     if not root.command:
         return 1
+    if root.command == "intrin":
+        from . import intrin
+
+        return intrin.main(root)
     if root.command == "workload":
         from . import workload
 

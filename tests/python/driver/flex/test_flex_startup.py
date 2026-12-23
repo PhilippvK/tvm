@@ -30,6 +30,7 @@ def test_help_avoids_tensor_intrinsic_registration():
         assert 'tvm.driver.tvmc' not in sys.modules
         from tvm.driver.flex.main import main
         for args in (["--version"], ["--help"], ["micro", "--help"],
+                     ["intrin", "query", "--help"], ["intrin", "load", "--help"],
                      ["compile", "--help"], ["tune", "--help"], ["run", "--help"]):
             assert main(args) == 0
             assert 'tvm.tir.tensor_intrin' not in sys.modules, args

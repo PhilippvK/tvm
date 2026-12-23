@@ -42,6 +42,12 @@ def _parser():
         allow_abbrev=False,
     )
     show.add_argument("model", type=Path, help="model path. Unbound Relay arguments remain inputs")
+    add_model_options(show)
+    return parser, show
+
+
+def add_model_options(show):
+    """Share frontend flags with metadata-only intrinsic inspection."""
     show.add_argument("--model-format", choices=_FORMATS, help="infer from the filename by default")
     show.add_argument(
         "--input-shapes",
@@ -55,7 +61,6 @@ def _parser():
         help="enable TFLite integer import and Q31 rounding",
     )
     show.add_argument("--json", action="store_true", help="write canonical versioned JSON")
-    return parser, show
 
 
 def _defaults(root, show):
