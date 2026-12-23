@@ -72,6 +72,12 @@ class Report(_Document):
     selection: Selection
     version: int = VERSION
 
+    @property
+    def external(self):
+        """Return the prior evidence independently from the current attempt ledger."""
+        paid = {a.id for a in self.ledger.attempts}
+        return tuple(o for o in self.selection.observations if o.id not in paid)
+
     def render(self):
         p = self.progress
         wall = "?" if p.wall_us is None else f"{p.wall_us:g}"

@@ -22,6 +22,7 @@ from functools import cached_property
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import MappingProxyType
 from typing import Optional, Tuple
 
 from ..._schema import _Node
@@ -168,8 +169,15 @@ def _identity(plan, candidate, number):
     return "attempt." + _digest("budget.attempt", (plan.study_digest, candidate, number))
 
 
+@dataclass(frozen=True)
 class Accounting:
     """Single-writer transitions. Validate the entire prefix before using saved state."""
+
+    plan: Plan
+
+    @cached_property
+    def _index(self):
+        return MappingProxyType({c.id: c for c in self.plan.candidates})
 
     def start(self):
         return Ledger(self.plan.id)

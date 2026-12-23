@@ -20,3 +20,4 @@
 from .ledger import Attempt, Ledger, Plan, Proposal
 from .planner import Planner, create
 from .report import Coverage, Progress, Report
+from .replay import replay

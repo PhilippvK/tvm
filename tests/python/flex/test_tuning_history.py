@@ -59,3 +59,50 @@ def test_compatible_looking_wrong_branch_and_incorrect_success_do_not_win(tmp_pa
     assert report.selection.assignments["call0"].record == valid.id
     assert report.selection.result.estimate.total_us == pytest.approx(6)
     assert "correctness" in report.render() and "generator_branch" in report.render()
+
+
+def test_strict_resume_and_replay_work_from_json_without_generating_candidates(
+    tmp_path, monkeypatch
+):
+    from tvm.flex.dispatch import space
+    from compiler_fixtures import extract
+
+    spec = create(target=SCALAR, budget=2)
+    db = ms.database.JSONDatabase(work_dir=str(tmp_path))
+    first = submit_fake(spec, spec.start(), db)
+    partial = spec.report(spec.submit(first), database=db)
+    report = tuning.Report.from_json(partial.to_json())
+    restarted = create(target=SCALAR, budget=2)
+    assert restarted.resume(report, database=tmp_path) == partial.ledger
+    with pytest.raises(ValueError, match="stale"):
+        create(target=SCALAR, budget=3).resume(report, database=tmp_path)
+    corrupt = replace(report, progress=replace(report.progress, submitted=0))
+    with pytest.raises(ValueError, match="accounting"):
+        spec.resume(corrupt, database=tmp_path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("compile-only replay generated a search space")
+
+    monkeypatch.setattr(space, "create", unexpected)
+    files = {p: p.read_bytes() for p in tmp_path.glob("*.json")}
+    base = extract(one_dense(), target=SCALAR)
+    factory = tuning.replay(base, report, database=tmp_path)
+    expected = factory.flex_manifest
+    assert (
+        tuning.replay(base, report, database=tmp_path, expected_manifest=expected).flex_manifest
+        == expected
+    )
+    wrong = replace(expected, invocations=[replace(expected.invocations[0], symbol="foreign")])
+    with pytest.raises(ValueError, match="executor manifest"):
+        tuning.replay(base, report, database=tmp_path, expected_manifest=wrong)
+    with pytest.raises(ValueError, match="accounting"):
+        tuning.replay(base, corrupt, database=tmp_path)
+    assert files == {p: p.read_bytes() for p in tmp_path.glob("*.json")}
+
+
+def test_incomplete_report_is_not_a_replay_plan():
+    from compiler_fixtures import extract
+
+    spec = create(budget=0)
+    with pytest.raises(ValueError, match="incomplete"):
+        tuning.replay(extract(one_dense()), spec.report())

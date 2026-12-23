@@ -19,7 +19,6 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import cached_property
 from itertools import zip_longest
 import math
 from types import MappingProxyType
@@ -93,7 +92,7 @@ def create(base, *, budget, seed, config=space.Config(), baseline="both"):
     plan = Plan(
         _digest("budget.study", ex.study), spaces.manifest, budget, baseline, queue, summaries
     )
-    return Planner(spaces, plan, MappingProxyType({c.id: candidates[c.id] for c in queue}))
+    return Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
 
 
 @dataclass(frozen=True)
@@ -101,16 +100,20 @@ class Planner(Accounting):
     """Executable schedules remain process-local. Only data crosses the restart boundary."""
 
     spaces: space.Spaces
-    plan: Plan
     candidates: Mapping[str, space.Candidate]
 
     @property
     def extraction(self):
         return self.spaces.extraction
 
-    @cached_property
-    def _index(self):
-        return MappingProxyType({c.id: c for c in self.plan.candidates})
+    def resume(self, report, *, database=None):
+        """Verify saved accounting, assignments and pending work against this study."""
+        if self.plan != report.plan:
+            raise ValueError("stale plan or allocation policy")
+        current = self.report(report.ledger, database=database, observations=report.external)
+        if current != report:
+            raise ValueError("stale accounting or native history")
+        return report.ledger
 
     def observe(self, ledger, database, *, run_secs, correct, launch_ok, timestamp=None):
         """Write one explicit observation to the caller's native database.
