@@ -106,3 +106,25 @@ def test_incomplete_report_is_not_a_replay_plan():
     spec = create(budget=0)
     with pytest.raises(ValueError, match="incomplete"):
         tuning.replay(extract(one_dense()), spec.report())
+
+
+def test_resume_allows_only_forward_progress_on_the_active_attempt():
+    spec = create(target=SCALAR, budget=2)
+    db = ms.database.MemoryDatabase()
+    first = spec.submit(spec.start())
+    working = spec.built(first, compile_us=5)
+    checkpoint = spec.report(working)
+    observed = spec.observe(
+        working, db, run_secs=[0.0001], correct=True, launch_ok=True, timestamp=1.0
+    )
+    done = spec.complete(working, observed, database=db, run_us=6)
+    next_one = spec.submit(done)
+    assert spec.resume(spec.report(first), updated=working) == working
+    assert spec.resume(checkpoint, database=db, updated=next_one) == next_one
+    for stale in (spec.start(), first, spec.built(first, compile_us=7)):
+        with pytest.raises(ValueError, match="replace|drop"):
+            spec.resume(checkpoint, updated=stale)
+    with pytest.raises(ValueError, match="replace|drop"):
+        spec.resume(spec.report(done, database=db), database=db, updated=working)
+    with pytest.raises(ValueError, match="history|database|evidence"):
+        spec.resume(checkpoint, updated=done)

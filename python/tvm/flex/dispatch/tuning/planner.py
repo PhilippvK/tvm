@@ -106,14 +106,33 @@ class Planner(Accounting):
     def extraction(self):
         return self.spaces.extraction
 
-    def resume(self, report, *, database=None):
+    def resume(self, report, *, database=None, updated=None):
         """Verify saved accounting, assignments and pending work against this study."""
         if self.plan != report.plan:
             raise ValueError("stale plan or allocation policy")
         current = self.report(report.ledger, database=database, observations=report.external)
         if current != report:
             raise ValueError("stale accounting or native history")
-        return report.ledger
+        previous = report.ledger
+        if updated is None or updated == previous:
+            return previous
+        self.validate(updated)
+        # A serial ledger has at most one unfinished attempt at the end.
+        # Its identity and, once known, build cost cannot change on restart.
+        active = previous.active
+        fixed = previous.attempts[:-1] if active else previous.attempts
+        if updated.attempts[: len(fixed)] != fixed or len(updated.attempts) < len(
+            previous.attempts
+        ):
+            raise ValueError("ledger would replace or drop existing submissions")
+        if active:
+            following = updated.attempts[len(fixed)]
+            if following.id != active.id or (
+                active.built and (not following.built or following.compile_us != active.compile_us)
+            ):
+                raise ValueError("ledger would replace an active submission")
+        self.report(updated, database=database, observations=report.external)
+        return updated
 
     def observe(self, ledger, database, *, run_secs, correct, launch_ok, timestamp=None):
         """Write one explicit observation to the caller's native database.
