@@ -22,12 +22,14 @@ from typing import Mapping, Optional, Tuple
 
 import tvm
 from tvm import meta_schedule as ms, tir
+from tvm.meta_schedule.database.records import Record, read_records
 
 from ..model import VERSION, Trial, _Document, _digest, _unique
 from ..records import review
 from ..result import Result
 from ..selection import select as _select
 from .extraction import _tir_digest
+from .kernel import checked_binding
 
 
 @dataclass(frozen=True)
@@ -54,8 +56,21 @@ class Selection(_Document):
     version: int = VERSION
 
 
+def _trace_value(value):
+    # The fork exports T.bool instruction flags as 0/1 through the Python FFI
+    # and as true/false in the native JSON writer.
+    if isinstance(value, list):
+        return [_trace_value(x) for x in value]
+    return int(value) if isinstance(value, bool) else value
+
+
 def _reference(record):
-    return _digest("native", (_tir_digest(record.workload.mod), record.as_json()))
+    payload = record.payload if isinstance(record, Record) else record.as_json()
+    trace, samples, *contract = payload
+    samples = None if samples is None else [float(x) for x in samples]
+    return _digest(
+        "native", (_tir_digest(record.workload.mod), _trace_value(trace), samples, contract)
+    )
 
 
 def _labels(record):
@@ -120,14 +135,26 @@ def observe(
 
 def _read(database, observations):
     needed = {o.native for o in observations if o.native is not None}
-    records = {}
-    if database is not None and needed:
+    rows, records = {}, {}
+    if database is None or not needed:
+        return rows, records
+    if isinstance(database, ms.database.Database):
         # The default native query would truncate to top-1 before target filtering.
         for record in database.get_all_tuning_records():
             ref = _reference(record)
             if ref in needed:
+                rows[ref] = Record(record.workload, record.as_json(), ref)
                 records[ref] = record
-    return records
+    else:
+        if "://" in str(database):
+            raise ValueError("expected a local database path")
+        # Opening JSONDatabase eagerly runs every schedule in the file. Read
+        # data first and resolve only the specific tile needed by a matched row.
+        for row in read_records(database):
+            ref = _reference(row)
+            if ref in needed:
+                rows[ref] = row
+    return rows, records
 
 
 def _issues(ex, task, observation, record):
@@ -145,13 +172,11 @@ def _issues(ex, task, observation, record):
     if record.target is None or not tvm.ir.structural_equal(record.target, ex.target):
         yield "native_target"
     expected = ms.arg_info.ArgInfo.from_prim_func(mod["main"])
-    if record.args_info is None or [i.as_json() for i in record.args_info] != [
-        i.as_json() for i in expected
-    ]:
+    if record.payload[3] != [i.as_json() for i in expected]:
         yield "native_arguments"
-    if trial.trace != _labels(record):
+    if trial.trace != tuple(inst[0] for inst in record.instructions):
         yield "native_trace"
-    if trial.unit != "s" or trial.samples != _samples(record):
+    if trial.unit != "s" or trial.samples != tuple(record.run_secs):
         yield "native_samples"
     if any(label in ("Parallel", "Bind") for label in trial.trace):
         yield "nonserial_trace"
@@ -177,20 +202,25 @@ def _resolve(ex, observations, database, baseline):
     _unique((o.id for o in observations), "observation ID")
     ex.study.validate(ex.assessment)
     tasks = {t.id: t for t in ex.study.tasks}
-    records = _read(database, observations)
+    rows, records = _read(database, observations)
     checks = review(ex.study, [replace(o.trial, replayed=True) for o in observations])
     issues = {}
     scheduled = {}
     trials = []
     for o, check in zip(observations, checks):
-        record = records.get(o.native)
+        record = rows.get(o.native)
         task = tasks.get(o.trial.task)
         problems = list(check.reasons)
         if task is not None:
             problems.extend(_issues(ex, task, o, record))
         if not problems and task.use_meta_schedule:
             try:
-                scheduled[o.id] = _tir_digest(_replay(ex, task, record))
+                if not checked_binding(ex, task, record):
+                    problems.append("kernel_implementation")
+                else:
+                    if o.native not in records:
+                        records[o.native] = record.replay()
+                    scheduled[o.id] = _tir_digest(_replay(ex, task, records[o.native]))
             except (tvm.error.TVMError, ValueError, IndexError):
                 problems.append("trace_replay")
         if problems:
@@ -201,7 +231,11 @@ def _resolve(ex, observations, database, baseline):
 
 
 def select(extraction, observations, *, database=None, baseline="both"):
-    """Audit the original records before ranking their complete, legal alternatives."""
+    """Audit the original records before ranking their complete, legal alternatives.
+
+    Pass an existing native Database or the local directory of a JSON database.
+    Prefer the directory on restart so unrelated traces do not require registration.
+    """
     return _resolve(extraction, observations, database, baseline)[0]
 
 

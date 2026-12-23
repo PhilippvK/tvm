@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Mandatory serial lowering for one declared tile. No search decisions are sampled."""
+
+from tvm import tir
+
+from ...intrin.tensorize import register
+
+
+def kernel_trace(extraction, task_id):
+    """Emit the fixed tile and update sequence for a declared tensorized contraction."""
+    task = next((x for x in extraction.study.tasks if x.id == task_id), None)
+    if task is None or task.kernel is None or task.schedule != "tensorize":
+        raise ValueError(f"{task_id} is not a tensorizable kernel task")
+    binding = register(extraction.assessment.resolution, task.kernel.id)
+    op = binding.kernel.instruction.op
+    mod = extraction.tasks[task_id].dispatched[0]
+    sch = tir.Schedule(mod, seed=1, debug_mask="all")
+    block = sch.get_block("flex_packed_dense")
+    row, col, red = sch.get_loops(block)
+    outer, inner = sch.split(red, factors=[None, op.k])
+    if op.n > 1:
+        cols, lanes = sch.split(col, factors=[None, op.n])
+        sch.reorder(row, cols, outer, lanes, inner)
+        tile = lanes
+    else:
+        tile = inner
+    sch.decompose_reduction(block, outer)
+    sch.tensorize(tile, binding.name, preserve_unit_iters=False)
+    sch.enter_postproc()
+    return sch.trace
+
+
+def checked_binding(ex, task, record):
+    """Resolve the actual implementation in this process only after history filtering."""
+    if task.kernel is None:
+        return not record.intrinsics
+    binding = register(ex.assessment.resolution, task.kernel.id)
+    return record.intrinsics == [binding.name] and task.kernel.digest == binding.kernel.digest
