@@ -35,3 +35,4 @@ from .model import (
     Trial,
     Variant,
 )
+from .records import Review, review
