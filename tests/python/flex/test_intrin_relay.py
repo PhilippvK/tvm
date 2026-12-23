@@ -199,3 +199,20 @@ def test_centered_quantized(tmp_path, backend, dtype, zero, pointwise):
     (got,) = execute(tmp_path, target, mod, {}, {"x": a}, zero != 127)
     ref = (a.astype("int32") - 128) @ (b.astype("int32") - zero).T
     np.testing.assert_array_equal(got, ref)
+
+
+def test_constant_contraction_is_left_to_the_host_evaluator(tmp_path):
+    from tvm.flex.target import assess
+    from tvm.flex.workload import describe
+
+    a = np.arange(16, dtype="int8").reshape(2, 8)
+    b = np.arange(32, dtype="int8").reshape(4, 8)
+    x = relay.const(a) + relay.const(1, "int8")
+    expr = relay.nn.dense(x, relay.const(b), out_dtype="int32")
+    mod = tvm.IRModule.from_expr(expr)
+    target = "llvm " + HOST
+    layer = assess(target, describe(mod)).layers[-1]
+    assert layer.selected is None
+    assert "constant" in {r.code for c in layer.candidates for r in c.reasons}
+    (result,) = execute(tmp_path, target, mod, {}, {}, False)
+    np.testing.assert_array_equal(result, (a.astype("int32") + 1) @ b.T)

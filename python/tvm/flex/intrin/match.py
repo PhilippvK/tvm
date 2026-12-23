@@ -168,6 +168,8 @@ def _match(entry, resolution, work, occurrence, layer):
     reason = _geometry(work)
     if reason is not None:
         reasons.append(reason)
+    elif layer.constant_only:
+        reasons.append(Rejection("constant", "leave constant expressions to the host evaluator"))
     for text in layer.scalar_errors:
         reasons.append(Rejection("scalar", text))
     for text in layer.rewrite_blockers:

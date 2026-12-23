@@ -79,6 +79,7 @@ class Layer(_Node):
     eligible_families: Tuple[str, ...]
     candidates: Tuple[Candidate, ...] = ()
     selected: Optional[str] = None
+    constant_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ def _data_types(work):
     return {t.dtype for t in (*inputs, *work.outputs) if t.dtype != "bool"}
 
 
-def _layer(resolution, occurrence, work):
+def _layer(resolution, occurrence, work, constant_only):
     profile = resolution.profile
     errors, blockers = [], []
     spaces = ()
@@ -136,7 +137,15 @@ def _layer(resolution, occurrence, work):
         elif not acc.fits:
             blockers.append(f"possible {acc.dtype} accumulator overflow")
     # Requested families alone never establish an implementation match.
-    layer = Layer(occurrence.id, occurrence.workload_id, tuple(errors), tuple(blockers), spaces, ())
+    layer = Layer(
+        occurrence.id,
+        occurrence.workload_id,
+        tuple(errors),
+        tuple(blockers),
+        spaces,
+        (),
+        constant_only=constant_only,
+    )
     return select(resolution, work, occurrence, layer) if resolution.requested else layer
 
 
@@ -147,10 +156,15 @@ def assess(target, report, *, runtime=None):
     single contiguous constant. It proves neither placement nor total fit.
     """
     resolution = resolve(target, runtime=runtime)
-    layers = tuple(
-        _layer(resolution, c, report.workloads[c.workload_id]) for c in report.occurrences
-    )
-    return Assessment(resolution, report, layers)
+    # FoldConstant uses an ordinary host evaluator. Do not introduce a
+    # device-only operator inside a subgraph independent of runtime inputs.
+    dynamic = {arg.id for arg in report.inputs}
+    layers = []
+    for c in report.occurrences:
+        if any(edge.source in dynamic for edge in c.arguments):
+            dynamic.add(c.id)
+        layers.append(_layer(resolution, c, report.workloads[c.workload_id], c.id not in dynamic))
+    return Assessment(resolution, report, tuple(layers))
 
 
 def _checked_graph(mod, params, target, runtime, pass_config):
