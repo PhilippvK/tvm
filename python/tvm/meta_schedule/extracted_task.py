@@ -41,9 +41,12 @@ class ExtractedTask(Object):
         A list of low-level IRs that the high-level IR could potentially dispatch to
     weight : int
         The weight of the task
+    group : str
+        Optional grouping label for this task.
     """
 
     task_name: str
+    group: str
     mod: IRModule
     dispatched: List[IRModule]
     weight: int
@@ -55,10 +58,13 @@ class ExtractedTask(Object):
         target: Target,
         dispatched: List[IRModule],
         weight: int,
+        *,
+        group: str = "",
     ) -> None:
         self.__init_handle_by_constructor__(
             _ffi_api.ExtractedTask,  # type: ignore # pylint: disable=no-member
             task_name,
+            group,
             mod,
             target,
             dispatched,

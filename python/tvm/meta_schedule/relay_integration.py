@@ -116,6 +116,16 @@ def _normalize_params(
     return mod, target, relay_params, pass_config, executor, runtime
 
 
+def _extract_flex_primitives(functions, target, pass_config):
+    """Convert fixed FLEX boundaries before compatibility grouping or simple-task filtering."""
+    from tvm import autotvm
+
+    lower = get_global_func("relay.backend.FlexExtractPrimitives")
+    with target, _autotvm_silencer(), autotvm.utils.EmptyContext():
+        with transform.PassContext(opt_level=0, config=dict(pass_config)):
+            return list(lower(functions, target))
+
+
 def extract_tasks(
     mod: IRModule,
     target: Union[Target, str],

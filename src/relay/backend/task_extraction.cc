@@ -208,6 +208,25 @@ Array<meta_schedule::ExtractedTask> ExtractTask(IRModule mod, Target target,
 
 TVM_REGISTER_GLOBAL("relay.backend.MetaScheduleExtractTask").set_body_typed(ExtractTask);
 
+// FLEX supplies typed primitive boundaries. Preserve one result per input component:
+// a TIR-only cache here would erase the caller's source and implementation mapping.
+Array<meta_schedule::ExtractedTask> ExtractFlexPrimitives(Array<Function> functions,
+                                                          Target target) {
+  ICHECK_EQ(target->GetAttr<String>("device").value_or(""), "flex_cpu");
+  Array<meta_schedule::ExtractedTask> results;
+  for (const Function& func : functions) {
+    ICHECK(func->HasNonzeroAttr(attr::kPrimitive));
+    auto [f, name] = tec::LowerToPrimFunc(func, target, NameSupply());
+    ICHECK(f.defined()) << "Cannot lower FLEX primitive " << name;
+    IRModule relay_mod({{GlobalVar(name), func}});
+    results.push_back(meta_schedule::ExtractedTask(name, "", relay_mod, target,
+                                                   {PrimFuncToIRModule(f.value())}, 1));
+  }
+  return results;
+}
+
+TVM_REGISTER_GLOBAL("relay.backend.FlexExtractPrimitives").set_body_typed(ExtractFlexPrimitives);
+
 }  // namespace backend
 }  // namespace relay
 }  // namespace tvm
