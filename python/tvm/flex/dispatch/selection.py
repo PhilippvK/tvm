@@ -28,7 +28,10 @@ from .result import Assignment, Counts, Decision, Estimate, Result, Row, StepCos
 
 
 def _number(value):
-    return float(value) if value is not None else None
+    try:
+        return float(value) if value is not None else None
+    except OverflowError as error:
+        raise ValueError("aggregate cost exceeds finite microsecond range") from error
 
 
 def _charges(charges):
@@ -44,12 +47,21 @@ def _charges(charges):
     return known, missing
 
 
-def _step(task, step, reviews):
-    best = min((r for r in reviews if not r.reasons), key=lambda r: (r.cost, r.id), default=None)
+def _step(task, step, reviews, *, identity):
+    # A trace may be valid for a search alternative and still violate a control.
+    valid = [r for r in reviews if not r.reasons]
+    excluded = tuple(r.id for r in valid if identity and r.trial.trace != ("EnterPostproc",))
+    if excluded:
+        valid = [r for r in valid if r.trial.trace == ("EnterPostproc",)]
+    best = min(valid, key=lambda r: (r.cost, r.id), default=None)
     issues = []
     cost = None
     if best is None:
-        issues = sorted({reason for r in reviews for reason in r.reasons}) or ["missing_record"]
+        issues = [reason for r in reviews for reason in r.reasons]
+        if excluded:
+            issues.append("nontrivial_trace")
+        if not issues:
+            issues.append("missing_record")
     elif not task.launch_included and task.launch_us is None:
         issues = ["launch_cost"]
     else:
@@ -65,6 +77,7 @@ def _step(task, step, reviews):
         sum(r.failures for r in reviews),
         len(reviews),
         sum(bool(r.reasons) for r in reviews),
+        excluded,
     )
     return detail, cost, issues
 
@@ -73,7 +86,9 @@ def _row(variant, tasks, by_task, blocked, controls):
     cost, missing = _charges(variant.charges)
     details = []
     for step in variant.steps:
-        detail, amount, issues = _step(tasks[step.task], step, by_task[step.task])
+        detail, amount, issues = _step(
+            tasks[step.task], step, by_task[step.task], identity=variant.control == "trivial"
+        )
         details.append(detail)
         missing.extend(issues)
         if amount is not None:
@@ -140,7 +155,8 @@ def _estimate(study, winners, costs):
             unresolved.append(region.id)
         else:
             total += costs[name] * region.executions
-    return Estimate(None if unresolved else float(total), float(total), tuple(unresolved))
+    known = _number(total)
+    return Estimate(None if unresolved else known, known, tuple(unresolved))
 
 
 def _assignments(study, decisions, calls, layers, tasks):

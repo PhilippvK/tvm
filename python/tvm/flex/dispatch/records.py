@@ -19,6 +19,7 @@
 
 from dataclasses import dataclass, fields
 from fractions import Fraction
+from math import isfinite
 from typing import Optional, Tuple
 
 from .._schema import _Node
@@ -35,7 +36,11 @@ def _samples(trial):
     for value in trial.samples:
         if value is not None and value > 0:
             us = Fraction(str(value)) * unit
-            if us != _FAILED_US:
+            try:
+                displayed = float(us)
+            except OverflowError:
+                continue
+            if us != _FAILED_US and isfinite(displayed) and displayed > 0:
                 yield us
 
 

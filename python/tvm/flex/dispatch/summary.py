@@ -68,6 +68,8 @@ def format_summary(result):
                 task = tasks[step.task]
                 layout = task.layout
                 suffix = f" | {','.join(mapping.calls)} workers={task.execution.threads}"
+                if step.nontrivial_traces:
+                    suffix += f" excluded nontrivial_trace={','.join(step.nontrivial_traces)}"
                 if layout:
                     suffix += f" {layout.data}/{layout.kernel}/{layout.output} {layout.encoding}"
                 if task.kernel:

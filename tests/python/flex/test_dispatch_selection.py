@@ -327,3 +327,55 @@ def test_assignment_preserves_content_separately_from_timing_reuse(same_weight):
     missing = other.assignments["call2"]
     assert missing.task is missing.variant is missing.record is None
     assert other.tasks_for("call2", allow_fallback=True)[0].id == "default.dynamic"
+
+
+def test_trivial_control_cannot_take_a_search_trace():
+    a, study, trials = dense_case()
+    t = find(trials, "trial.trivial")
+    fast = replace(t, id="tiled", trace=("Split(4)", "EnterPostproc"), samples=(0.1,))
+    result = d.select(a, study, trials + (fast,))
+    assert result.controls["trivial"].total_us == 27 and result.estimate.total_us == 13
+    assert find(result.regions[0].candidates, "A.trivial").steps[0].nontrivial_traces == ("tiled",)
+    assert "excluded nontrivial_trace=tiled" in d.format_summary(result)
+    partial = d.select(a, study, [fast])
+    assert partial.estimate.total_us is None
+    assert "nontrivial_trace" in find(partial.regions[0].candidates, "A.trivial").reasons
+
+
+def test_ambient_database_with_history_is_neither_queried_nor_written(monkeypatch):
+    import tvm
+    from tvm import te
+
+    a, study, trials = dense_case()
+    x = te.placeholder((4,), name="x")
+    y = te.compute((4,), lambda i: x[i] + 1, name="y")
+    mod = tvm.IRModule({"main": te.create_prim_func([x, y])})
+    sch = tvm.tir.Schedule(mod)
+    sch.enter_postproc()
+    with ms.database.MemoryDatabase() as db:
+        work = db.commit_workload(mod)
+        record = ms.database.TuningRecord(
+            sch.trace,
+            work,
+            [1e-10],
+            tvm.target.Target("llvm"),
+            ms.arg_info.ArgInfo.from_prim_func(mod["main"]),
+        )
+        db.commit_tuning_record(record)
+        original = record.as_json()
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Offline selection accessed native database")
+
+        with monkeypatch.context() as patch:
+            for name in (
+                "get_top_k",
+                "get_all_tuning_records",
+                "commit_workload",
+                "commit_tuning_record",
+                "query_tuning_record",
+            ):
+                patch.setattr(ms.database.Database, name, unexpected)
+            assert d.select(a, study, trials).estimate.total_us == 13
+        assert ms.database.Database.current().same_as(db) and len(db) == 1
+        assert db.get_all_tuning_records()[0].as_json() == original

@@ -36,6 +36,7 @@ class StepCost(_Node):
     failures: int
     trials: int
     failed_trials: int
+    nontrivial_traces: Tuple[str, ...]
 
 
 @dataclass(frozen=True)

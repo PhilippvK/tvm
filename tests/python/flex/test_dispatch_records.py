@@ -119,3 +119,37 @@ def test_features_are_never_timings():
     assert d.Trial.from_json(row.trial.to_json()).features == features
     with pytest.raises(ValueError, match="schema"):
         replace(features, schema="")
+
+
+def test_complete_repeats_must_stay_finite_and_positive_in_microseconds():
+    _, study, trials = dense_case()
+    for unit, sample in (("s", 1e308), ("ns", 5e-324)):
+        (row,) = d.review(study, [replace(trials[0], unit=unit, samples=(sample,))])
+        assert row.mean_us is None and row.failures == 1
+        assert "failed_samples" in row.reasons
+
+
+def test_catalog_edit_after_extraction_invalidates_prior_records(tmp_path):
+    from dispatch_fixtures import CPU, assessment, snapshot
+
+    a, study, trials = dense_case()
+    profile = a.resolution.profile
+    entry = profile.catalog.get("i8_multi4")
+    edited = replace(entry, priority=entry.priority + 1)
+    catalog = replace(
+        profile.catalog,
+        entries=tuple(edited if k.id == entry.id else k for k in profile.catalog.entries),
+    )
+    path = tmp_path / "edited.json"
+    path.write_text(replace(profile, catalog=catalog).to_json())
+    other = assessment(target=CPU.replace("host_scalar", str(path)))
+    assert other.report == a.report
+    assert other.resolution.profile.catalog.digest != study.snapshot.catalog
+    with pytest.raises(ValueError, match="stale"):
+        d.select(other, study, trials)
+    current = replace(study, snapshot=snapshot(other))
+    result = d.select(other, current, trials)
+    assert result.estimate.total_us is None
+    assert all("catalog" in r.reasons and "target" in r.reasons for r in result.trials)
+    assert "kernel_digest" in find(result.regions[0].candidates, "A.packed").reasons
+    assert d.select(a, study, trials).estimate.total_us == 13
