@@ -79,6 +79,11 @@ class DensePackAttrs(Attrs):
     """Attributes for nn.contrib_dense_pack"""
 
 
+@tvm._ffi.register_object("relay.attrs.FlexPackedDenseAttrs")
+class FlexPackedDenseAttrs(Attrs):
+    """Selected FLEX kernel for nn.flex_packed_dense."""
+
+
 @tvm._ffi.register_object("relay.attrs.BatchMatmulAttrs")
 class BatchMatmulAttrs(Attrs):
     """Attributes for nn.batch_matmul"""

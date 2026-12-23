@@ -15,9 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Dedicated scalar fallbacks for -device=flex_cpu on the C and LLVM target kinds."""
+"""Dedicated strategies for -device=flex_cpu on the C and LLVM target kinds."""
 
 from tvm import topi
+from tvm.target import override_native_generic_func
 from tvm.topi import flex_cpu
 
 from .. import op as _op
@@ -118,3 +119,37 @@ def conv2d_strategy(attrs, inputs, out_type, target):
 def layout_transform_strategy(attrs, inputs, out_type, target):
     """Only materialize transformations already requested by the graph."""
     return _single("layout_transform", generic.wrap_compute_layout_transform(topi.layout_transform))
+
+
+@override_native_generic_func("flex_packed_dense_strategy")
+def flex_packed_dense_strategy(attrs, inputs, out_type, target):
+    """The internal packed form requires its original FLEX target contract."""
+    raise ValueError("nn.flex_packed_dense requires -device=flex_cpu")
+
+
+@flex_packed_dense_strategy.register("flex_cpu")
+def packed_dense_strategy(attrs, inputs, out_type, target):
+    """Use only the kernel selected before Relay fusion."""
+    from tvm.flex.target import resolve
+    from tvm.topi.flex_cpu.tensorize import packed_dense, schedule_packed_dense
+
+    state = resolve(target, runtime=str(attrs.runtime_mode))
+    entry_id = str(attrs.kernel_id)
+    if state.profile.version != 2 or state.profile.catalog.get(entry_id).digest != str(
+        attrs.kernel_digest
+    ):
+        raise ValueError("selected FLEX kernel does not match the target catalog")
+
+    def compute(attrs, inputs, out_type):
+        return [packed_dense(*inputs, state, entry_id)]
+
+    def schedule(attrs, outs, target):
+        with target:
+            return schedule_packed_dense(outs, state)
+
+    strategy = _op.OpStrategy()
+    strategy.add_implementation(compute, schedule, name=f"packed_dense.{entry_id}.flex_cpu")
+    return strategy
+
+
+_op.register_strategy("nn.flex_packed_dense", flex_packed_dense_strategy)
