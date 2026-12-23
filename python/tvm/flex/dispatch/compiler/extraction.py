@@ -20,7 +20,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Mapping, Tuple
+from typing import TYPE_CHECKING, Mapping, Optional, Tuple
 
 import tvm
 from tvm import relay
@@ -29,7 +29,7 @@ from tvm.meta_schedule.relay_integration import _extract_flex_primitives
 from tvm.relay.backend import Executor, Runtime
 from tvm.tir.analysis import estimate_tir_flops
 
-from ..._schema import canonical_json
+from ..._schema import _Node, canonical_json
 from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
@@ -38,8 +38,12 @@ from .choices import groups_for
 from .source import SourceMap, prepare
 
 
+if TYPE_CHECKING:
+    from ..space.model import Manifest
+
+
 @dataclass(frozen=True)
-class Link:
+class Link(_Node):
     """Physical uses before task grouping. Distinct from the native tuning weight."""
 
     region: str
@@ -67,6 +71,7 @@ class Extraction:
     config: Mapping[str, object]
     _typed: tvm.IRModule
     _primitives: Mapping[Tuple[str, str], Primitive]
+    generation: Optional["Manifest"] = None
 
 
 def _tir_digest(mod):

@@ -1,0 +1,144 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Identify the contraction and validate the metadata that owns its tile."""
+
+from dataclasses import dataclass
+from typing import Optional
+
+import tvm
+from tvm import tir
+
+from ...intrin.match import target_checks
+from ...intrin.schema import Kernel
+from ..layouts import conv_geometry
+
+
+@dataclass(frozen=True)
+class Owner:
+    name: str
+    rows: int
+    row_axis: int
+    col_axis: int
+    kernel: Optional[Kernel]
+
+
+def annotations(kernel, runtime):
+    """Match the complete descriptor emitted by topi.flex_cpu.packed_dense."""
+    return {
+        "flex.kernel_id": kernel.id,
+        "flex.kernel_digest": kernel.digest,
+        "flex.instruction": kernel.instruction.digest,
+        "flex.family": kernel.family,
+        "flex.options": kernel.options.to_json(),
+        "flex.runtime": runtime,
+    }
+
+
+def check_kernel(block, kernel, state):
+    problems = list(target_checks(kernel, state))
+    if problems:
+        raise ValueError(f"{kernel.id} is unavailable: {problems[0].detail}")
+    expected = annotations(kernel, state.runtime.mode)
+    if any(str(block.annotations.get(k, "")) != v for k, v in expected.items()):
+        raise ValueError(f"{block.name_hint} metadata disagrees with the frozen kernel")
+    op = kernel.instruction.op
+    extents = tuple(int(iv.dom.extent) for iv in block.iter_vars)
+    if len(extents) != 3 or extents[1] % op.n or extents[2] % op.k:
+        raise ValueError(f"{kernel.id} requires complete reduction and column tiles")
+    m, n, k = extents
+    buffers = [r.buffer for r in (*block.reads, *block.writes)]
+    shapes = [(m, k), (n // op.n, k // op.k, op.n, op.k), (m, n)]
+    if [tuple(map(int, b.shape)) for b in buffers] != shapes or [b.dtype for b in buffers] != [
+        op.lhs,
+        op.rhs,
+        op.accumulator,
+    ]:
+        raise ValueError(f"{kernel.id} buffer shapes or storage types changed")
+    if any(
+        b.scope() != kernel.requirements.scope or b.data_alignment < kernel.requirements.alignment
+        for b in buffers
+    ):
+        raise ValueError(f"{kernel.id} buffer scope or alignment changed")
+
+
+def owner(ex, task):
+    """Select only supported live dense and ordinary pointwise contractions."""
+    work = ex.assessment.report.workloads[task.bindings[0].workload]
+    if work.op == "conv2d":
+        facts = conv_geometry(work)
+        if not facts.pointwise or facts.connectivity != "ordinary":
+            return None
+    elif work.op != "dense":
+        return None
+    mod = ex.tasks[task.id].dispatched[0]
+    state = ex.assessment.resolution
+    kernel = None
+    row, col = 0, 1
+    if task.kernel:
+        kernel = state.profile.catalog.get(task.kernel.id)
+        if kernel.digest != task.kernel.digest:
+            raise ValueError(f"{task.id} kernel digest changed")
+        name = "flex_packed_dense"
+    elif work.op == "dense":
+        name = "flex_dense"
+    else:
+        layout = task.layout.output if task.layout else work.attributes["out_layout"]
+        if layout not in ("NCHW", "NHWC"):
+            return None
+        row, col = layout.index("H"), layout.index("C")
+        name = "flex_pointwise_conv2d"
+    blocks = []
+
+    def visit(node):
+        if isinstance(node, tir.Block) and node.name_hint == name:
+            blocks.append(node)
+
+    tir.stmt_functor.post_order_visit(mod["main"].body, visit)
+    if len(blocks) != 1:
+        if kernel:
+            raise ValueError(f"expected exactly one {name} owner")
+        return None
+    block = blocks[0]
+    if kernel:
+        check_kernel(block, kernel, state)
+    return Owner(name, int(block.iter_vars[row].dom.extent), row, col, kernel)
+
+
+def rebind(sch, block, kernel):
+    """Override exactly the provider-specific fields. Keep instruction and ABI fixed."""
+    for key, value in (
+        ("flex.kernel_id", kernel.id),
+        ("flex.kernel_digest", kernel.digest),
+        ("flex.options", kernel.options.to_json()),
+    ):
+        sch.unannotate(block, key)
+        sch.annotate(block, key, value)
+
+
+def compatible_tir(lhs, rhs, a, b):
+    if a is None or b is None or a.kernel is None or b.kernel is None:
+        return tvm.ir.structural_equal(lhs, rhs)
+    if a.name != b.name:
+        return False
+    # Require the declared mapping in both directions. No masking of other attributes.
+    for original, expected, new in ((lhs, rhs, b), (rhs, lhs, a)):
+        sch = tir.Schedule(original, seed=1)
+        rebind(sch, sch.get_block(new.name), new.kernel)
+        if not tvm.ir.structural_equal(sch.mod, expected):
+            return False
+    return True
