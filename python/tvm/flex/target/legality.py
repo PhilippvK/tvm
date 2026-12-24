@@ -155,7 +155,10 @@ def assess(target, report, *, runtime=None):
     A matching memory size only establishes a necessary condition for a
     single contiguous constant. It proves neither placement nor total fit.
     """
-    resolution = resolve(target, runtime=runtime)
+    return _assess(resolve(target, runtime=runtime), report)
+
+
+def _assess(resolution, report):
     # FoldConstant uses an ordinary host evaluator. Do not introduce a
     # device-only operator inside a subgraph independent of runtime inputs.
     dynamic = {arg.id for arg in report.inputs}

@@ -36,6 +36,8 @@ from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _di
 from .materialize import Primitive, conversion_primitive, finish, primitive
 from .choices import groups_for
 from .source import SourceMap, prepare
+from .parallel import CPUDeployment, group_plan
+from ...target.execution import GroupResolution
 
 
 if TYPE_CHECKING:
@@ -72,6 +74,7 @@ class Extraction:
     _typed: tvm.IRModule
     _primitives: Mapping[Tuple[str, str], Primitive]
     generation: Optional["Manifest"] = None
+    deployment: Optional[CPUDeployment] = None
 
 
 def _tir_digest(mod):
@@ -99,6 +102,7 @@ def _bind(
     assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config, resources
 ):
     kernel = impl.kernel
+    grouped = isinstance(assessment.resolution, GroupResolution)
     task = Task.bind(
         assessment,
         "pending",
@@ -111,7 +115,8 @@ def _bind(
         numerical=numerical,
         equality="structural",
         kernel_id=kernel,
-        resources=resources,
+        execution=group_plan(assessment.resolution, resources, kernel) if grouped else None,
+        resources=None if grouped else resources,
         packing=expr.packing,
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
@@ -212,6 +217,7 @@ def extract(
     conversion_us=None,
     desired_layout=None,
     resources=None,
+    deployment=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -225,7 +231,9 @@ def extract(
 
     Optional Resources bind every task to the same deployment topology.
     The caller must implement the declared pinning before executing a
-    serial factory. This parameter does not enable parallel schedules.
+    serial factory. A CPUDeployment explicitly opts into fixed, guarded
+    CPU groups. It requires a verified topology and does not create search
+    tasks or timing records.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
@@ -236,10 +244,14 @@ def extract(
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
-    if a.resolution.threads != 1:
-        raise ValueError("FLEX planned lowering currently requires a serial target")
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
+    if deployment is not None:
+        if not isinstance(deployment, CPUDeployment) or executor.name != "graph" or groups:
+            raise ValueError("CPU deployment requires a fixed graph with automatic groups")
+        a = deployment.assess(a, resources)
+    elif a.resolution.threads != 1:
+        raise ValueError("FLEX planned lowering requires a serial target or verified deployment")
     snap = Snapshot.capture(
         a,
         compiler=str(tvm.support.libinfo()["GIT_COMMIT_HASH"]),
@@ -249,6 +261,10 @@ def extract(
     )
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
+    if deployment is not None:
+        specs = [
+            (r, tuple(opt for opt in choices if opt.control == "default")) for r, choices in specs
+        ]
     # Even if two different original graphs normalize to identical primitives,
     # their observational assumptions remain bound to the source they came from.
     options_for_task = dict(config)
@@ -348,6 +364,7 @@ def extract(
     lowered_edges = _lower(edge_bodies, target, config)
     return Extraction(
         source=source,
+        deployment=deployment,
         assessment=a,
         study=study,
         tasks=MappingProxyType(native_tasks),

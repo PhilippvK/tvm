@@ -131,6 +131,8 @@ class _Materializer:
         typed, graph, assessment, source = prepare(
             typed, graph, assessment, ex.target, ex.runtime, ex.config
         )
+        if ex.deployment is not None:
+            assessment = ex.deployment.assess(assessment, ex.study.snapshot.resources)
         if source != ex.source:
             raise ValueError("stale source mapping")
         self.ex.study.validate(assessment)
@@ -192,6 +194,8 @@ class _Materializer:
 
 
 def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
+    if ex.deployment is not None:
+        raise ValueError("a guarded CPU group schedule is required")
     builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed)
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)

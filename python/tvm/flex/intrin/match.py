@@ -87,8 +87,10 @@ def implementation_checks(entry):
         yield Rejection("extension", "SMLAD requires an explicit packed_dotp extension")
 
 
-def target_checks(entry, resolution):
+def target_checks(entry, resolution, *, compute_only=False):
     """Filter before considering a layer. Unknown resource availability is insufficient."""
+    from ..target.execution import GroupResolution
+
     yield from implementation_checks(entry)
     req = entry.requirements
     core = resolution.profile.core
@@ -127,9 +129,17 @@ def target_checks(entry, resolution):
     family = next((f for f in resolution.profile.families if f.name == entry.family), None)
     if family is None:
         yield Rejection("family", "family absent from profile")
-    # A serial all-core RVV call needs no transition to the IME subset.
-    # Preserve the stricter placement rule for restricted or parallel work.
-    elif ime or family.group != "all" or (core.groups and not (rvv and resolution.threads == 1)):
+    elif isinstance(resolution, GroupResolution):
+        if not (
+            (ime and family.group != "all" and "ime1" in resolution.object_digests)
+            or (rvv and family.name == "rvv" and family.group == "all")
+        ):
+            yield Rejection("affinity", "kernel does not support this CPU group")
+    # A plain Target can describe the compute during extraction. Only the
+    # bound schedule may import a kernel with a placement requirement.
+    elif not compute_only and (
+        ime or family.group != "all" or (core.groups and not (rvv and resolution.threads == 1))
+    ):
         yield Rejection("affinity", "no verified pinning adapter is attached to this lowering")
     needed = {entry.abi.lhs, entry.abi.rhs, entry.abi.accumulator}
     if entry.instruction.lane_dtype:

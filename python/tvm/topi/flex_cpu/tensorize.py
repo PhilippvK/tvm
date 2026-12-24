@@ -26,7 +26,7 @@ _TAG = "flex_cpu.packed_dense"
 def packed_dense(data, weight, state, entry_id):
     """Compute dense using a [N/n, K/k, n, k] weight tensor, exposing identity to TIR."""
     kernel = state.profile.catalog.get(entry_id)
-    problems = list(target_checks(kernel, state))
+    problems = list(target_checks(kernel, state, compute_only=True))
     if problems:
         raise ValueError(f"{entry_id}: {problems[0].detail}")
     op = kernel.instruction.op
@@ -34,7 +34,13 @@ def packed_dense(data, weight, state, entry_id):
         raise ValueError("packed dense requires a matrix and a rank-four packed weight")
     m, reduction = map(int, data.shape)
     blocks, tiles, n, k = map(int, weight.shape)
-    if (data.dtype, weight.dtype, n, k, reduction) != (op.lhs, op.rhs, op.n, op.k, tiles * k):
+    if m % op.m or (data.dtype, weight.dtype, n, k, reduction) != (
+        op.lhs,
+        op.rhs,
+        op.n,
+        op.k,
+        tiles * k,
+    ):
         raise ValueError("packed dense shape or dtype disagrees with intrinsic")
     r = te.reduce_axis((0, reduction), "r")
 

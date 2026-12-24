@@ -19,11 +19,20 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Optional, Tuple
+from typing import Mapping as TypedMapping, Optional, Tuple
 
 from .._schema import _Node
 from .binding import Resolution
 from .model import Runtime
+
+
+@dataclass(frozen=True)
+class GroupResolution(Resolution):
+    """A fixed deployment snapshot. Never constructed by plain Target resolution."""
+
+    features: TypedMapping[str, Tuple[int, ...]]
+    vector_bytes: int
+    object_digests: TypedMapping[str, str]
 
 
 @dataclass(frozen=True)
