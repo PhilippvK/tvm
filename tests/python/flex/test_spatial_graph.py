@@ -144,3 +144,40 @@ def test_graph_missing_or_stale():
         fc.build(ex, chosen, database=ms.database.MemoryDatabase())
     with pytest.raises(ValueError, match="source|unknown"):
         extract(fork_graph()[0], target=HOST, per_call={"typo": (fc.Implementation(),)})
+
+
+def test_independent_replay_keeps_packed_kernel_and_original_source():
+    from dispatch_fixtures import FLOAT, conv_graph
+
+    def design(mod):
+        original = assessment(mod)
+        work = original.report.workloads[original.report.occurrences[0].workload_id]
+        kernel = fc.Implementation(kernel="f32_dot4", layout=d.conv_layout(work, "NHWC", "HWIO"))
+        return extract(mod, numerical=FLOAT, per_call={"call0": (kernel,)})
+
+    ex = design(conv_graph())
+    db = ms.database.MemoryDatabase()
+    task = get_task(ex, "graph.option1")
+    rows = [
+        native(db, ex, get_task(ex, "graph.base"), 10),
+        native(db, ex, get_task(ex, "graph.base", 1), 2),
+        native(db, ex, task, 1, trace=fc.kernel_trace(ex, task.id)),
+    ]
+    plan = fc.select_graph(ex, rows, database=db, conversion_us=1)
+    assert plan.total_us == 5
+    info = plan.calls["call0"].spatial
+    assert info.algorithm == "kernel" and info.kernel.id == "f32_dot4"
+    assert info.kernel == task.kernel and info.packed_shape and info.weight
+    assert plan.calls["call1"].spatial.algorithm == "direct"
+    factory = fc.build(ex, fc.GraphSelection.from_json(plan.to_json()), database=db)
+    assert sum(inv.call is None for inv in factory.flex_manifest.invocations) == 2
+    data = np.arange(24, dtype="float32").reshape(1, 4, 2, 3) - 7
+    expected = data
+    for channels, offset in ((4, 0), (8, 2)):
+        weights = (
+            ((np.arange(4 * channels) + offset) % 5 - 2).astype("float32").reshape(channels, 4)
+        )
+        expected = np.einsum("nchw,oc->nohw", expected, weights)
+    np.testing.assert_array_equal(run(factory, {"data": data}), expected)
+    with pytest.raises(ValueError, match="stale|reproduce|source"):
+        fc.build(design(conv_graph(change=1)), plan, database=db)
