@@ -58,7 +58,7 @@ def run(root, call, count=None):
     replayed, blocks = rules.replay(path, ITEM, DIGEST, CLOCK, count)
     assert value == replayed
     assert [b.number for b in blocks] == call.numbers == call.checked
-    assert rules.debits(path) == sum(call.numbers) + call.checks
+    assert rules.journal(path)[0] == sum(call.numbers) + call.checks
     return value
 
 
@@ -124,7 +124,7 @@ def test_bad_native_block_cannot_advance_trial(tmp_path, change):
     path = tmp_path / "events"
     with pytest.raises(ValueError):
         rules.run(path, ITEM, DIGEST, CLOCK, call)
-    assert call.numbers == [1] and rules.debits(path) == 1
+    assert call.numbers == [1] and rules.journal(path)[0] == 1
     with pytest.raises(ValueError):
         rules.replay(path, ITEM, DIGEST, CLOCK)
     with pytest.raises(FileExistsError):
@@ -141,7 +141,7 @@ def test_guard_failure_cannot_qualify(tmp_path):
     path = tmp_path / "events"
     with pytest.raises(ValueError, match="guard"):
         rules.run(path, ITEM, DIGEST, CLOCK, call)
-    assert rules.debits(path) == 1
+    assert rules.journal(path)[0] == 1
     with pytest.raises(ValueError):
         rules.replay(path, ITEM, DIGEST, CLOCK)
 

@@ -109,8 +109,10 @@ def launch(base, fixture, *, identity=None):
     """Admission failure consumes nothing. Directory creation consumes the entire allowance."""
     base = Path(base).resolve()
     root = base / "measured"
-    if root.exists():
+    if root.exists() or root.is_symlink():
         raise FileExistsError("calibration window already consumed")
+    if not (base / "preflight" / "proof.json").is_file():
+        raise FileNotFoundError("missing calibration preflight")
     with host.reserve(base) as allowed:
         tools = host.toolchain()
         proof = dep.verify(base / "preflight", tools)

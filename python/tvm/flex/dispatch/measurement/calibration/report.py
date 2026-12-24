@@ -41,13 +41,16 @@ def _inventory(root):
     """Retain the debited prefix, even when a worker died before output verification."""
     calls = 0
     raw = []
+    truncated = []
     for item in rules.ANCHORS:
         for phase in ("probe", "verify"):
             path = worker.trace(root, item, phase)
             if not path.exists():
                 continue
-            calls += rules.debits(path)
-            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            amount, rows, partial = rules.journal(path)
+            calls += amount
+            if partial:
+                truncated.append(path.name)
             for i, event in enumerate(rows):
                 if event["event"] == "raw":
                     current = rows[i - 1]["phase"]
@@ -60,6 +63,7 @@ def _inventory(root):
     return dict(
         calls=calls,
         blocks=len(raw),
+        truncated=truncated,
         raw=raw,
         builds=len(list((root / "steps").glob("*-build/begin.json"))),
     )
@@ -129,6 +133,7 @@ def read(root):
     info["wall_ns"] = end["stop_ns"] - end["begin_ns"]
     if end["stopped"] is not None:
         return dict(status="stopped", reason=end["stopped"], **info)
+    _require(not info["truncated"], "truncated completed window")
     domain, proof, pid, clock = _settings(root, end)
     limits = rules.limits()
     _require(

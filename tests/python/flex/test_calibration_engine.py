@@ -233,3 +233,33 @@ def test_wall_limit():
     with pytest.raises(TimeoutError):
         engine.remaining(1, p.OBSERVATION_SECONDS, now=(rules.WALL_SECONDS + 1) * 10 ** 9)
     assert engine.remaining(0, 60, now=899 * 10 ** 9) == 1
+
+
+def test_simulated_compiler_drift_stops_before_clock(lab, monkeypatch):
+    original = artifacts.build
+
+    def changed(path, study, item):
+        value = original(path, study, item)
+        return replace(value, text_bytes=2)
+
+    monkeypatch.setattr(artifacts, "build", changed)
+    with pytest.raises(ValueError, match="differs from preflight"):
+        engine.launch(lab.base, fixture)
+    assert (lab.root / "end.json").is_file() and not (lab.root / "clock-debit.json").exists()
+
+
+def test_interruption_abandons_window(lab, monkeypatch):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine, "_run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        engine.launch(lab.base, fixture)
+    with pytest.raises(FileExistsError):
+        engine.launch(lab.base, fixture)
+
+
+def test_no_window_after_preflight_directory_is_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        engine.launch(tmp_path, fixture)
+    assert not (tmp_path / "measured").exists()

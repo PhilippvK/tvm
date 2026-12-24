@@ -39,6 +39,7 @@ NATIVE_COUNTS = tuple(1 << i for i in range(13))
 COUNTS = NATIVE_COUNTS[:9]
 WARMUP, REPEATS = 5, 20
 CLOCK_READS = 1000
+RESOLUTION_TICKS = 1000
 
 
 def _hash(value):
@@ -165,7 +166,7 @@ class Clock(_Node):
 
     @property
     def threshold_ns(self):
-        return 1000 * max(self.reported_ns, self.observed_ns)
+        return RESOLUTION_TICKS * max(self.reported_ns, self.observed_ns)
 
 
 @dataclass(frozen=True)

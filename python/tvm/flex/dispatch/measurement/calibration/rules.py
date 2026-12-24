@@ -61,7 +61,7 @@ def specification():
         counts=COUNTS,
         probes=PROBES,
         margin=MARGIN,
-        resolution_ticks=1000,
+        resolution_ticks=p.RESOLUTION_TICKS,
         clock_reads=p.CLOCK_READS,
         warmup=p.WARMUP,
         repeats=p.REPEATS,
@@ -169,15 +169,21 @@ def replay(path, item, digest, clock, count=None):
     return value, tuple(blocks)
 
 
-def debits(path):
-    """Count even an invocation interrupted after the debit and before a result."""
+def journal(path):
+    """Count complete flushed debits even if the worker died during the next write."""
     total = 0
+    events = []
+    truncated = False
     with path.open() as stream:
         for line in stream:
+            if not line.endswith("\n"):
+                truncated = True
+                break
             event = json.loads(line)
             if event["event"] == "debit":
                 n = event["number"]
                 if type(n) is not int or n not in COUNTS:
                     raise ValueError("invalid debit")
                 total += n
-    return total
+            events.append(event)
+    return total, events, truncated

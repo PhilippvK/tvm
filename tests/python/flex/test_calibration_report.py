@@ -129,3 +129,20 @@ def test_resealed_wrong_placement_and_exceeded_deadline(lab):
     path.write_text(canonical_json(data) + "\n")
     with pytest.raises(ValueError):
         report.read(lab.root)
+
+
+def test_interrupted_write_counts_only_complete_debits(tmp_path):
+    root = tmp_path / "measured"
+    raw = root / "raw"
+    raw.mkdir(parents=True)
+    trace = raw / (rules.ANCHORS[0].key + "-probe.jsonl")
+    trace.write_text('{"event":"debit","number":4,"phase":"probe"}\n{"event":"raw"')
+    value = report.read(root)
+    assert value["status"] == "interrupted" and value["truncated"] == [trace.name]
+    assert value["calls"] == 4 and value["blocks"] == 0
+
+
+def test_bad_proof_identity_cannot_create_a_window(lab):
+    with pytest.raises(ValueError, match="preflight identity"):
+        engine.launch(lab.base, fixture, identity="0" * 64)
+    assert not lab.root.exists()
