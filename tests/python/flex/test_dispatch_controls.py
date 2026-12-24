@@ -196,3 +196,33 @@ def test_unexplained_executable_change_is_rejected(monkeypatch, damage):
     monkeypatch.setattr(relay.build_module, "_build_prepared", corrupt)
     with pytest.raises(ValueError, match="invocation"):
         fc.build_default(extract(pair_dense()))
+
+
+def test_fixed_assignment_replay_without_timing_records():
+    ex = extract(pair_dense())
+    first = fc.build_default(ex)
+    saved = fc.Manifest.from_json(first.flex_manifest.to_json())
+    again = fc.build_default(extract(pair_dense()), replay=saved)
+    assert again.flex_manifest == saved
+    assert all(r.record is None for r in saved.invocations)
+    data = np.arange(24, dtype="int8").reshape(3, 8)
+    for left, right in zip(outputs(first, data), outputs(again, data)):
+        np.testing.assert_array_equal(left, right)
+
+    changed = replace(saved.snapshot.resources, provider="other")
+    with pytest.raises(ValueError, match="stale"):
+        fc.build_default(
+            ex, replay=replace(saved, snapshot=replace(saved.snapshot, resources=changed))
+        )
+    a, b = saved.invocations
+    for bad in (
+        replace(a, task=b.task),
+        replace(a, variant="call0.trivial"),
+        replace(a, record="unverified"),
+        replace(a, code="wrong"),
+        replace(a, symbol="other"),
+    ):
+        with pytest.raises(ValueError, match="fixed"):
+            fc.build_default(ex, replay=replace(saved, invocations=(bad, b)))
+    with pytest.raises(ValueError, match="stale"):
+        fc.build_default(extract(pair_dense(same_weight=True)), replay=saved)

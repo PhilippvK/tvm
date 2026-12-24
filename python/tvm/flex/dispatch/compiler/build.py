@@ -26,11 +26,18 @@ from ..layouts import Conversion
 from .extraction import _abi, _tir_digest
 from .history import checked_programs
 from .source import prepare
-from .audit import Use, audit, ordered_uses
+from .audit import Manifest, Use, audit, ordered_uses
 
 
 class _Materializer:
-    def __init__(self, ex, plan, replayed, *, trivial=False):
+    def __init__(self, ex, plan, replayed, *, trivial=False, fixed=None):
+        saved = {}
+        if fixed is not None:
+            if not isinstance(fixed, Manifest):
+                raise TypeError("fixed replay requires a compiler Manifest")
+            if fixed.source != ex.source or fixed.snapshot != ex.study.snapshot:
+                raise ValueError("stale fixed source, target or deployment")
+            saved = {r.call: r for r in fixed.invocations if r.call is not None}
         self.required = set()
         self.ex = ex
         tasks = {t.id: t for t in ex.study.tasks}
@@ -56,7 +63,13 @@ class _Materializer:
                 fallback = controls[0]
             for name in region.calls:
                 assignment = plan.result.assignments[name] if plan else None
-                vid = assignment.variant if assignment else fallback
+                previous = saved.get(source_names[name])
+                if previous is not None:
+                    if previous.variant != fallback or previous.record is not None:
+                        raise ValueError("expected a fixed default assignment")
+                    vid = previous.variant
+                else:
+                    vid = assignment.variant if assignment else fallback
                 if vid is None:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
@@ -90,6 +103,8 @@ class _Materializer:
                     assignment.record if assignment else None,
                     code,
                 )
+                if previous is not None and (previous.task, previous.code) != (task.id, code):
+                    raise ValueError("stale fixed task or code")
                 self.bindings[name] = (function, p.arguments, task.layout, region.id, use)
                 self.required.update(
                     edge.id for edge in variants[vid].charges if edge.kind == "conversion"
@@ -176,8 +191,8 @@ class _Materializer:
         return relay.transform.InferType()(typed)
 
 
-def _build(ex, plan, replayed, mod_name, *, trivial=False):
-    builder = _Materializer(ex, plan, replayed, trivial=trivial)
+def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
+    builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed)
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
     with transform.PassContext(opt_level=0, config=config):
@@ -198,12 +213,18 @@ def _build(ex, plan, replayed, mod_name, *, trivial=False):
             mod_name=mod_name,
         )
         factory.flex_manifest = audit(factory, ex, builder.expected)
+        if fixed is not None and factory.flex_manifest != fixed:
+            raise ValueError("fixed executor invocations, operands or outputs changed")
         return factory
 
 
-def build_default(extraction, *, mod_name="default"):
-    """Build the fixed baseline while isolating even a conflicting active database."""
-    return _build(extraction, None, {}, mod_name)
+def build_default(extraction, *, mod_name="default", replay=None):
+    """Build a fixed baseline or replay its saved Manifest without timing records.
+
+    Fixed assignments must still be the legal defaults in the current
+    extraction. A tuned selection always requires build and its database.
+    """
+    return _build(extraction, None, {}, mod_name, fixed=replay)
 
 
 def build_trivial(extraction, *, mod_name="default"):
