@@ -133,3 +133,75 @@ def test_import_matches_external_matrix_leaf(device):
     assert "call void @" + ime1.SYMBOL in result.payload
     assert ime1.OBJECT_SHA256 in result.source
     assert result.pragma == "import_llvm"
+
+
+def test_fixed_parallel_import_and_placement(device):
+    ex = extract(device)
+    factory = fc.build_default(ex)
+    manifest = factory.flex_manifest
+    tasks = {t.id: t for t in ex.study.tasks}
+    assert [tasks[item.task].execution.cpu_ids for item in manifest.invocations] == [ALL, SUB, ALL]
+    for item in manifest.invocations:
+        task = tasks[item.task]
+        fn = next(iter(factory.function_metadata[item.symbol].tir_primfuncs.values()))
+        assert tuple(map(int, fn.attrs["tir.cpu_affinity"])) == task.execution.cpu_ids
+        assert "T.parallel" in fn.script()
+        kernel = artifact(ex.assessment.resolution, task.kernel.id)
+        assert kernel.symbol in fn.script()
+        assert "pragma_import_llvm" in fn.script()
+    llvm = factory.get_lib().get_source("ll")
+    assert "runtime.BindCPUGroup" in llvm and "CPU execution policy affinity violation" in llvm
+    assert "call void @" + ime1.SYMBOL in llvm
+    assert factory.flex_objects == device.objects
+    again = fc.build_default(extract(device), replay=fc.Manifest.from_json(manifest.to_json()))
+    assert again.flex_manifest == manifest
+
+
+def test_reject_stale_groups_and_artifacts(device):
+    ex = extract(device)
+    saved = fc.build_default(ex).flex_manifest
+    another = extract(
+        device, resources=replace(CPU, topology={"all": tuple(reversed(ALL)), "ime": SUB})
+    )
+    with pytest.raises(ValueError, match="stale"):
+        fc.build_default(another, replay=saved)
+    with pytest.raises(ValueError, match="object"):
+        fc.build_default(replace(ex, deployment=replace(device, objects={})), replay=saved)
+    tasks = ex.study.tasks
+    idx = next(i for i, t in enumerate(tasks) if t.kernel.id == IME)
+    original = tasks[idx]
+    for fake in (
+        replace(original, execution=replace(original.execution, cpu_ids=ALL[4:])),
+        replace(original, packing="stale"),
+    ):
+        bad = replace(ex.study, tasks=tasks[:idx] + (fake,) + tasks[idx + 1 :])
+        with pytest.raises(ValueError, match="stale"):
+            fc.build_default(replace(ex, study=bad), replay=saved)
+
+
+def test_reject_modified_packed_bytes_and_missing_deployment(device):
+    ex = extract(device)
+    where = ("call1.default", "call1")
+    orig = ex._primitives[where]
+    actual = orig.arguments[1].data.numpy()
+    actual.flat[-1] ^= 1
+    fake = replace(orig, arguments=(0, relay.const(actual)))
+    with pytest.raises(ValueError, match="stale packed"):
+        fc.build_default(replace(ex, _primitives={**ex._primitives, where: fake}))
+    with pytest.raises(ValueError, match="deployment"):
+        fc.build_default(replace(ex, deployment=None))
+    with pytest.raises(ValueError, match="fixed assignments"):
+        fc.build_trivial(ex)
+
+
+@pytest.mark.parametrize("kwargs", [{"dynamic": True}, {"k": 127}, {"n": 63}])
+def test_grouped_scalar_fallback(device, kwargs):
+    ex = extract(device, graph((8,), **kwargs))
+    factory = fc.build_default(ex)
+    (item,) = factory.flex_manifest.invocations
+    assert item.task.startswith("scalar.fixed.")
+    func = next(iter(factory.function_metadata[item.symbol].tir_primfuncs.values()))
+    assert tuple(map(int, func.attrs["tir.cpu_affinity"])) == (0,)
+    llvm = factory.get_lib().get_source("ll")
+    assert ime1.SYMBOL not in llvm and "flex_uk_" not in llvm
+    assert "runtime.BindCPUGroup" in llvm

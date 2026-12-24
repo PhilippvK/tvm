@@ -119,3 +119,78 @@ def group_plan(state, resources, kernel):
         topology=resources.topology,
         pinning_supported=resources.pinning,
     )
+
+
+def validate_weights(assessment, graph, bindings, tasks):
+    """Check selected kernels and regenerate all packed operands from the live constants."""
+    from tvm import ir, relay
+    from ...intrin.lowering import packed_weight
+
+    constants = {}
+    report = assessment.report
+    layers = {layer.occurrence_id: layer for layer in assessment.layers}
+    for call in report.occurrences:
+        _, args, _, _, use = bindings[call.id]
+        task = tasks[use.task]
+        layer = layers[call.id]
+        key = task.kernel.id if task.kernel else None
+        if key != layer.selected:
+            raise ValueError(f"stale group selection for {call.id}")
+        if key is None:
+            continue
+        match = next(c for c in layer.candidates if c.kernel_id == key)
+        kernel = assessment.resolution.profile.catalog.get(key)
+        expected = packed_weight(
+            graph.arrays,
+            constants,
+            call.arguments[1].source,
+            match,
+            kernel,
+            report.workloads[call.workload_id],
+        )
+        if (
+            len(args) != 2
+            or type(args[0]) is not int
+            or args[0] != 0
+            or not isinstance(args[1], relay.Constant)
+            or not ir.structural_equal(args[1], expected)
+        ):
+            raise ValueError(f"stale packed operand for {call.id}")
+
+
+def fixed_program(ex, task, original):
+    """Distribute complete output tiles. Each reduction stays with one worker."""
+    from tvm import tir, ir
+    from ...intrin.tensorize import register
+
+    state = ex.assessment.resolution
+    key = task.kernel.id if task.kernel else None
+    expected = group_plan(state, ex.study.snapshot.resources, key)
+    if (
+        task.execution != expected
+        or task.schedule != "fixed"
+        or task.id != f"{key or 'scalar'}.fixed.{task.digest[:16]}"
+    ):
+        raise ValueError(f"stale group or fixed task {task.id}")
+    if not task.kernel:
+        return ir.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
+    binding = register(state, key)
+    if binding.kernel.digest != task.kernel.digest or task.packing != "NK-nk":
+        raise ValueError("stale packed group kernel")
+    tile = binding.kernel.instruction.op
+    sch = tir.Schedule(original, seed=1, debug_mask="all")
+    block = sch.get_block("flex_packed_dense")
+    i, j, r = sch.get_loops(block)
+    jo, ji = sch.split(j, factors=[None, tile.n])
+    ro, ri = sch.split(r, factors=[None, tile.k])
+    if tile.m > 1:
+        io, ii = sch.split(i, factors=[None, tile.m])
+        sch.reorder(io, jo, ro, ii, ji, ri)
+    else:
+        io, ii = i, ji
+        sch.reorder(io, jo, ro, ji, ri)
+    work = sch.fuse(io, jo)
+    sch.parallel(work)
+    sch.decompose_reduction(block, ro)
+    sch.tensorize(ii, binding.name, preserve_unit_iters=False)
+    return ir.IRModule({"main": sch.mod["main"].with_cpu_affinity(expected.cpu_ids)})

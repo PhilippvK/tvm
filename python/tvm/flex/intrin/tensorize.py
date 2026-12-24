@@ -57,6 +57,8 @@ def update(binding, a, b, acc):
         "b": b.access_ptr("r"),
         "acc": acc.vload([0]) if value else acc.access_ptr("rw"),
     }
+    if "lda" in abi.order:
+        params.update(lda=a.strides[0].astype("int64"), ldc=acc.strides[0].astype("int64"))
     call = tir.call_extern(
         abi.accumulator if value else "void",
         binding.artifact.symbol,
@@ -65,8 +67,35 @@ def update(binding, a, b, acc):
     return acc.vstore([0], call) if value else tir.Evaluate(call)
 
 
+def _matrix_description(op):
+    """Match logical row slices in the two matrices and one contiguous NK tile."""
+    m, n, k, out = op.m, op.n, op.k, op.accumulator
+    lda, ldc = tir.Var("lda", "int64"), tir.Var("ldc", "int64")
+    with IRBuilder() as builder:
+        with T.prim_func():
+            T.func_name("desc")
+            a = T.arg("a", T.Buffer((m, k), op.lhs, strides=[lda, 1], offset_factor=1))
+            b = T.arg("b", T.Buffer((n, k), op.rhs, offset_factor=1))
+            c = T.arg("c", T.Buffer((m, n), out, strides=[ldc, 1], offset_factor=1))
+            with T.block("root"):
+                T.reads(c[0:m, 0:n], a[0:m, 0:k], b[0:n, 0:k])
+                T.writes(c[0:m, 0:n])
+                with T.serial(m) as i, T.serial(n) as j, T.serial(k) as r:
+                    with T.block("update"):
+                        vi = T.axis.spatial(m, i)
+                        vj = T.axis.spatial(n, j)
+                        vr = T.axis.reduce(k, r)
+                        T.reads(c[vi, vj], a[vi, vr], b[vj, vr])
+                        T.writes(c[vi, vj])
+                        value = c[vi, vj] + a[vi, vr].astype(out) * b[vj, vr].astype(out)
+                        T.buffer_store(c, value, [vi, vj])
+    return builder.get()
+
+
 def _description(op):
     """Emit the actual varying block axes. TVM blockization drops unit bindings."""
+    if op.m > 1:
+        return _matrix_description(op)
     n, k, out = op.n, op.k, op.accumulator
     with IRBuilder() as builder:
         with T.prim_func():

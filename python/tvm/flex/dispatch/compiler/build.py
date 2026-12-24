@@ -19,6 +19,7 @@
 
 from tvm import autotvm, relay, target, transform
 
+from ...target.execution import GroupResolution
 from ...target.legality import prepare_lowering
 from ...workload import Edge
 from ..model import _digest
@@ -26,6 +27,7 @@ from ..layouts import Conversion
 from .extraction import _abi, _tir_digest
 from .history import checked_programs
 from .source import prepare
+from .parallel import CPUDeployment, fixed_program, validate_weights
 from .audit import Manifest, Use, audit, ordered_uses
 
 
@@ -76,7 +78,13 @@ class _Materializer:
                 task = tasks[step.task]
                 scheduled = None
                 original = ex.tasks[task.id].dispatched[0]
-                if trivial:
+                program = None
+                if ex.deployment is not None:
+                    if _tir_digest(original) != task.tir:
+                        raise ValueError(f"stale input program for {task.id}")
+                    program = fixed_program(ex, task, original)
+                    scheduled = _tir_digest(program)
+                elif trivial:
                     # An identity trace has no transformations. Install the exact
                     # extracted module through the checked TIR replay path.
                     if task.schedule != "identity" or _tir_digest(original) != task.tir:
@@ -90,7 +98,9 @@ class _Materializer:
                 # are passed as operands and never substituted across occurrences.
                 code = _digest("code", (task.tir, task.abi, task.kernel, task.options, scheduled))
                 self.programs[code] = [original]
-                if scheduled:
+                if program is not None:
+                    self.programs[code].append(program)
+                elif scheduled:
                     self.programs[code].append(original if trivial else replayed[assignment.record])
                 p = ex._primitives[vid, name]
                 function = p.function.with_attr("flex.code", code)
@@ -136,6 +146,8 @@ class _Materializer:
         if source != ex.source:
             raise ValueError("stale source mapping")
         self.ex.study.validate(assessment)
+        if ex.deployment is not None:
+            validate_weights(assessment, graph, self.bindings, {t.id: t for t in ex.study.tasks})
         main = typed["main"]
         report = assessment.report
         values = {
@@ -194,8 +206,13 @@ class _Materializer:
 
 
 def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
-    if ex.deployment is not None:
-        raise ValueError("a guarded CPU group schedule is required")
+    grouped = isinstance(ex.assessment.resolution, GroupResolution)
+    if grouped != (ex.deployment is not None) or (
+        grouped and not isinstance(ex.deployment, CPUDeployment)
+    ):
+        raise ValueError("stale CPU deployment")
+    if ex.deployment is not None and (trivial or plan is not None):
+        raise ValueError("grouped CPU lowering currently requires fixed assignments")
     builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed)
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
@@ -217,6 +234,8 @@ def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
             mod_name=mod_name,
         )
         factory.flex_manifest = audit(factory, ex, builder.expected)
+        if ex.deployment is not None:
+            factory.flex_objects = ex.deployment.objects
         if fixed is not None and factory.flex_manifest != fixed:
             raise ValueError("fixed executor invocations, operands or outputs changed")
         return factory
