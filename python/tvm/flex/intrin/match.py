@@ -43,20 +43,24 @@ def implementation_checks(entry):
     """Distinguish expressible descriptors from the exact contracts of compiled providers."""
     op = entry.instruction.op
     provider = entry.implementation.provider
-    if entry.instruction.layout != Layout():
-        yield Rejection("layout", "provider requires contiguous MK, NK and MN tiles with no tails")
+    ime = provider == "ime1_gemm_i8_v1"
+    expected_layout = Layout(strides="strided") if ime else Layout()
+    if entry.instruction.layout != expected_layout:
+        yield Rejection("layout", "provider requires its declared MK, NK and MN order and strides")
     if op.reduction != "update":
         yield Rejection("reduction", "the reference schedules initialize separately")
     templates = {
         "dot_i8_v1": ("dot", 1, op.k == 4, "int8", "value", None),
         "multi_i8_v1": ("multi_dot", op.n, 2 <= op.n <= 16 and op.k <= 64, "int8", "pointer", None),
         "dot_f32_v1": ("dot", 1, op.k <= 64, "float32", "value", None),
+        "ime1_gemm_i8_v1": ("gemm", 4, op.k == 8, "int8", "pointer", None),
         "rvv_multi_i8_v1": ("multi_dot", 4, op.k == 4, "int8", "pointer", None),
         "arm_smlad_v1": ("dot", 1, op.k == 2, "int8", "value", "int16"),
     }
     kind, n, k_ok, dtype, passing, lane = templates[provider]
     if (
-        op.m != 1
+        op.m != (4 if ime else 1)
+        or (len(entry.abi.order) == 5) != ime
         or op.n != n
         or op.kind != kind
         or not k_ok
@@ -67,7 +71,13 @@ def implementation_checks(entry):
     ):
         yield Rejection("implementation", f"unsupported tile or ABI for {provider}")
     options = entry.options
-    if provider in ("dot_i8_v1", "arm_smlad_v1", "rvv_multi_i8_v1") and any(
+    if ime and (
+        entry.family != "ime1" or not {"ime1", "rvv"}.issubset(entry.requirements.extensions)
+    ):
+        yield Rejection(
+            "extension", "IME1 requires the ime1 family and both ime1 and rvv extensions"
+        )
+    if provider in ("dot_i8_v1", "arm_smlad_v1", "rvv_multi_i8_v1", "ime1_gemm_i8_v1") and any(
         (options.unroll, options.vectorize, options.interleave)
     ):
         yield Rejection("options", "fixed unrolled code has no loop for hints")
@@ -98,7 +108,8 @@ def target_checks(entry, resolution):
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
     rvv = entry.implementation.provider == "rvv_multi_i8_v1"
-    if rvv and (
+    ime = entry.implementation.provider == "ime1_gemm_i8_v1"
+    if (rvv or ime) and (
         resolution.kind != "llvm"
         or resolution.runtime.mode != "cpp"
         or isa.arch != "riscv"
@@ -118,7 +129,7 @@ def target_checks(entry, resolution):
         yield Rejection("family", "family absent from profile")
     # A serial all-core RVV call needs no transition to the IME subset.
     # Preserve the stricter placement rule for restricted or parallel work.
-    elif family.group != "all" or (core.groups and not (rvv and resolution.threads == 1)):
+    elif ime or family.group != "all" or (core.groups and not (rvv and resolution.threads == 1)):
         yield Rejection("affinity", "no verified pinning adapter is attached to this lowering")
     needed = {entry.abi.lhs, entry.abi.rhs, entry.abi.accumulator}
     if entry.instruction.lane_dtype:

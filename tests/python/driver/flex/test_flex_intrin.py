@@ -92,7 +92,7 @@ def test_errors_and_missing_entry(capsys):
     assert "Traceback" not in err and "bad_profile" in err
     assert main(args + ["llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=ime1"]) == 0
     text = capsys.readouterr().out
-    assert "ime1" in text and "no registered kernel" in text
+    assert "ime1" in text and "affinity" in text
 
 
 def test_missing_clang_diagnostic(tmp_path, monkeypatch, capsys):

@@ -35,7 +35,7 @@ def test_order_and_index(tmp_path):
     assert entries.get(dot.id) is dot
     assert entries.merge(entries) == entries
     assert entries.digest == Catalog(tuple(reversed(entries.entries))).digest
-    assert not entries.find(family="ime1")
+    assert entries.find(family="ime1")[0].id == "ime1_i8_4x4x8"
     assert entries.find(kind="multi_dot")[0].implementation.mode == "pair"
     assert entries.find(dtypes=("float32",) * 3)[0].implementation.mode == "kernel"
     path = tmp_path / "kernels.json"

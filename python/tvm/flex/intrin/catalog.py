@@ -30,6 +30,7 @@ from .schema import (
     Implementation,
     Instruction,
     Kernel,
+    Layout,
     Operation,
     Record,
     Requirements,
@@ -45,6 +46,7 @@ _PROVIDERS = frozenset(
         Implementation("kernel", "dot_f32_v1"),
         Implementation("kernel", "arm_smlad_v1"),
         Implementation("kernel", "rvv_multi_i8_v1"),
+        Implementation("kernel", "ime1_gemm_i8_v1"),
     )
 )
 
@@ -136,6 +138,18 @@ def builtin_catalog():
                 ABI("float32", "float32", "float32"),
                 Implementation("kernel", "dot_f32_v1"),
                 Requirements(alignment=4),
+            ),
+            Kernel(
+                "ime1_i8_4x4x8",
+                "ime1",
+                Instruction(
+                    Operation("gemm", 4, 4, 8, "int8", "int8", "int32", "update"),
+                    Layout(strides="strided"),
+                ),
+                ABI("int8", "int8", "int32", "pointer", "void", ("a", "b", "acc", "lda", "ldc")),
+                Implementation("kernel", "ime1_gemm_i8_v1"),
+                Requirements(kinds=("llvm",), runtimes=("cpp",), extensions=("rvv", "ime1")),
+                options=Codegen(inline="never"),
             ),
             Kernel(
                 "rvv_i8_multi4",

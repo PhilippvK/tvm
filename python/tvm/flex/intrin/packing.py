@@ -23,7 +23,14 @@ from .schema import Layout
 
 
 def _check(array, kernel, rank):
-    if kernel.instruction.layout != Layout():
+    # The IME adapter accepts row strides for A and C only. Its B tile
+    # follows exactly the same contiguous NK permutation as the vector tile.
+    layout = (
+        Layout(strides="strided")
+        if kernel.implementation.provider == "ime1_gemm_i8_v1"
+        else Layout()
+    )
+    if kernel.instruction.layout != layout:
         raise ValueError("the tile packer requires contiguous NK weights")
     op = kernel.instruction.op
     if array.ndim != rank or array.dtype != np.dtype(op.rhs) or not array.size:

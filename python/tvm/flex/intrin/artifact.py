@@ -131,7 +131,13 @@ def _context(state, compiler):
 def _abi_types(entry):
     abi = entry.abi
     acc = "float" if abi.accumulator == "float32" else "i32"
-    types = {"a": "ptr", "b": "ptr", "acc": acc if abi.passing == "value" else "ptr"}
+    types = {
+        "a": "ptr",
+        "b": "ptr",
+        "acc": acc if abi.passing == "value" else "ptr",
+        "lda": "i64",
+        "ldc": "i64",
+    }
     return ("void" if abi.returns == "void" else acc), [types[k] for k in abi.order]
 
 
@@ -150,6 +156,11 @@ def canonicalize(text, symbol, context, entry):
     types = [p.strip().split()[0] for p in params.split(",") if p.strip()]
     if (result.split()[-1], types) != _abi_types(entry):
         raise ValueError("LLVM function ABI disagrees with the catalog")
+    if entry.implementation.provider == "ime1_gemm_i8_v1":
+        from .ime1 import SYMBOL
+
+        if f"call void @{SYMBOL}(" not in text:
+            raise ValueError("Clang did not emit the required IME1 update")
     if entry.implementation.provider == "rvv_multi_i8_v1" and "@llvm.riscv.vwmacc." not in text:
         raise ValueError("Clang did not emit the required vwmacc intrinsic")
     if entry.implementation.provider == "arm_smlad_v1" and "@llvm.arm.smlad(" not in text:

@@ -85,6 +85,21 @@ def _rvv_multi_lines():
     yield "__riscv_vse32_v_i32m1(acc, sum, 4);"
 
 
+def _ime1_lines():
+    # Keep the leaf ABI independent of matrix dimensions. Only the small
+    # noncompact row slices need gathering. The weights arrive prepacked.
+    from .ime1 import SYMBOL
+
+    yield "int8_t tile_a[32] __attribute__((aligned(32)));"
+    yield "int32_t tile_c[16] __attribute__((aligned(32)));"
+    for row in range(4):
+        yield f"__builtin_memcpy(tile_a + {row*8}, a + {row} * lda, 8);"
+        yield f"__builtin_memcpy(tile_c + {row*4}, acc + {row} * ldc, 4 * sizeof(*acc));"
+    yield f"{SYMBOL}(tile_a, b, tile_c);"
+    for row in range(4):
+        yield f"__builtin_memcpy(acc + {row} * ldc, tile_c + {row*4}, 4 * sizeof(*acc));"
+
+
 def source_code(kernel, symbol, *, external=False):
     """Emit one guarded definition. Match the typed pointer ABI used by TVM C forward declarations."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
@@ -98,6 +113,8 @@ def source_code(kernel, symbol, *, external=False):
     args = {
         "a": f"{_CTYPES[abi.lhs]}* a_ptr",
         "b": f"{_CTYPES[abi.rhs]}* b_ptr",
+        "lda": "int64_t lda",
+        "ldc": "int64_t ldc",
         "acc": f"{out} acc" if value else f"{out}* acc",
     }
     signature = ", ".join(args[name] for name in abi.order)
@@ -117,12 +134,19 @@ def source_code(kernel, symbol, *, external=False):
         "#ifdef __cplusplus",
         'extern "C" {',
         "#endif",
-        f"{prefix}{out if value else 'void'} {symbol}({signature}) {{",
     ]
+    if provider == "ime1_gemm_i8_v1":
+        from .ime1 import OBJECT_SHA256, SYMBOL
+
+        lines.append(f"/* Native object SHA256 {OBJECT_SHA256} */")
+        lines.append(f"extern void {SYMBOL}(const int8_t*, const int8_t*, int32_t*);")
+    lines.append(f"{prefix}{out if value else 'void'} {symbol}({signature}) {{")
     for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
         t = _CTYPES[dtype]
         lines.append(f"  const {t}* {name} = {name}_ptr;")
-    if provider == "rvv_multi_i8_v1":
+    if provider == "ime1_gemm_i8_v1":
+        body = _ime1_lines()
+    elif provider == "rvv_multi_i8_v1":
         body = _rvv_multi_lines()
     elif provider == "arm_smlad_v1":
         body = _smlad_lines()

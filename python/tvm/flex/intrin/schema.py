@@ -151,7 +151,12 @@ class ABI(Record):
     noalias: bool = False
 
     def _check(self):
-        if sorted(self.order) != ["a", "acc", "b"]:
+        # For a strided matrix update the final two values are element strides,
+        # not byte offsets. The packed NK operand is always contiguous.
+        if self.order == ("a", "b", "acc", "lda", "ldc"):
+            if self.passing != "pointer":
+                raise ValueError("matrix strides require an accumulator pointer")
+        elif sorted(self.order) != ["a", "acc", "b"]:
             raise ValueError("argument order must enumerate a, b and acc once")
         if (self.passing, self.returns) not in (("value", "value"), ("pointer", "void")):
             raise ValueError("incompatible accumulator passing and return type")

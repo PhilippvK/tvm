@@ -121,7 +121,7 @@ def test_scalar_and_request_evidence():
     assert layer.workload_id == report.occurrences[0].workload_id
     assert not layer.scalar_errors and not layer.rewrite_blockers
     assert not layer.eligible_families
-    assert "no registered kernel" in result.resolution.unavailable["ime1"]
+    assert "affinity" in result.resolution.unavailable["ime1"]
     assert result.require_scalar() is result
 
 
