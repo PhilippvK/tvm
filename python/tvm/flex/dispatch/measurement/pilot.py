@@ -19,6 +19,7 @@
 
 from dataclasses import dataclass, replace
 import hashlib
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Tuple
@@ -95,7 +96,7 @@ class _Limits:
     max_argument_bytes: int = 1024
 
 
-def _cases(base):
+def _cases(base, packing=None):
     x = np.arange(-13, 11, dtype="int8").reshape(3, 8)
     w = np.arange(32, dtype="int8").reshape(4, 8)
     weights = (w, w + 1, w - 18)
@@ -110,7 +111,11 @@ def _cases(base):
         task = tasks[link.task]
         weight = weights[index]
         if task.packing:
-            weight = pack_weight(weight, catalog.get(task.kernel.id))
+            spec = catalog.get(task.kernel.id)
+            start = time.perf_counter_ns() if packing is not None else None
+            weight = pack_weight(weight, spec)
+            if packing is not None:
+                packing[link.variant] = time.perf_counter_ns() - start
         case = Case((x, weight), (expected[index],))
         if link.task in base.search_tasks:
             cases[link.task] = case
@@ -120,7 +125,7 @@ def _cases(base):
     return model, cases, controls
 
 
-def prepare(root, contract, backend, partition):
+def prepare(root, contract, backend, partition, *, packing=None):
     """Reject altered inputs, layouts or emitted TIR before a paid submission."""
     if not isinstance(contract, p.Contract) or contract.queue != QUEUE:
         raise ValueError("unexpected pilot queue commitment")
@@ -140,7 +145,7 @@ def prepare(root, contract, backend, partition):
         toolchain=_digest("measurement.toolchain", contract.toolchain),
     )
     _host_config(base)
-    reference, cases, controls = _cases(base)
+    reference, cases, controls = _cases(base, packing)
     bound = Bound(
         condition,
         _digest("measurement.study", base.study),
