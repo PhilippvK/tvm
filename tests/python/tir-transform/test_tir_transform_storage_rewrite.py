@@ -25,6 +25,20 @@ from tvm.driver.build_module import schedule_to_module
 from tvm.script import tir as T
 
 
+def test_storage_rewrite_rank_zero_constant():
+    """A returned scalar has no innermost dimension to vectorize."""
+
+    @T.prim_func
+    def read_scalar(output: T.Buffer((1,), "int32")):
+        data = T.allocate_const([-73], "int32", [])
+        scalar = T.Buffer((), "int32", data=data)
+        output[0] = scalar[()]
+
+    mod = tvm.IRModule.from_expr(read_scalar)
+    rewritten = tvm.tir.transform.StorageRewrite()(mod)
+    tvm.ir.assert_structural_equal(rewritten["read_scalar"], read_scalar)
+
+
 def test_storage_share():
     m = te.var("m")
     l = te.var("l")

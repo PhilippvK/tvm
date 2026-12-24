@@ -1083,6 +1083,10 @@ struct BufferVarInfo {
   std::unordered_set<DataType> scalar_read_dtype;
 
   DataType get_preferred_dtype() const {
+    // A rank-zero AllocateConst has no last dimension to analyze or resize.
+    if (!extent.defined()) {
+      return element_dtype;
+    }
     std::unordered_set<DataType> base_access_dtype;
     for (auto dtype : access_dtype) {
       base_access_dtype.insert(dtype.element_of());
