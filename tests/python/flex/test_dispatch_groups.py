@@ -322,3 +322,13 @@ def test_fixed_cpu_ids_require_verified_deployment_and_budget(device):
         extract(device, resources=reversed_cpu, call_cpu_ids={"call0": SUB})
     ex = extract(device, resources=reversed_cpu, call_cpu_ids={"call0": (7, 4, 2), "call1": (0, 2)})
     assert {t.execution.cpu_ids for t in ex.study.tasks} == {(7, 4, 2), (0, 2), ALL[::-1]}
+
+
+def test_grouped_full_range_clip_preserves_copy(device):
+    x = relay.var("x", shape=(1, 16), dtype="int8")
+    ex = extract(device, tvm.IRModule.from_expr(relay.clip(x, -128, 127)))
+    out = fc.build_default(ex)
+    saved = out.flex_manifest
+    f = next(iter(out.function_metadata[saved.invocations[0].symbol].tir_primfuncs.values()))
+    assert len(f.buffer_map) == 2 and tuple(map(int, f.attrs["tir.cpu_affinity"])) == (0,)
+    assert fc.build_default(ex, replay=saved).flex_manifest == saved

@@ -121,3 +121,17 @@ def test_identical_source_bytes_keep_required_independent_invocations():
     a, b, c = [i for i, _, _ in graph["heads"]]
     assert a == c and a != b
     assert graph["nodes"][a]["attrs"]["func_name"] == graph["nodes"][b]["attrs"]["func_name"]
+
+
+@pytest.mark.parametrize("clip", [True, False])
+def test_simplified_identity_keeps_output_buffer(clip):
+    # TFLite fused ReLU can clip to the entire representable INT8 range.
+    x = tvm.relay.var("x", shape=(1, 256), dtype="int8")
+    expr = tvm.relay.clip(x, -128, 127) if clip else tvm.relay.cast(x, "int8")
+    ex = extract(tvm.IRModule.from_expr(expr))
+    task = get_task(ex, "call0.default")
+    prim = ex.tasks[task.id].dispatched[0]["main"]
+    assert len(prim.buffer_map) == 2
+    data = np.arange(-128, 128, dtype="int8").reshape(1, 256)
+    for build in (fc.build_default, fc.build_trivial):
+        run(build(ex), data, [data])

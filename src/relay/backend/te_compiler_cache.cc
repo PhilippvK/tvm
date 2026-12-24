@@ -1128,11 +1128,16 @@ std::tuple<Array<te::Tensor>, Array<runtime::NDArray>, std::string> LowerTECompu
     bool return_inputs) {
   LowerToTECompute lower_te_compute(target, constant_name_supply);
   Array<te::Tensor> outputs = lower_te_compute.Lower(source_func);
-  // Following ScheduleBuilder, remove placeholder ops from outputs.
+  // A simplified FLEX primitive can return its input (e.g. a redundant clip).
+  // Match ScheduleBuilder's explicit copy so extraction and fixed replay have
+  // the same output buffers. Preserve legacy extraction on other devices.
+  const bool flex = target->GetAttr<String>("device").value_or("") == "flex_cpu";
   tvm::Array<te::Tensor> tensor_outs;
   for (const auto& tensor : outputs) {
     if (!tensor->op.as<te::PlaceholderOpNode>()) {
       tensor_outs.push_back(tensor);
+    } else if (flex) {
+      tensor_outs.push_back(topi::identity(tensor));
     }
   }
 
