@@ -24,4 +24,4 @@ from .kernel import kernel_trace
 from .choices import Alternative, Group, Implementation
 from .source import SourceMap
 from .audit import Invocation, Manifest
-from .parallel import CPUDeployment
+from .parallel import CPUDeployment, run_grouped

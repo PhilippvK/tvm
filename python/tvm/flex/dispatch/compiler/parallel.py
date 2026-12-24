@@ -194,3 +194,19 @@ def fixed_program(ex, task, original):
     sch.decompose_reduction(block, ro)
     sch.tensorize(ii, binding.name, preserve_unit_iters=False)
     return ir.IRModule({"main": sch.mod["main"].with_cpu_affinity(expected.cpu_ids)})
+
+
+def run_grouped(module, **inputs):
+    """Run one synchronous GraphModule with an exclusive, initially unbound CPU pool.
+
+    Always restore the caller and all participating workers, including on an
+    exception. Use on the same thread that owns the pool. Do not nest calls.
+    Native applications must similarly invoke runtime.ResetCPUAffinity on
+    both exit paths. Calling a graph executor directly leaves the group bound.
+    """
+    from tvm import runtime
+
+    try:
+        return module.run(**inputs)
+    finally:
+        runtime.reset_cpu_affinity()

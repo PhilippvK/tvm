@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Opt-in extraction of complete, serial FLEX alternatives from a private Relay graph."""
+"""Extract serial FLEX alternatives or fixed CPU groups from a private Relay graph."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -30,6 +30,7 @@ from tvm.relay.backend import Executor, Runtime
 from tvm.tir.analysis import estimate_tir_flops
 
 from ..._schema import _Node, canonical_json
+from ...target.execution import GroupResolution
 from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
@@ -37,7 +38,6 @@ from .materialize import Primitive, conversion_primitive, finish, primitive
 from .choices import groups_for
 from .source import SourceMap, prepare
 from .parallel import CPUDeployment, group_plan
-from ...target.execution import GroupResolution
 
 
 if TYPE_CHECKING:
@@ -233,7 +233,9 @@ def extract(
     The caller must implement the declared pinning before executing a
     serial factory. A CPUDeployment explicitly opts into fixed, guarded
     CPU groups. It requires a verified topology and does not create search
-    tasks or timing records.
+    tasks or timing records. Link the selected factory.flex_objects at
+    export. Call run_grouped for synchronous Python graph execution or
+    reset the native CPU pool on every exit path.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":

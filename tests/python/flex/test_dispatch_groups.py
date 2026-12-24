@@ -205,3 +205,28 @@ def test_grouped_scalar_fallback(device, kwargs):
     llvm = factory.get_lib().get_source("ll")
     assert ime1.SYMBOL not in llvm and "flex_uk_" not in llvm
     assert "runtime.BindCPUGroup" in llvm
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_run_grouped_always_resets_on_the_caller(monkeypatch, fail):
+    import threading
+
+    calls = []
+    caller = threading.get_ident()
+
+    class Executor:
+        def run(self, **kwargs):
+            calls.append((threading.get_ident(), kwargs))
+            if fail:
+                raise RuntimeError("controlled failure")
+            return "ok"
+
+    monkeypatch.setattr(
+        tvm.runtime, "reset_cpu_affinity", lambda: calls.append((threading.get_ident(), "reset"))
+    )
+    if fail:
+        with pytest.raises(RuntimeError, match="controlled failure"):
+            fc.run_grouped(Executor(), x=1)
+    else:
+        assert fc.run_grouped(Executor(), x=1) == "ok"
+    assert calls == [(caller, {"x": 1}), (caller, "reset")]
