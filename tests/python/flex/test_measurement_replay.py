@@ -101,3 +101,34 @@ def test_untimed_start_never_enters_a_clock_domain(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="unapproved|untimed"):
         workers.clock(root)
     assert not (root / "clock-debit.json").exists()
+
+
+def test_untimed_start_primes_every_plan_and_keeps_clock_closed(tmp_path, monkeypatch):
+    root = tmp_path / "proof"
+    monkeypatch.setenv("TVM_BIND_THREADS", "0")
+    domain = p.Contract(w.CHECK, {"host": "test"}, host.toolchain(), pilot.QUEUE)
+    w.initialize(root, domain, fixture)
+    calls = []
+    monkeypatch.setattr(host, "assert_worker", lambda: None)
+    monkeypatch.setattr(w, "verify_check", lambda directory, tools: calls.append("verified"))
+    monkeypatch.setattr(
+        w, "prepare", lambda directory, d, backend, mode: calls.append((backend, mode))
+    )
+    monkeypatch.setattr(workers, "_bridge", lambda directory: calls.append("loaded"))
+    assert workers.start(root, True) == os.getpid()
+    assert calls == ["verified", *w.CONDITIONS, "loaded"]
+    with pytest.raises(ValueError, match="unapproved|untimed"):
+        workers.clock(root)
+    assert not (root / "clock-debit.json").exists()
+    assert not list((root / "charges").iterdir())
+
+
+def test_worker_preflight_rejects_a_measured_domain(tmp_path, monkeypatch):
+    root = tmp_path / "measured"
+    w.initialize(
+        root, p.Contract("host-serial-1", {"host": "test"}, host.toolchain(), pilot.QUEUE), fixture
+    )
+    monkeypatch.setattr(host, "assert_worker", lambda: None)
+    with pytest.raises(ValueError, match="unapproved|untimed"):
+        workers.start(root, True)
+    assert not (root / "worker.json").exists()

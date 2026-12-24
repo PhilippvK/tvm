@@ -91,9 +91,9 @@ class Process:
 
 
 @lru_cache(maxsize=1)
-def _domain(root):
+def _domain(root, preflight):
     domain = w.read_contract(root)
-    if domain.run == w.CHECK or canonical_json(host.toolchain()) != canonical_json(
+    if (domain.run == w.CHECK) != preflight or canonical_json(host.toolchain()) != canonical_json(
         domain.toolchain
     ):
         raise ValueError("unapproved measurement domain or toolchain")
@@ -101,13 +101,13 @@ def _domain(root):
 
 
 @lru_cache(maxsize=4)
-def _study(root, backend, mode):
-    return w.prepare(root, _domain(root), backend, mode)
+def _study(root, backend, mode, preflight):
+    return w.prepare(root, _domain(root, preflight), backend, mode)
 
 
 def _admitted(root):
     host.assert_worker()
-    domain = _domain(root)
+    domain = _domain(root, False)
     host.Admission(**domain.host["admission"]).require()
     if host.policy() != domain.host["policy"]:
         raise ValueError("changed frequency policy")
@@ -121,11 +121,15 @@ def _bridge(root):
     return native.Bridge(path)
 
 
-def start(root):
-    """Prime all study descriptions outside the observations and assert the live CPU."""
-    _admitted(root)
+def start(root, preflight=False):
+    """Exercise the same pool, planner and bridge startup before charging any attempts."""
+    if preflight:
+        host.assert_worker()
+        w.verify_check(root, _domain(root, True).toolchain)
+    else:
+        _admitted(root)
     for backend, mode in w.CONDITIONS:
-        _study(root, backend, mode)
+        _study(root, backend, mode, preflight)
     _bridge(root)
     host.assert_worker()
     return os.getpid()
@@ -200,7 +204,7 @@ def build(root, item):
     """An ordinary build can reuse a compiler. Each winner uses a fresh process."""
     if host.PAIR.intersection(os.sched_getaffinity(0)):
         raise ValueError("compiler overlaps the worker core")
-    study = _study(root, item.backend, w.partition(item))
+    study = _study(root, item.backend, w.partition(item), False)
     kwargs = {}
     if item.boundary == "graph" and item.label in p.PARTITIONS:
         report, database = frozen(root, study, item)
@@ -218,7 +222,7 @@ def execute(root, item, calibrate):
         raise ValueError("held-out graphs require frozen assignments")
     path = trace(root, item, calibrate)
     clock_value = read_clock(root)
-    study = _study(root, item.backend, w.partition(item))
+    study = _study(root, item.backend, w.partition(item), False)
     binary = w.binary(root, item)
     costs = {"pid": os.getpid(), "start_ns": time.monotonic_ns()}
     before = native.sibling_ticks()
@@ -244,3 +248,24 @@ def execute(root, item, calibrate):
         w.save(root / "calibration" / f"{item.group}.json", result)
     else:
         w.save(root / "raw" / f"{item.key}.json", result)
+
+
+def check_start(workspace, root):
+    """Rehearse the full worker startup in an untimed domain, without kernel calls."""
+    root = root.resolve()
+    tools = host.toolchain()
+    host.require_policy(tools)
+    proof = w.verify_check(root, tools)
+    with host.reserve(workspace), Process(pinned=True) as worker:
+        pid = worker.call(start, root, True, seconds=p.BUILD_SECONDS)
+        mask = worker.call(os.sched_getaffinity, 0, seconds=p.BUILD_SECONDS)
+        if mask != {p.CPU}:
+            raise ValueError("worker lost its pin after initialization")
+    return {
+        "preflight": proof["check"],
+        "pid": pid,
+        "cpus": tuple(sorted(mask)),
+        "plans": len(proof["plans"]),
+        "tvm_bind_threads": tools["tvm_bind_threads"],
+        "threads": tools["threads"],
+    }

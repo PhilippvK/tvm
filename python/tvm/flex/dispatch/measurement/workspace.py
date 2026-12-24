@@ -146,6 +146,7 @@ def check(root, fixture):
     domain = p.Contract(CHECK, {"host": "untimed-cpu"}, tools, pilot.QUEUE)
     initialize(root, domain, fixture)
     native.compile_bridge(root / "bridge.so")
+    save(root / "bridge.json", {"sha256": artifacts.digest(root / "bridge.so")})
     bridge = native.Bridge(root / "bridge.so")
     studies = {(b, m): prepare(root, domain, b, m, publish=True) for b, m in CONDITIONS}
     for item in checks():
