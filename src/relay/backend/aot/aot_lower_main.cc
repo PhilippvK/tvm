@@ -27,6 +27,8 @@
 #include <tvm/tir/builtin.h>
 #include <tvm/tir/transform.h>
 
+#include <limits>
+
 #include "../../op/call/call.h"
 #include "../../op/memory/device_copy.h"
 #include "../../op/memory/memory.h"
@@ -129,11 +131,7 @@ class ExprAllocator : public transform::DeviceAwareExprVisitor {
 
   void VisitExpr_(const TupleGetItemNode* op) final {
     Expr expr = GetRef<Expr>(op);
-    auto sids = GetStorage(op->tuple);
-    ICHECK_LT(static_cast<size_t>(op->index), sids->storage_ids.size());
-    expr_storage_map_[expr] =
-        StorageInfo({sids->storage_ids[op->index]}, {sids->virtual_devices[op->index]},
-                    {sids->storage_sizes_in_bytes[op->index]});
+    expr_storage_map_[expr] = GetTupleFieldStorage(op, GetStorage(op->tuple));
     AssignReturnSID(expr);
   }
 
@@ -211,6 +209,72 @@ std::tuple<StorageMap, std::vector<int>> CreateStorage(const Function& func) {
   return std::make_tuple(expr_allocator.GetStorageMap(), expr_allocator.GetReturnSIDs());
 }
 
+StorageInfo GetTupleFieldStorage(const TupleGetItemNode* op, const StorageInfo& tuple) {
+  // A field may itself be a tuple. Its Relay index is not a flattened storage index.
+  auto tuple_type = Downcast<TupleType>(op->tuple->checked_type());
+  ICHECK_GE(op->index, 0);
+  ICHECK_LT(static_cast<size_t>(op->index), tuple_type->fields.size());
+  auto width = [](const Type& field) {
+    return field.as<TensorTypeNode>() ? size_t{1} : FlattenTupleType(field).size();
+  };
+  size_t start = 0;
+  for (int i = 0; i < op->index; ++i) {
+    start += width(tuple_type->fields[i]);
+  }
+  size_t end = start + width(tuple_type->fields[op->index]);
+  auto slice = [start, end](const auto& values) {
+    ICHECK_LE(end, values.size());
+    return std::vector(values.begin() + start, values.begin() + end);
+  };
+  return StorageInfo(slice(tuple->storage_ids), slice(tuple->virtual_devices),
+                     slice(tuple->storage_sizes_in_bytes));
+}
+
+std::vector<OutputCopy> GetOutputCopies(const Function& func, const StorageMap& storage_map,
+                                        const std::vector<int>& return_sids) {
+  std::vector<OutputCopy> copies;
+  if (return_sids.size() < 2) return copies;
+
+  // Both on-demand allocators give each produced tensor a fresh ID. Tuples, projections
+  // and let bindings forward those IDs. This identity is valid before workspace reuse.
+  std::unordered_map<int, size_t> first;
+  for (size_t i = 0; i < return_sids.size(); ++i) {
+    auto [it, inserted] = first.emplace(return_sids[i], i);
+    if (!inserted) {
+      copies.push_back({it->second, i, 0});
+    }
+  }
+  if (copies.empty()) return copies;
+
+  // The allocator records the result of an ANF let chain on its terminal expression.
+  Expr result = IgnoreOnDevice(func->body);
+  while (const auto* let = result.as<LetNode>()) {
+    result = IgnoreOnDevice(let->body);
+  }
+  auto it = storage_map.find(result);
+  ICHECK(it != storage_map.end()) << "Missing AOT result storage for " << PrettyPrint(result);
+  const StorageInfo& storage = it->second;
+  const auto types = FlattenTupleType(result->checked_type());
+  ICHECK_EQ(types.size(), return_sids.size());
+  ICHECK_EQ(storage->storage_ids.size(), types.size());
+  ICHECK_EQ(storage->storage_sizes_in_bytes.size(), types.size());
+  ICHECK_EQ(storage->virtual_devices.size(), types.size());
+  for (auto& copy : copies) {
+    size_t src = copy.source;
+    size_t dst = copy.destination;
+    ICHECK_EQ(storage->storage_ids[src], return_sids[src]);
+    ICHECK_EQ(storage->storage_ids[dst], return_sids[dst]);
+    ICHECK(storage->virtual_devices[src].same_as(storage->virtual_devices[dst]));
+    ICHECK_EQ(types[src]->dtype, types[dst]->dtype);
+    ICHECK_EQ(storage->storage_sizes_in_bytes[src], storage->storage_sizes_in_bytes[dst]);
+    copy.num_bytes = GetMemorySizeBytes(types[dst]->shape, types[dst]->dtype);
+    ICHECK_EQ(copy.num_bytes, static_cast<size_t>(storage->storage_sizes_in_bytes[dst]));
+    ICHECK_LE(copy.num_bytes, static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        << "AOT byte copies require a 32-bit loop extent";
+  }
+  return copies;
+}
+
 class AOTMainLowerer : public MixedModeVisitor {
  public:
   AOTMainLowerer(tvm::CompilationConfig config, CallType call_type)
@@ -280,6 +344,13 @@ class AOTMainLowerer : public MixedModeVisitor {
     CollectDeviceVariables(lowered_mod->GetAttr<Map<GlobalVar, String>>("device_contexts")
                                .value_or(Map<GlobalVar, String>()));
     VisitExpr(lowered_main_func->body);
+    // PackSid and returned inputs/constants write the first port. Finish all checked
+    // calls before reading that port to populate the remaining caller-owned buffers.
+    for (const auto& copy : GetOutputCopies(lowered_main_func, expr_storage_map_, return_sid_)) {
+      CopyToOutput(GetBufferVarForIO(input_vars_.size() + copy.destination),
+                   GetBufferVarForIO(input_vars_.size() + copy.source),
+                   /*pack_input=*/false, copy.num_bytes);
+    }
 
     // Remove the Relay main and replace it with the lowered TIR version
     lowered_mod->Remove(lowered_mod->GetGlobalVar("main"));

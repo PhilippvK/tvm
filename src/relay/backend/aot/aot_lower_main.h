@@ -39,6 +39,20 @@ using StorageMap =
 /*! \brief Exposed for testing, part of the implementation of AOTLowerMain */
 std::tuple<StorageMap, std::vector<int>> CreateStorage(const Function& func);
 
+/*! \brief Select all flattened tensors in the requested Relay tuple field. */
+StorageInfo GetTupleFieldStorage(const TupleGetItemNode* op, const StorageInfo& tuple);
+
+/*! \brief Copy one flattened AOT result into another caller-provided output buffer. */
+struct OutputCopy {
+  size_t source;
+  size_t destination;
+  size_t num_bytes;
+};
+
+/*! \brief Find additional ports for values returned more than once, before storage planning. */
+std::vector<OutputCopy> GetOutputCopies(const Function& func, const StorageMap& storage_map,
+                                        const std::vector<int>& return_sids);
+
 /*! \brief Lower the Relay main function into TIR for use with the AOT executor.
  *
  * This pass expects that all operators have already been lowered to TIR and

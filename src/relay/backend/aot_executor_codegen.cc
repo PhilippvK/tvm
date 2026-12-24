@@ -50,6 +50,7 @@
 #include "../op/call/call.h"
 #include "../op/memory/device_copy.h"
 #include "../transforms/device_aware_visitors.h"
+#include "./aot/aot_lower_main.h"
 #include "./name_transforms.h"
 #include "./te_compiler.h"
 #include "./utils.h"
@@ -159,11 +160,7 @@ class AOTOnDemandAllocator : public transform::DeviceAwareExprVisitor {
 
   void VisitExpr_(const TupleGetItemNode* op) final {
     Expr expr = GetRef<Expr>(op);
-    auto sids = GetStorage(op->tuple);
-    ICHECK_LT(static_cast<size_t>(op->index), sids->storage_ids.size());
-    storage_device_map_[expr] =
-        StorageInfo({sids->storage_ids[op->index]}, {sids->virtual_devices[op->index]},
-                    {sids->storage_sizes_in_bytes[op->index]});
+    storage_device_map_[expr] = aot::GetTupleFieldStorage(op, GetStorage(op->tuple));
     AssignReturnSid(expr);
   }
 
@@ -1220,6 +1217,14 @@ class AOTExecutorCodegen : public MixedModeVisitor {
       return arg_count;
     }();
     VisitExpr(lowered_main_func->body);
+    // PackSid and returned inputs/constants write the first port. Finish all checked
+    // calls before reading that port to populate the remaining caller-owned buffers.
+    for (const auto& copy :
+         aot::GetOutputCopies(lowered_main_func, storage_device_map_, return_sid_)) {
+      CopyToOutput(GetBufferVarForIO(input_vars_.size() + copy.destination),
+                   GetBufferVarForIO(input_vars_.size() + copy.source),
+                   /*pack_input=*/false, copy.num_bytes);
+    }
 
     // Create the runner function. Please note that the function is not legal yet
     // because the packed calls arguments are not wrapped in TVMValues. To make this happen we need
