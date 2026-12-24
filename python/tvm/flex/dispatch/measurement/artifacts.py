@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import subprocess
+import time
 from typing import Mapping, Optional, Tuple
 
 import tvm
@@ -219,13 +220,22 @@ def validate(folder, binary, study, item):
     return path
 
 
-def load(folder, binary, study, item, bridge):
-    """Bind the physical arrays and stage the inputs once, before the observation."""
+def load(folder, binary, study, item, bridge, *, costs=None):
+    """Separate dynamic loading and argument staging from steady-state intervals."""
     path = validate(folder, binary, study, item)
+    start = time.perf_counter_ns() if costs is not None else None
+    call = _bind(path, binary, study, item, bridge, costs)
+    if costs is not None:
+        costs["stage_ns"] = time.perf_counter_ns() - start - costs["load_ns"]
+    return call
+
+
+def _bind(path, binary, study, item, bridge, costs):
+    """Bind the physical arrays and stage the inputs once, before the observation."""
     if item.boundary == "graph":
         graph_json = (path.parent / "graph.json").read_text()
-        return native.graph(bridge, path, study.model, pilot.NAMES, graph_json)
-    module = tvm.runtime.load_module(str(path))
+        return native.graph(bridge, path, study.model, pilot.NAMES, graph_json, costs)
+    module = native.load_module(path, costs)
     if item.boundary == "tile":
         case, initial = pilot.tile_case(study.base.assessment.resolution, item.label)
         batch = native.Batch(case, max(p.COUNTS), initial=initial)

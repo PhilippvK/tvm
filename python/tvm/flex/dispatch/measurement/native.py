@@ -21,6 +21,7 @@ import ctypes as ct
 import json
 from pathlib import Path
 import subprocess
+import time
 
 import numpy as np
 import tvm
@@ -244,9 +245,13 @@ class Invocation:
         pointers = [ct.cast(a.handle, ct.c_void_p) for row in batch.arrays for a in row]
         self.handles = (ct.c_void_p * len(pointers))(*pointers)
         self.owners = []
+        self.reset_ns = 0
 
     def _call(self, number, timed):
+        start = time.perf_counter_ns() if timed else None
         self.batch.prepare(number)
+        if timed:
+            self.reset_ns += time.perf_counter_ns() - start
         data = (ct.c_int64 * 7)()
         old = sibling_ticks() if timed else 0
         if self.bridge.lib.run_block(
@@ -286,13 +291,22 @@ class Invocation:
         return self._call(number, True)
 
 
-def graph(bridge, path, case, input_names, graph_json):
+def load_module(path, costs):
+    """Charge only the dynamic load here. Binding and buffer costs are separate."""
+    started = time.perf_counter_ns() if costs is not None else None
+    module = tvm.runtime.load_module(str(path))
+    if costs is not None:
+        costs["load_ns"] = time.perf_counter_ns() - started
+    return module
+
+
+def graph(bridge, path, case, input_names, graph_json, costs=None):
     """Wire guarded buffers to unique graph entries, including packed constants."""
     from tvm.contrib.graph_executor import GraphModule
     from ..validation import Case
 
     graph_data = json.loads(graph_json)
-    module = tvm.runtime.load_module(str(path))
+    module = load_module(path, costs)
     executor = GraphModule(module["default"](tvm.cpu(0)))
     names = tuple(graph_data["nodes"][i]["name"] for i in graph_data["arg_nodes"])
     constants = tuple(name for name in names if name not in input_names)
