@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from ..._schema import _Node
+from .spatial import Im2Col
 from ..model import CONTROLS, ConvLayout, Region, _calls, _required, _unique
 
 
@@ -30,10 +31,13 @@ class Implementation(_Node):
 
     kernel: Optional[str] = None
     layout: Optional[ConvLayout] = None
+    im2col: Optional[Im2Col] = None
 
     def _check(self):
         if self.kernel is not None:
             _required(self, "kernel")
+            if self.im2col is not None:
+                raise ValueError("im2col cannot reuse a direct kernel contract")
 
 
 @dataclass(frozen=True)

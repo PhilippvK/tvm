@@ -115,6 +115,14 @@ def _bind(
 ):
     kernel = impl.kernel
     grouped = isinstance(assessment.resolution, GroupResolution)
+    options = dict(config, physical_workload=expr.physical) if impl.layout else dict(config)
+    scratch = private = 0
+    if impl.im2col is not None:
+        from .spatial import check_initializer
+
+        check_initializer(native.dispatched[0])
+        options["im2col"] = impl.im2col.to_dict()
+        scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
     task = Task.bind(
         assessment,
         "pending",
@@ -135,7 +143,9 @@ def _bind(
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
         disable_qnn_legalize=_LEGALIZE in config,
-        options=dict(config, physical_workload=expr.physical) if impl.layout else config,
+        options=options,
+        scratch_bytes=scratch,
+        private_bytes=private,
         layout=impl.layout,
     )
     return replace(task, id=f"{kernel or 'scalar'}.{mode}.{task.digest[:16]}")

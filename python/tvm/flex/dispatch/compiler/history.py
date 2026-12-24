@@ -30,6 +30,7 @@ from ..result import Result
 from ..selection import select as _select
 from .extraction import _tir_digest
 from .kernel import checked_binding
+from .spatial import patch_schedule
 from .source import SourceMap
 
 
@@ -275,6 +276,10 @@ def _resolve(ex, observations, database, baseline):
                         scheduled_mod, expected
                     ):
                         problems.append("generator_replay")
+                    elif "im2col" in task.options and not tvm.ir.structural_equal(
+                        scheduled_mod, patch_schedule(ex, task).mod
+                    ):
+                        problems.append("im2col_schedule")
                     else:
                         programs[o.id] = scheduled_mod
                         scheduled[o.id] = _tir_digest(scheduled_mod)
