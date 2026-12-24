@@ -76,3 +76,28 @@ def test_clean_compiler_and_excluded_setup_costs(tmp_path):
             invocation.check()
             assert cost["load_ns"] > 0 and cost["stage_ns"] > 0
             assert not (root / "clock.json").exists()
+
+
+def test_fresh_pool_retains_the_inherited_worker_mask(tmp_path, monkeypatch):
+    # Exercise TVM's first thread pool initialization in a real, separate interpreter.
+    if not host.PAIR < os.sched_getaffinity(0):
+        pytest.skip("approved CPU set unavailable")
+    for name in host.THREADS:
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("TVM_BIND_THREADS", "0")
+    with host.reserve(tmp_path), workers.Process(pinned=True) as worker:
+        for _ in range(2):
+            worker.call(host.assert_worker, seconds=15)
+            assert worker.call(os.sched_getaffinity, 0, seconds=5) == {p.CPU}
+
+
+def test_untimed_start_never_enters_a_clock_domain(tmp_path, monkeypatch):
+    root = tmp_path / "check"
+    monkeypatch.setenv("TVM_BIND_THREADS", "0")
+    w.initialize(
+        root, p.Contract(w.CHECK, {"host": "test"}, host.toolchain(), pilot.QUEUE), fixture
+    )
+    monkeypatch.setattr(host, "assert_worker", lambda: None)
+    with pytest.raises(ValueError, match="unapproved|untimed"):
+        workers.clock(root)
+    assert not (root / "clock-debit.json").exists()

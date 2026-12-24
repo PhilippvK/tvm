@@ -359,8 +359,7 @@ def read(root):
     ):
         return {"contract": domain, "accounting": info, "failures": failed, "comparisons": None}
     host.Admission(**domain.host["admission"]).require()
-    if any(v != "1" for v in domain.toolchain["threads"].values()):
-        raise ValueError("unexpected worker thread budget")
+    host.require_policy(domain.toolchain)
     host.Admission(**_json(root / "before-clock.json")).require()
     if info["wall"]["elapsed_us"] > p.WALL_SECONDS * 1e6:
         raise ValueError("pilot exceeded wall budget")

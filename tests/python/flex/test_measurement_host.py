@@ -87,3 +87,39 @@ def test_new_run_binding_is_not_a_synthetic_identity(monkeypatch):
     monkeypatch.setenv("TVM_NUM_THREADS", "2")
     with pytest.raises(ValueError, match="worker"):
         host.assert_worker()
+
+
+def test_first_thread_count_query_cannot_silently_change_affinity(monkeypatch):
+    for name in host.THREADS:
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("TVM_BIND_THREADS", "0")
+    mask = {p.CPU}
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(mask))
+
+    def initialize():
+        mask.clear()
+        mask.add(8)
+        return 1
+
+    monkeypatch.setattr(host.tvm.runtime, "num_threads", initialize)
+    with pytest.raises(ValueError, match="affinity"):
+        host.assert_worker()
+
+
+@pytest.mark.parametrize("binding", [None, "1"])
+def test_worker_must_own_its_pin(monkeypatch, binding):
+    for name in host.THREADS:
+        monkeypatch.setenv(name, "1")
+    if binding is None:
+        monkeypatch.delenv("TVM_BIND_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("TVM_BIND_THREADS", binding)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {p.CPU})
+    monkeypatch.setattr(host.tvm.runtime, "num_threads", lambda: 1)
+    with pytest.raises(ValueError, match="TVM_BIND_THREADS"):
+        host.assert_worker()
+
+
+def test_explicit_worker_placement_is_fingerprinted(monkeypatch):
+    monkeypatch.setenv("TVM_BIND_THREADS", "0")
+    assert host.toolchain()["tvm_bind_threads"] == "0"

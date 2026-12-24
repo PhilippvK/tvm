@@ -194,3 +194,21 @@ def test_pending_charges_left_in_terminal_log(tmp_path):
     assert run.summary()["failed"] == 3
     assert run.summary()["unused"] == 103
     assert len(list((root / "outcomes").glob("*.json"))) == 3
+
+
+def test_worker_failure_precedes_charges_and_builds(tmp_path, monkeypatch):
+    root = tmp_path / "check"
+    w.initialize(root, domain(), fixture)
+    run = e.Run(root, time.monotonic_ns())
+
+    def fail(_worker, fn, *_args, seconds):
+        assert fn is workers.start
+        raise ValueError("affinity changed")
+
+    monkeypatch.setattr(workers.Process, "call", fail)
+    monkeypatch.setattr(run, "build_queue", lambda _: pytest.fail("charged before worker check"))
+    with pytest.raises(ValueError, match="affinity"):
+        run.execute(set(range(36)))
+    assert not run.charged
+    assert not list((root / "charges").iterdir())
+    assert not (root / "clock-debit.json").exists()

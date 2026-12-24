@@ -191,13 +191,29 @@ def toolchain():
         "kernel": platform.release(),
         "libc": platform.libc_ver(),
         "threads": {key: os.environ.get(key) for key in THREADS},
+        "tvm_bind_threads": os.environ.get("TVM_BIND_THREADS"),
     }
 
 
+def require_policy(tools):
+    """The pilot owns placement. Do not let the TVM pool replace the inherited mask."""
+    if tools.get("tvm_bind_threads") != "0":
+        raise ValueError("worker requires TVM_BIND_THREADS=0 before importing TVM")
+    if any(tools["threads"].get(key) != "1" for key in THREADS):
+        raise ValueError("worker requires single-thread execution")
+
+
 def assert_worker():
-    if (
-        os.sched_getaffinity(0) != {p.CPU}
-        or tvm.runtime.num_threads() != 1
-        or any(os.environ.get(key) != "1" for key in THREADS)
-    ):
-        raise ValueError("worker requires pinned single-thread execution")
+    """The first runtime thread-count query can initialize and bind the local pool."""
+    require_policy({"tvm_bind_threads": os.environ.get("TVM_BIND_THREADS"), "threads": os.environ})
+    before = os.sched_getaffinity(0)
+    if before != {p.CPU}:
+        raise ValueError(
+            f"worker affinity before pool check {sorted(before)}, expected CPU {p.CPU}"
+        )
+    count = tvm.runtime.num_threads()
+    after = os.sched_getaffinity(0)
+    if after != before:
+        raise ValueError(f"worker affinity changed from {sorted(before)} to {sorted(after)}")
+    if count != 1:
+        raise ValueError(f"worker runtime thread count {count}, expected one")

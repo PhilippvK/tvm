@@ -239,14 +239,16 @@ class Run:
                 break
 
     def execute(self, allowed):
-        with workers.Process() as builder:
-            self.build_queue(builder)
-        if self.stopped:
-            self.cancel(self.stopped)
-            return
+        # Prove the worker can retain its mask through pool and study initialization
+        # before any candidate is submitted. Keep this same process for every call.
         with workers.Process(pinned=True) as worker:
             pid = worker.call(workers.start, self.root, seconds=self.limit(p.BUILD_SECONDS))
             w.save(self.root / "worker.json", {"pid": pid})
+            with workers.Process() as builder:
+                self.build_queue(builder)
+            if self.stopped:
+                self.cancel(self.stopped)
+                return
             reading = host.probe(allowed)
             w.save(self.root / "before-clock.json", reading)
             reading.require()
@@ -279,8 +281,7 @@ def launch(workspace, proof, fixture):
         reading.require()
         tools = host.toolchain()
         check = w.verify_check(Path(proof), tools)
-        if any(value != "1" for value in tools["threads"].values()):
-            raise ValueError("all host thread counts must be one")
+        host.require_policy(tools)
         begin = time.monotonic_ns()
         config = {
             "admission": reading.to_dict(),
