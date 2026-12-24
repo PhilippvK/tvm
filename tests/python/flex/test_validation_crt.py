@@ -103,12 +103,47 @@ def test_workspace_limit_checks_main_and_linked_storage(tmp_path, limit):
     assert result.conversions == 2 and len(result.crt.operators) == 4
 
 
-def test_repeated_output_port_must_be_materialized(tmp_path):
-    session = v.Session.create(crt(multiple=True), tmp_path / "study")
+@pytest.mark.parametrize("packed", [False, True])
+def test_repeated_output_port_must_be_materialized(tmp_path, packed):
+    spec = crt(multiple=True, packed=packed)
+    folder = tmp_path / "study"
+    session = v.Session.create(spec, folder)
     run_case(session)
     dest = tmp_path / "aliased.tar"
-    # The v0.18 AOT emitter never writes the fourth output of (a, b, c, a).
-    with pytest.raises(ValueError, match="output_mismatch.*3"):
+    result = session.verify(mlf=dest)
+    assert result.outputs == spec.contract.outputs
+    assert len(result.outputs) == 4 and result.outputs[0] == result.outputs[3]
+    assert len(result.manifest.invocations) == len(result.crt.operators) == 3
+    assert result.crt.inputs == ("x", "w") and result.crt.packed_bytes == 64
+    assert dest.is_file()
+    assert v.Session.resume(spec, folder).verify(expected=result) == result
+
+
+def test_missing_repeated_crt_output_blocks_publication(tmp_path, monkeypatch):
+    """Simulate a caller whose last port was left untouched, even when the runner succeeds."""
+    from tvm.flex.dispatch.validation import crt as linker
+
+    spec = crt(multiple=True)
+    session = v.Session.create(spec, tmp_path / "study")
+    run_case(session)
+    dest = tmp_path / "unwritten.tar"
+    original = linker._shim
+
+    def drop_last(interface, case):
+        last = len(case.inputs) + len(case.outputs) - 1
+        return f"""
+#define flex_invoke real_invoke
+{original(interface, case)}
+#undef flex_invoke
+int flex_invoke(void** ptr) {{
+  _Alignas(64) int32_t discard[{case.outputs[-1].size}];
+  ptr[{last}] = discard;
+  return real_invoke(ptr);
+}}
+"""
+
+    monkeypatch.setattr(linker, "_shim", drop_last)
+    with pytest.raises(ValueError, match="output_mismatch at argument or output 3"):
         session.verify(mlf=dest)
     assert not dest.exists()
 
