@@ -33,7 +33,10 @@ SEED = 71
 CPU, SIBLING = 1, 19
 WALL_SECONDS = 10800
 BUILD_SECONDS, OBSERVATION_SECONDS = 60, 30
-COUNTS = tuple(1 << i for i in range(9))
+# The native bridge supports larger batches for explicitly versioned experiments.
+# Keep the pilot's contract, reader and debit limit fixed at the original 256.
+NATIVE_COUNTS = tuple(1 << i for i in range(13))
+COUNTS = NATIVE_COUNTS[:9]
 WARMUP, REPEATS = 5, 20
 CLOCK_READS = 1000
 
@@ -179,8 +182,8 @@ class Block(_Node):
     sibling_ticks: int
     switches: int
 
-    def validate(self, number, threshold_ns=0):
-        if self.number != number or number not in COUNTS:
+    def validate(self, number, threshold_ns=0, *, counts=COUNTS):
+        if type(number) is not int or self.number != number or number not in counts:
             raise ValueError("unexpected block length")
         if (
             not self.pinned_before
