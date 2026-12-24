@@ -21,6 +21,7 @@ from functools import lru_cache
 import json
 import os
 import signal
+import time
 
 from tvm.contrib.popen_pool import PopenWorker
 from tvm.flex._schema import canonical_json
@@ -219,7 +220,7 @@ def execute(root, item, calibrate):
     clock_value = read_clock(root)
     study = _study(root, item.backend, w.partition(item))
     binary = w.binary(root, item)
-    costs = {"pid": os.getpid()}
+    costs = {"pid": os.getpid(), "start_ns": time.monotonic_ns()}
     before = native.sibling_ticks()
     call = None
     try:
@@ -233,6 +234,7 @@ def execute(root, item, calibrate):
         sampling.verify_trace(path, result)
         _admitted(root)
     finally:
+        costs["stop_ns"] = time.monotonic_ns()
         costs["sibling_ticks"] = native.sibling_ticks() - before
         costs["reset_ns"] = call.reset_ns if call is not None else None
         w.save(root / "costs" / f"{path.stem}.json", costs)

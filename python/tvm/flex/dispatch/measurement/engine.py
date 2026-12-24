@@ -209,6 +209,13 @@ class Run:
             complete = report.progress.completed == 20 and group not in self.blocked
             self.winners[key] = artifacts.digest(database / "report.json") if complete else None
         w.save(self.root / "frozen.json", self.winners)
+        w.save(
+            self.root / "barrier.json",
+            {
+                "sha256": artifacts.digest(self.root / "frozen.json"),
+                "stamp_ns": time.monotonic_ns(),
+            },
+        )
 
     def graphs(self, worker):
         if self.stopped:

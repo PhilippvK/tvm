@@ -119,6 +119,7 @@ def full_fixture(tmp_path_factory):
         run.sample_queue(worker)
         run.freeze()
         run.graphs(worker)
+        w.save(root / "end.json", run.summary())
         assert not run.stopped
         assert run.charged == list(p.order())
         assert len(run.completed) == 106
@@ -145,3 +146,23 @@ def test_freeze_and_four_clean_replays(full_fixture):
     data = json.loads((full_fixture / "frozen.json").read_text())
     assert len(set(data.values())) == 4 and all(data.values())
     assert len(list((full_fixture / "raw").glob("*.jsonl"))) == 112
+
+
+def test_audit_and_paired_summary(full_fixture):
+    from tvm.flex.dispatch.measurement import report
+
+    root = full_fixture
+    with pytest.raises(ValueError, match="measured"):
+        report.read(root)
+    info = report.inventory(root)
+    assert info["candidate_attempts"] == 80 and info["debited_calls"] == 106 * 102 + 6 * 7
+    summary = report._audit(root, w.read_contract(root), info)
+    assert len(summary["binaries"]) == 94
+    assert len(summary["conditions"]) == 4
+    for condition in summary["conditions"].values():
+        assert condition["comparison"]["serial_us"] == pytest.approx(1.2)
+        assert condition["comparison"]["graph_minus_serial_us"] == pytest.approx(-0.8)
+        assert len(condition["assignments"]) == 3
+    assert all(
+        v["union_minus_separate_us"] == 0 for rows in summary["paired"].values() for v in rows
+    )
