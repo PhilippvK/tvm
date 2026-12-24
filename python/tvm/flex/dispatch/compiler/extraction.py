@@ -95,7 +95,9 @@ def _abi(target, executor, runtime):
     )
 
 
-def _bind(assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config):
+def _bind(
+    assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config, resources
+):
     kernel = impl.kernel
     task = Task.bind(
         assessment,
@@ -109,6 +111,7 @@ def _bind(assessment, occurrence, native, expr, impl, mode, abi, numerical, proo
         numerical=numerical,
         equality="structural",
         kernel_id=kernel,
+        resources=resources,
         packing=expr.packing,
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
@@ -208,6 +211,7 @@ def extract(
     groups=(),
     conversion_us=None,
     desired_layout=None,
+    resources=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -218,6 +222,10 @@ def extract(
     disable_qnn_legalize controls target legalization of dense and conv2d
     together. QNN canonicalization is mandatory. By default inherit the
     surrounding rounding and legalization flags in a private pass context.
+
+    Optional Resources bind every task to the same deployment topology.
+    The caller must implement the declared pinning before executing a
+    serial factory. This parameter does not enable parallel schedules.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
@@ -230,12 +238,14 @@ def extract(
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
     if a.resolution.threads != 1:
         raise ValueError("FLEX planned lowering currently requires a serial target")
+    if resources is None:
+        resources = Resources(a.resolution.runtime.mode, 1, 0)
     snap = Snapshot.capture(
         a,
         compiler=str(tvm.support.libinfo()["GIT_COMMIT_HASH"]),
         toolchain=toolchain,
         protocol=protocol,
-        resources=Resources(a.resolution.runtime.mode, 1, 0),
+        resources=resources,
     )
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
@@ -297,6 +307,7 @@ def extract(
                     numerical,
                     reuse_proof,
                     options_for_task,
+                    resources,
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]

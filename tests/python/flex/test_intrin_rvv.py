@@ -99,3 +99,39 @@ def test_vector_update_import():
         canonicalize(
             generated.payload.replace("vwmacc", "other"), generated.symbol, generated.context, entry
         )
+
+
+def _extract(resources=None):
+    from tvm.flex.dispatch import compiler
+
+    kwargs = {} if resources is None else {"resources": resources}
+    return compiler.extract(
+        _graph(),
+        RVV,
+        numerical="int32-exact",
+        protocol="no-timing",
+        toolchain="rv64",
+        **kwargs,
+    )
+
+
+def test_heterogeneous_extraction_requires_verified_serial_placement():
+    from tvm.flex.dispatch import Resources, Study
+
+    ids = {"all": tuple(range(8)), "ime": (0, 1, 2, 3)}
+    resources = Resources("pinned-pool", 1, 0, ids, True)
+    with pytest.raises(ValueError, match="verified physical topology"):
+        _extract()
+    with pytest.raises(ValueError, match="pinning"):
+        _extract(replace(resources, pinning=False))
+    with pytest.raises(ValueError, match="duplicate entry in cpu_ids"):
+        _extract(replace(resources, topology={"all": (0, 0, 2, 3, 4, 5, 6, 7)}))
+    ex = _extract(resources)
+    assert ex.study.snapshot.resources == resources
+    assert Study.from_json(ex.study.to_json()) == ex.study
+    assert all(t.execution.cpu_ids == (0,) and t.execution.threads == 1 for t in ex.study.tasks)
+    assert {t.execution.family for t in ex.study.tasks} == {None, "rvv"}
+    assert {v.id for v in ex.study.variants if v.id.endswith(KERNEL)} == {"call0." + KERNEL}
+    other = _extract(replace(resources, topology={**ids, "all": tuple(reversed(ids["all"]))}))
+    assert all(t.execution.cpu_ids == (7,) for t in other.study.tasks)
+    assert not {t.id for t in ex.study.tasks} & {t.id for t in other.study.tasks}

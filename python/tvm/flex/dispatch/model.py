@@ -304,7 +304,16 @@ class Task(_Node):
 
     @classmethod
     def bind(
-        cls, assessment, name, calls, *, kernel_id=None, execution=None, reuse_proof=None, **kwargs
+        cls,
+        assessment,
+        name,
+        calls,
+        *,
+        kernel_id=None,
+        execution=None,
+        resources=None,
+        reuse_proof=None,
+        **kwargs,
     ):
         """Freeze content by default. Cross-constant reuse requires explicit external evidence."""
         report, resolution = assessment.report, assessment.resolution
@@ -317,8 +326,18 @@ class Task(_Node):
             entry = catalog.get(kernel_id)
             kernel = KernelRef(entry.id, entry.digest, entry.implementation.provider)
             family = entry.family
+        if resources is not None and execution is not None:
+            raise ValueError("specify either an execution plan or resources")
         if execution is None:
-            execution = plan_execution(resolution, threads=1, family=family)
+            if resources is None:
+                resources = Resources(resolution.runtime.mode, 1, 0)
+            execution = plan_execution(
+                resolution,
+                threads=1,
+                family=family,
+                topology=resources.topology or None,
+                pinning_supported=resources.pinning,
+            )
         return cls(name, bindings, execution, kernel=kernel, reuse_proof=reuse_proof, **kwargs)
 
     @property
