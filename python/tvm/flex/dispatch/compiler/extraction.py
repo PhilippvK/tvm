@@ -37,7 +37,7 @@ from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _di
 from .materialize import Primitive, conversion_primitive, finish, primitive
 from .choices import groups_for
 from .source import SourceMap, prepare
-from .parallel import CPUDeployment, group_plan
+from .parallel import CPUDeployment, group_plan, placements
 
 
 if TYPE_CHECKING:
@@ -75,6 +75,7 @@ class Extraction:
     _primitives: Mapping[Tuple[str, str], Primitive]
     generation: Optional["Manifest"] = None
     deployment: Optional[CPUDeployment] = None
+    call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
 
 
 def _tir_digest(mod):
@@ -99,7 +100,18 @@ def _abi(target, executor, runtime):
 
 
 def _bind(
-    assessment, occurrence, native, expr, impl, mode, abi, numerical, proof, config, resources
+    assessment,
+    occurrence,
+    native,
+    expr,
+    impl,
+    mode,
+    abi,
+    numerical,
+    proof,
+    config,
+    resources,
+    cpu_ids,
 ):
     kernel = impl.kernel
     grouped = isinstance(assessment.resolution, GroupResolution)
@@ -115,7 +127,9 @@ def _bind(
         numerical=numerical,
         equality="structural",
         kernel_id=kernel,
-        execution=group_plan(assessment.resolution, resources, kernel) if grouped else None,
+        execution=group_plan(assessment.resolution, resources, kernel, cpu_ids)
+        if grouped
+        else None,
         resources=None if grouped else resources,
         packing=expr.packing,
         reuse_proof=proof,
@@ -218,6 +232,7 @@ def extract(
     desired_layout=None,
     resources=None,
     deployment=None,
+    call_cpu_ids=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -236,6 +251,11 @@ def extract(
     tasks or timing records. Link the selected factory.flex_objects at
     export. Call run_grouped for synchronous Python graph execution or
     reset the native CPU pool on every exit path.
+
+    With a deployment, call_cpu_ids can map preserved source call IDs
+    (before constant folding) to ordered subsets of their eligible CPUs.
+    Omitted calls use the family default. Scalar calls use a single CPU.
+    Placement is part of task identity and checked again on replay.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
@@ -246,6 +266,7 @@ def extract(
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
+    call_cpu_ids = placements(call_cpu_ids, source, deployment)
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
     if deployment is not None:
@@ -326,6 +347,7 @@ def extract(
                     reuse_proof,
                     options_for_task,
                     resources,
+                    call_cpu_ids.get(names[name]),
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
@@ -367,6 +389,7 @@ def extract(
     return Extraction(
         source=source,
         deployment=deployment,
+        call_cpu_ids=call_cpu_ids,
         assessment=a,
         study=study,
         tasks=MappingProxyType(native_tasks),

@@ -230,3 +230,95 @@ def test_run_grouped_always_resets_on_the_caller(monkeypatch, fail):
     else:
         assert fc.run_grouped(Executor(), x=1) == "ok"
     assert calls == [(caller, {"x": 1}), (caller, "reset")]
+
+
+def test_fixed_cpu_ids_distinguish_repeated_workloads(device):
+    # A non-prefix ordered subset must survive sharing, code generation and replay.
+    ids = {"call1": [0, 2, 4, 6]}
+    xs = [relay.var(f"x{i}", shape=(1, 128), dtype="int8") for i in range(3)]
+    weight = relay.const(np.arange(8192, dtype="int8").reshape(64, 128))
+    ys = [relay.nn.dense(x, weight, out_dtype="int32") for x in xs]
+    mod = tvm.IRModule.from_expr(relay.Function(xs, relay.Tuple(ys)))
+    assert len(extract(device, mod).study.tasks) == 1
+    ex = extract(device, mod, call_cpu_ids=ids)
+    ids["call1"][0] = 7
+    assert ex.call_cpu_ids == {"call1": (0, 2, 4, 6)}
+    with pytest.raises(TypeError):
+        ex.call_cpu_ids["call0"] = SUB
+    tasks = {t.id: t for t in ex.study.tasks}
+    out = fc.build_default(ex)
+    saved = out.flex_manifest
+    uses = {item.call: item for item in saved.invocations}
+    assert len(tasks) == 2
+    assert uses["call0"].task == uses["call2"].task != uses["call1"].task
+    assert uses["call0"].symbol == uses["call2"].symbol != uses["call1"].symbol
+    for name, item in uses.items():
+        cpus = ex.call_cpu_ids.get(name, ALL)
+        plan = tasks[item.task].execution
+        assert (plan.threads, plan.cpu_ids) == (len(cpus), cpus)
+        fn = next(iter(out.function_metadata[item.symbol].tir_primfuncs.values()))
+        assert tuple(map(int, fn.attrs["tir.cpu_affinity"])) == cpus
+    fresh = extract(device, mod, call_cpu_ids={"call1": (0, 2, 4, 6)})
+    assert (
+        fc.build_default(fresh, replay=fc.Manifest.from_json(saved.to_json())).flex_manifest
+        == saved
+    )
+    for other in ({"call1": SUB}, {"call0": (0, 2, 4, 6)}, {}):
+        with pytest.raises(ValueError):
+            fc.build_default(extract(device, mod, call_cpu_ids=other), replay=saved)
+        with pytest.raises(ValueError, match="stale"):
+            fc.build_default(replace(ex, call_cpu_ids=other))
+
+
+def test_fixed_cpu_ids_use_original_call_names(device):
+    x = relay.var("x", shape=(1, 128), dtype="int8")
+    w = relay.reshape(relay.const(np.arange(8192, dtype="int8")), (64, 128))
+    mod = tvm.IRModule.from_expr(relay.nn.dense(x, w, out_dtype="int32"))
+    with pytest.raises(ValueError, match="preserved"):
+        extract(device, mod, call_cpu_ids={"call0": SUB})
+    ex = extract(device, mod, call_cpu_ids={"call1": SUB})
+    assert ex.source.preserved == {"call1": "call0"}
+    assert ex.study.tasks[0].execution.cpu_ids == SUB
+    assert fc.build_default(ex).flex_manifest.invocations[0].call == "call1"
+    with pytest.raises(ValueError, match="preserved"):
+        fc.build_default(replace(ex, call_cpu_ids={"call1": SUB, "call0": SUB}))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (),
+        {"call9": SUB},
+        {0: SUB},
+        {"call0": None},
+        {"call0": []},
+        {"call1": {0, 1}},
+        {"call0": (True,)},
+        {"call1": (0.0,)},
+        {"call0": (0, 0)},
+        {"call0": (2, 1)},
+        {"call0": (-1,)},
+        {"call0": (8,)},
+        {"call1": (0, 1, 2, 4)},
+        {"call1": ALL},
+    ],
+)
+def test_fixed_cpu_ids_reject_invalid_placements(device, bad):
+    with pytest.raises(ValueError):
+        extract(device, call_cpu_ids=bad)
+
+
+def test_fixed_cpu_ids_require_verified_deployment_and_budget(device):
+    with pytest.raises(ValueError, match="deployment"):
+        extract(None, target=TARGET.replace("cores=8", "cores=1"), call_cpu_ids={"call0": (0,)})
+    with pytest.raises(ValueError, match="threads"):
+        extract(device, target=TARGET.replace("cores=8", "cores=4"), call_cpu_ids={"call0": ALL})
+    with pytest.raises(ValueError, match="scalar"):
+        extract(device, graph((1,), n=3), call_cpu_ids={"call0": SUB})
+    ex = extract(device, graph((1,), n=3), call_cpu_ids={"call0": (6,)})
+    assert ex.study.tasks[0].execution.cpu_ids == (6,)
+    reversed_cpu = replace(CPU, topology={"all": tuple(reversed(ALL)), "ime": SUB})
+    with pytest.raises(ValueError, match="order"):
+        extract(device, resources=reversed_cpu, call_cpu_ids={"call0": SUB})
+    ex = extract(device, resources=reversed_cpu, call_cpu_ids={"call0": (7, 4, 2), "call1": (0, 2)})
+    assert {t.execution.cpu_ids for t in ex.study.tasks} == {(7, 4, 2), (0, 2), ALL[::-1]}

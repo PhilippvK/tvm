@@ -109,13 +109,32 @@ class CPUDeployment:
         return _assess(bound, original.report).require_scalar()
 
 
-def group_plan(state, resources, kernel):
-    """Use one worker for scalar control or the family's available hardware budget."""
+def placements(requested, source, deployment):
+    """Snapshot overrides by original call ID, before constants were folded."""
+    if requested is None:
+        return MappingProxyType({})
+    if not isinstance(requested, Mapping):
+        raise ValueError("call_cpu_ids must map preserved calls to CPU IDs")
+    if requested and deployment is None:
+        raise ValueError("call_cpu_ids requires a verified CPU deployment")
+    result = {}
+    for call, ids in requested.items():
+        if call not in source.preserved:
+            raise ValueError(f"expected a preserved source call, got {call!r}")
+        if not isinstance(ids, (tuple, list)):
+            raise ValueError(f"expected ordered CPU IDs for {call}")
+        result[call] = tuple(ids)
+    return MappingProxyType(result)
+
+
+def group_plan(state, resources, kernel, cpu_ids=None):
+    """Use a verified subset or the default worker budget for this call."""
     family = state.profile.catalog.get(kernel).family if kernel else None
     return plan_execution(
         state,
         family=family,
         threads=None if family else 1,
+        cpu_ids=cpu_ids,
         topology=resources.topology,
         pinning_supported=resources.pinning,
     )
@@ -158,14 +177,14 @@ def validate_weights(assessment, graph, bindings, tasks):
             raise ValueError(f"stale packed operand for {call.id}")
 
 
-def fixed_program(ex, task, original):
+def fixed_program(ex, task, original, cpu_ids):
     """Distribute complete output tiles. Each reduction stays with one worker."""
     from tvm import tir, ir
     from ...intrin.tensorize import register
 
     state = ex.assessment.resolution
     key = task.kernel.id if task.kernel else None
-    expected = group_plan(state, ex.study.snapshot.resources, key)
+    expected = group_plan(state, ex.study.snapshot.resources, key, cpu_ids)
     if (
         task.execution != expected
         or task.schedule != "fixed"

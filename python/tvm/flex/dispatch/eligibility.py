@@ -18,6 +18,7 @@
 """Recheck eligibility for each use of a task against its own source occurrences."""
 
 from ..target import plan_execution
+from ..target.execution import GroupResolution
 from .model import Binding
 from .layouts import conversions, physical_workload
 
@@ -35,6 +36,7 @@ def _execution(resolution, available, task):
             threads=plan.threads,
             topology=available.topology or None,
             pinning_supported=available.pinning,
+            cpu_ids=plan.cpu_ids if isinstance(resolution, GroupResolution) else None,
         )
     except ValueError as err:
         yield f"execution: {err}"

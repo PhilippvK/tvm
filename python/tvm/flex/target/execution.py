@@ -97,7 +97,13 @@ def _topology(core, supplied):
 
 
 def plan_execution(
-    resolution: Resolution, *, family=None, threads=None, topology=None, pinning_supported=False
+    resolution: Resolution,
+    *,
+    family=None,
+    threads=None,
+    topology=None,
+    pinning_supported=False,
+    cpu_ids=None,
 ):
     """Plan a scalar or requested family under the target's global thread budget.
 
@@ -105,6 +111,8 @@ def plan_execution(
     must fit both limits. Heterogeneous family plans require verified physical
     IDs and a runtime adapter capable of pinning, even with one worker. Callers
     must separately check kernel availability before executing a family.
+    A verified deployment can restrict a call to an ordered subset of
+    its eligible group. Selection does not renumber the physical CPUs.
     """
     core = _topology(resolution.profile.core, topology)
     group = "all"
@@ -115,6 +123,26 @@ def plan_execution(
 
     selected = core if group == "all" else next(g for g in core.groups if g.name == group)
     limit = min(resolution.threads, selected.count or resolution.threads)
+    if cpu_ids is not None:
+        if not isinstance(resolution, GroupResolution) or topology is None or not selected.cpu_ids:
+            raise ValueError("explicit CPU selection requires verified deployment and topology")
+        if (
+            not isinstance(cpu_ids, (list, tuple))
+            or not cpu_ids
+            or any(type(i) is not int for i in cpu_ids)
+        ):
+            raise ValueError("an ordered nonempty sequence of CPU IDs is required")
+        cpu_ids = tuple(cpu_ids)
+        chosen = set(cpu_ids)
+        if tuple(i for i in selected.cpu_ids if i in chosen) != cpu_ids:
+            raise ValueError(f"CPU IDs must form an ordered subset of {group}")
+        if family is not None and not chosen.issubset(resolution.features.get(family, ())):
+            raise ValueError(f"unverified capability for selected CPUs in {group}")
+        if family is None and len(cpu_ids) != 1:
+            raise ValueError("a scalar call requires exactly one CPU")
+        if threads is not None and threads != len(cpu_ids):
+            raise ValueError("CPU count disagrees with requested threads")
+        threads = len(cpu_ids) if threads is None else threads
     if threads is None:
         threads = limit
     if type(threads) is not int or not 1 <= threads <= limit:
@@ -128,5 +156,5 @@ def plan_execution(
             raise ValueError(f"verified physical topology required for all CPUs and {group}")
         if pinning_supported is not True:
             raise ValueError("runtime adapter must support pinning")
-        ids = selected.cpu_ids[:threads]
+        ids = cpu_ids if cpu_ids is not None else selected.cpu_ids[:threads]
     return ExecutionPlan(resolution.digest, resolution.runtime, family, group, threads, ids)

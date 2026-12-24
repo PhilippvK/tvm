@@ -27,7 +27,7 @@ from ..layouts import Conversion
 from .extraction import _abi, _tir_digest
 from .history import checked_programs
 from .source import prepare
-from .parallel import CPUDeployment, fixed_program, validate_weights
+from .parallel import CPUDeployment, fixed_program, placements, validate_weights
 from .audit import Manifest, Use, audit, ordered_uses
 
 
@@ -48,6 +48,7 @@ class _Materializer:
         self.uses = {}
         self.expected = ()
         source_names = {live: name for name, live in ex.source.preserved.items()}
+        cpu_ids = placements(ex.call_cpu_ids, ex.source, ex.deployment)
         self.programs = {}
         abi = _abi(ex.target, ex.executor, ex.runtime)
         if any(t.abi != abi for t in tasks.values()):
@@ -82,7 +83,7 @@ class _Materializer:
                 if ex.deployment is not None:
                     if _tir_digest(original) != task.tir:
                         raise ValueError(f"stale input program for {task.id}")
-                    program = fixed_program(ex, task, original)
+                    program = fixed_program(ex, task, original, cpu_ids.get(source_names[name]))
                     scheduled = _tir_digest(program)
                 elif trivial:
                     # An identity trace has no transformations. Install the exact
