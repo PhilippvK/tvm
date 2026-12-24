@@ -1,0 +1,245 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""On-demand full-reduction microkernels for signed INT8 GEMM on X60.
+
+All functions follow the ordinary RV64 LP64D calling convention. The caller
+must verify VLEN=256 and the per-core extensions before scheduling a panel.
+B is packed offline in [N/n, K/step, n, step] order. The result is a
+row-major M x N matrix and each tile is written exactly once.
+"""
+
+from dataclasses import dataclass
+import subprocess
+
+
+@dataclass(frozen=True)
+class Panel:
+    """One register block. Unroll counts native reduction steps, not bytes."""
+
+    family: str
+    m: int
+    n: int
+    unroll: int
+
+    def __post_init__(self):
+        if not all(type(v) is int for v in (self.m, self.n, self.unroll)):
+            raise ValueError("integer panel dimensions required")
+        if self.family == "ime1":
+            valid = self.m in (4, 8) and self.n in (4, 8, 16) and self.unroll in (1, 2, 4)
+        elif self.family == "rvv":
+            valid = (
+                self.m in (1, 2, 4, 8)
+                and self.n in (8, 16, 32, 64)
+                and self.m * self.n <= 128
+                and self.unroll in (1, 2, 4, 8)
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"unsupported X60 register block {self}")
+
+    @property
+    def step(self):
+        return 8 if self.family == "ime1" else 1
+
+    def fits(self, m, n, k):
+        return all(
+            type(dim) is int and dim > 0 and dim % tile == 0
+            for dim, tile in ((m, self.m), (n, self.n), (k, self.step * self.unroll))
+        )
+
+    @property
+    def symbol(self):
+        return f"flex_x60_{self.family}_m{self.m}n{self.n}u{self.unroll}"
+
+    @property
+    def pack_symbol(self):
+        return f"flex_x60_interleave_{self.m}" if self.family == "ime1" else None
+
+
+def vmadot(dest, left, right):
+    """Signed IME1 encoding. The accumulator occupies one even register pair."""
+    if (
+        any(type(i) is not int or i < 0 or i >= 32 for i in (dest, left, right))
+        or dest % 2
+        or dest in (left & ~1, right & ~1)
+    ):
+        raise ValueError("invalid IME1 register allocation")
+    return 0xE200302B | dest << 7 | left << 15 | right << 20
+
+
+def _function(name, body):
+    lines = [".p2align 4", f".globl {name}", f".type {name}, @function", name + ":"]
+    lines.extend(line if line.endswith(":") else "    " + line for line in body)
+    lines.extend(["    ret", f".size {name}, .-{name}"])
+    return "\n".join(lines)
+
+
+def _zero(first):
+    yield "vsetvli t0, zero, e32, m8, ta, ma"
+    for r in range(first, 32, 8):
+        yield f"vmv.v.i v{r}, 0"
+
+
+def _pack(p):
+    # (row-major A, packed A, K). The source row stride is K bytes.
+    # Preserve the order of eight consecutive int8 elements as a single unit.
+    regs = ["a0", "a3", "a4", "a5", "a6", "a7", "t1", "t2"][: p.m]
+    for i in range(1, p.m):
+        yield f"add {regs[i]}, {regs[i-1]}, a2"
+    yield f".L{p.pack_symbol}:"
+    for i, reg in enumerate(regs):
+        yield f"ld t0, 0({reg})"
+        yield f"sd t0, {8*i}(a1)"
+        yield f"addi {reg}, {reg}, 8"
+    yield f"addi a1, a1, {8*p.m}"
+    yield "addi a2, a2, -8"
+    yield f"bnez a2, .L{p.pack_symbol}"
+
+
+def _ime(p):
+    # (interleaved A, packed B, row-major C, K, ldc). Registers v0..v15
+    # hold two operand banks. v16..v31 hold up to eight 4x4 accumulator pairs.
+    rows, cols = p.m // 4, p.n // 4
+    yield from _zero(16)
+    yield "vsetvli t0, zero, e8, m1, ta, ma"
+
+    def load(step):
+        bank = 8 * (step % 2)
+        yield f"vl{rows}re8.v v{bank}, (a0)"
+        yield f"vl{cols}re8.v v{bank+4}, (a1)"
+        yield f"addi a0, a0, {32*rows}"
+        yield f"addi a1, a1, {32*cols}"
+
+    def acc(i, j):
+        return 16 + 2 * (i * cols + j)
+
+    yield f".L{p.symbol}:"
+    yield from load(0)
+    for step in range(p.unroll):
+        if step + 1 < p.unroll:
+            yield from load(step + 1)
+        bank = 8 * (step % 2)
+        for i in range(rows):
+            for j in range(cols):
+                word = vmadot(acc(i, j), bank + i, bank + 4 + j)
+                # LLVM 18 supports R-format .insn but not GNU's raw .insn 4.
+                yield (
+                    f".insn r 0x2b, 3, 0x71, x{(word>>7)&31}, "
+                    f"x{(word>>15)&31}, x{(word>>20)&31}"
+                )
+    yield f"addi a3, a3, -{p.unroll*8}"
+    yield f"bnez a3, .L{p.symbol}"
+
+    # Each vector contains two contiguous rows of four int32 values.
+    yield "vsetivli zero, 4, e32, m1, ta, ma"
+    yield "slli a4, a4, 2"
+    for i in range(rows):
+        for j in range(cols):
+            yield f"addi t1, a2, {16*j}"
+            for half in range(2):
+                v = acc(i, j) + half
+                yield f"vslidedown.vi v0, v{v}, 4"
+                yield f"vse32.v v{v}, (t1)"
+                yield "add t1, t1, a4"
+                yield "vse32.v v0, (t1)"
+                if not half:
+                    yield "add t1, t1, a4"
+        if i + 1 < rows:
+            yield "slli t1, a4, 2"
+            yield "add a2, a2, t1"
+
+
+def _rvv(p):
+    # (row-major A, packed B, row-major C, K, ldc). Reuse each weight
+    # vector for all M rows. Extend operands before MAC to keep all sums i32.
+    width = p.n // 8
+    lmul = {8: "mf2", 16: "m1", 32: "m2", 64: "m4"}[p.n]
+    rows = ["a0", "a5", "a6", "a7", "t0", "t1", "t2", "t3"][: p.m]
+    yield from _zero(16)
+    yield f"vsetvli t0, zero, e16, {lmul}, ta, ma"
+    for i in range(1, p.m):
+        yield f"add {rows[i]}, {rows[i-1]}, a3"
+    yield f".L{p.symbol}:"
+    for step in range(p.unroll):
+        bank = (step % 2) * 8
+        yield f"vle8.v v{bank}, (a1)"
+        yield f"addi a1, a1, {p.n}"
+        yield f"lb t4, {step}({rows[0]})"
+        yield f"vsext.vf2 v{bank+4}, v{bank}"
+        for i in range(p.m):
+            if i + 1 < p.m:
+                yield f"lb t{5-i%2}, {step}({rows[i+1]})"
+            yield f"vwmacc.vx v{16+i*width}, t{4+i%2}, v{bank+4}"
+    for reg in rows:
+        yield f"addi {reg}, {reg}, {p.unroll}"
+    yield f"addi a3, a3, -{p.unroll}"
+    yield f"bnez a3, .L{p.symbol}"
+    yield "slli a4, a4, 2"
+    yield f"vsetvli t0, zero, e32, m{width}, ta, ma"
+    for i in range(p.m):
+        yield f"vse32.v v{16+i*width}, (a2)"
+        if i + 1 < p.m:
+            yield "add a2, a2, a4"
+
+
+def assembly(panels):
+    """Generate a deterministic set of position-independent functions."""
+    functions = {}
+    for p in panels:
+        functions[p.symbol] = _function(p.symbol, _ime(p) if p.family == "ime1" else _rvv(p))
+        if p.pack_symbol:
+            functions[p.pack_symbol] = _function(p.pack_symbol, _pack(p))
+    if not functions:
+        raise ValueError("empty X60 library")
+    return "\n".join(
+        [
+            ".text",
+            ".option push",
+            ".option norelax",
+            *(functions[name] for name in sorted(functions)),
+            ".option pop",
+            '.section .note.GNU-stack,"",@progbits',
+            "",
+        ]
+    )
+
+
+def assemble(panels):
+    """Cross-assemble locally. No native object is loaded into the host Python process."""
+    source = assembly(panels)
+    cmd = [
+        "clang-18",
+        "--target=riscv64-linux-gnu",
+        "-march=rv64gcv",
+        "-mabi=lp64d",
+        "-mno-relax",
+        "-fPIC",
+        "-c",
+        "-x",
+        "assembler",
+        "-",
+        "-o",
+        "-",
+    ]
+    proc = subprocess.run(
+        cmd, input=source.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
+    )
+    if proc.returncode:
+        raise ValueError("X60 assembly failed: " + proc.stderr.decode(errors="replace")[:500])
+    return proc.stdout
