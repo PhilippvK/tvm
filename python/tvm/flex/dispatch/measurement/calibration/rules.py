@@ -57,7 +57,7 @@ def specification():
     """Commit these decisions to every calibration deployment and preflight."""
     return dict(
         version="calibration-v1",
-        order=ANCHORS,
+        order=tuple(item.key for item in ANCHORS),
         counts=COUNTS,
         probes=PROBES,
         margin=MARGIN,
