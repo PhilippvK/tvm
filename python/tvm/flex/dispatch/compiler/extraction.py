@@ -186,14 +186,12 @@ def _policy(mod, pass_config, disable_qnn_legalize):
     return config
 
 
-def _infer(primitives):
-    # Apply only the passes required by these boundaries. A Sequential at
-    # opt_level=0 would silently skip the two QNN passes.
-    funcs = [p.function for p in primitives]
-    if any(
-        isinstance(fn.body, relay.Call) and str(fn.body.op.name).startswith("qnn.") for fn in funcs
-    ):
-        mod = tvm.IRModule({f"f{i}": fn for i, fn in enumerate(funcs)})
+def _infer_one(item):
+    """Infer a self-contained primitive independently of its siblings."""
+    fn = item.function
+    # A Sequential at opt_level=0 would silently skip the two QNN passes.
+    if isinstance(fn.body, relay.Call) and str(fn.body.op.name).startswith("qnn."):
+        mod = tvm.IRModule({"main": fn})
         for transform in (
             relay.transform.InferType(),
             relay.qnn.transform.Legalize(),
@@ -202,15 +200,19 @@ def _infer(primitives):
             relay.transform.FoldConstant(),
         ):
             mod = transform(mod)
-        funcs = [mod[f"f{i}"] for i in range(len(funcs))]
-    prepared = [finish(p, fn) for p, fn in zip(primitives, funcs)]
-    mod = tvm.IRModule({f"f{i}": p.function for i, p in enumerate(prepared)})
-    # The Relay build prefix also simplifies redundant casts at opt_level=0.
-    # Run it on each finalized primitive before committing to its TIR identity.
-    typed = relay.transform.InferType()(mod)
+        fn = mod["main"]
+    prepared = finish(item, fn)
+    # Match the build prefix, including redundant casts. SimplifyExpr can
+    # revisit the whole module for each function. These are closed Relay
+    # functions, so the extra work on unrelated alternatives is unnecessary.
+    typed = relay.transform.InferType()(tvm.IRModule({"main": prepared.function}))
     typed = relay.transform.SimplifyExpr()(typed)
     typed = relay.transform.InferType()(typed)
-    return [replace(p, function=typed[f"f{i}"]) for i, p in enumerate(prepared)]
+    return replace(prepared, function=typed["main"])
+
+
+def _infer(primitives):
+    return [_infer_one(item) for item in primitives]
 
 
 def _lower(bodies, target, config):
