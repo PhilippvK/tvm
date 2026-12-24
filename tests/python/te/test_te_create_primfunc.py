@@ -814,7 +814,8 @@ def test_with_var_input():
     _check_workload(te_slice_with_var_input, tir_slice_with_var_input, index_dtype_override="int64")
 
 
-def test_loop_aware_initial_value():
+@pytest.mark.parametrize("explicit_init", [False, True])
+def test_loop_aware_initial_value(explicit_init):
     """Test initial value aware of spatial iter position"""
 
     @T.prim_func
@@ -836,17 +837,35 @@ def test_loop_aware_initial_value():
         data = te.placeholder((5, 5), "float32", "a")
         init = te.placeholder((5,), "float32", "b")
         ax = te.reduce_axis((0, 5), "ax")
-        sum_red = te.compute(
-            (5,),
-            lambda i: te.comm_reducer(
-                lambda x, y: x + y,
-                lambda t: init[i],
-            )(data[i, ax], axis=[ax]),
-            name="sum_red",
-        )
+
+        def reduction(i):
+            if explicit_init:
+                return te.sum(data[i, ax], axis=[ax], init=init[i])
+            return te.comm_reducer(lambda x, y: x + y, lambda t: init[i])(data[i, ax], axis=[ax])
+
+        sum_red = te.compute((5,), reduction, name="sum_red")
         return [data, init, sum_red]
 
     _check_workload(te_workload, tir_workload)
+
+
+def test_explicit_reduction_initializers():
+    """Each result of a tuple reducer has its own explicit initial value."""
+    data = te.placeholder((3, 5), "int32", "data")
+    axis = te.reduce_axis((0, 5), "k")
+    combine = te.comm_reducer(
+        lambda a, b: (a[0] + b[0], a[1] + b[1]),
+        lambda t0, t1: (tir.const(0, t0), tir.const(0, t1)),
+    )
+    pair = te.compute(
+        (3,),
+        lambda i: combine((data[i, axis], data[i, axis] * 2), axis=axis, init=(7, -3)),
+        name="pair",
+    )
+    func = te.create_prim_func([data, *pair])
+    sch = tir.Schedule(func)
+    init = sch.get(sch.get_block("pair")).init
+    assert [int(store.value) for store in init.seq] == [7, -3]
 
 
 def test_loop_aware_reducer_combiner():

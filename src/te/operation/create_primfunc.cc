@@ -268,10 +268,13 @@ BlockRealize GenerateBlockFromTensors(const te::ComputeOp& compute_op,
     // - In case there are multiple buffers, to avoid incorrect results, we create some intermediate
     //   variables and use LetStmts to bind the variables with "combiner(lhs, rhs)". After that, we
     //   then store the value of the variables into the target buffer positions.
+    // Match MakeReduction in compute_op.cc. An explicit initializer may
+    // depend on a spatial axis and must be remapped into the block domain.
+    const auto& initial = reduce->init.empty() ? reduce->combiner->identity_element : reduce->init;
+    ICHECK_EQ(initial.size(), n_buffers);
     for (int i = 0; i < n_buffers; ++i) {
       const Buffer& buffer = buffers[i];
-      PrimExpr identity = f_transform_and_remap(reduce->combiner->identity_element[i]);
-      init_stmts.push_back(BufferStore(buffer, identity, indices));
+      init_stmts.push_back(BufferStore(buffer, f_transform_and_remap(initial[i]), indices));
       PrimExpr value{nullptr};
       if (n_buffers > 1) {
         temp_vars.push_back(Var("v_" + buffer->name, PrimType(lhs[i].dtype())));
