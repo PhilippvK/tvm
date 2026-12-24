@@ -30,7 +30,7 @@ from .audit import Use, audit, ordered_uses
 
 
 class _Materializer:
-    def __init__(self, ex, plan, replayed):
+    def __init__(self, ex, plan, replayed, *, trivial=False):
         self.required = set()
         self.ex = ex
         tasks = {t.id: t for t in ex.study.tasks}
@@ -44,24 +44,41 @@ class _Materializer:
         if any(t.abi != abi for t in tasks.values()):
             raise ValueError("stale executor, target or runtime ABI")
         for region in ex.study.regions:
+            fallback = region.fallback
+            if trivial:
+                controls = [
+                    v.id
+                    for v in variants.values()
+                    if v.region == region.id and v.control == "trivial" and not v.blocked
+                ]
+                if len(controls) != 1:
+                    raise ValueError(f"{region.id} requires one eligible trivial control")
+                fallback = controls[0]
             for name in region.calls:
                 assignment = plan.result.assignments[name] if plan else None
-                vid = assignment.variant if assignment else region.fallback
+                vid = assignment.variant if assignment else fallback
                 if vid is None:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
                 task = tasks[step.task]
                 scheduled = None
-                if task.use_meta_schedule:
+                original = ex.tasks[task.id].dispatched[0]
+                if trivial:
+                    # An identity trace has no transformations. Install the exact
+                    # extracted module through the checked TIR replay path.
+                    if task.schedule != "identity" or _tir_digest(original) != task.tir:
+                        raise ValueError(f"invalid trivial control for {name}")
+                    scheduled = task.tir
+                elif task.use_meta_schedule:
                     if not assignment or assignment.record not in replayed:
                         raise ValueError(f"missing selected trace for {name}")
                     scheduled = plan.scheduled[assignment.record]
                 # Independent of the source ID and actual constant bytes. The latter
                 # are passed as operands and never substituted across occurrences.
                 code = _digest("code", (task.tir, task.abi, task.kernel, task.options, scheduled))
-                self.programs[code] = [ex.tasks[task.id].dispatched[0]]
+                self.programs[code] = [original]
                 if scheduled:
-                    self.programs[code].append(replayed[assignment.record])
+                    self.programs[code].append(original if trivial else replayed[assignment.record])
                 p = ex._primitives[vid, name]
                 function = p.function.with_attr("flex.code", code)
                 if scheduled:
@@ -159,8 +176,8 @@ class _Materializer:
         return relay.transform.InferType()(typed)
 
 
-def _build(ex, plan, replayed, mod_name):
-    builder = _Materializer(ex, plan, replayed)
+def _build(ex, plan, replayed, mod_name, *, trivial=False):
+    builder = _Materializer(ex, plan, replayed, trivial=trivial)
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
     with transform.PassContext(opt_level=0, config=config):
@@ -187,6 +204,11 @@ def _build(ex, plan, replayed, mod_name):
 def build_default(extraction, *, mod_name="default"):
     """Build the fixed baseline while isolating even a conflicting active database."""
     return _build(extraction, None, {}, mod_name)
+
+
+def build_trivial(extraction, *, mod_name="default"):
+    """Build the untuned identity control without manufacturing timing records."""
+    return _build(extraction, None, {}, mod_name, trivial=True)
 
 
 def build(extraction, selection, *, database=None, mod_name="default"):
