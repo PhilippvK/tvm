@@ -156,3 +156,67 @@ def test_fallback_and_mixed_family(tmp_path):
         ex = extract(graph(*shape), flags)
         assert ex.assessment.layers[0].selected == v.id
     assert extract(graph(8, 48, 13), flags).assessment.layers[0].selected is None
+
+
+def test_imported_rvv_panel(tmp_path):
+    # Reuse the known native RVV panel under a distinct imported symbol.
+    symbol = "flex_x60_ext_reference"
+    obj = x60.assemble([V])
+    import subprocess
+
+    data = subprocess.run(
+        ["llvm-objcopy-18", "--redefine-sym", f"{V.symbol}={symbol}", "-", "-"],
+        input=obj,
+        capture_output=True,
+        check=True,
+    ).stdout
+    imported = x60.ImportedPanel("rvv", 4, 32, 1, 4, symbol, hashlib.sha256(data).hexdigest())
+    entry = x60.kernel(imported, row_group=4)
+    flags = target(tmp_path, entry)
+    assert x60.panel_for(entry) == imported
+    mod = graph(64, 64, 128)
+    for payload in ({}, {"x60_import": obj}, {"x60_import": data[:-1]}):
+        with pytest.raises(ValueError, match="object"):
+            extract(mod, flags, objects=payload)
+    ex = extract(mod, flags, objects={"x60_import": data})
+    assert ex.assessment.layers[0].selected == entry.id
+    assert ex.assessment.resolution.object_digests["x60_import"] == imported.object_sha256
+    factory = fc.build_default(ex)
+    assert dict(factory.flex_objects) == {"x60_import": data}
+    assert symbol in factory.get_lib().get_source("ll")
+    assert fc.build_default(ex, replay=factory.flex_manifest).flex_manifest == factory.flex_manifest
+    with pytest.raises(ValueError, match="symbol"):
+        extract(
+            mod,
+            target(tmp_path, x60.kernel(replace(imported, symbol=symbol + "_bad"))),
+            objects={"x60_import": data},
+        )
+    with pytest.raises(ValueError, match="RV64"):
+        bad = replace(imported, object_sha256=hashlib.sha256(b"code").hexdigest())
+        extract(mod, target(tmp_path, x60.kernel(bad)), objects={"x60_import": b"code"})
+    with pytest.raises(ValueError, match="VLEN"):
+        extract(mod, flags, objects={"x60_import": data}, vlen=16)
+
+
+def test_imported_panel_contract():
+    sha = "a" * 64
+    spec = x60.ImportedPanel("ime1", 16, 8, 8, 2, "flex_x60_ext_i16x8", sha)
+    assert spec.fits(128, 128, 128) and not spec.fits(128, 128, 24)
+    assert spec.pack_symbol == spec.symbol + "_pack"
+    assert x60.panel_for(x60.kernel(spec, 4)) == spec
+    with pytest.raises(ValueError):
+        x60.kernel(replace(spec, step=1))
+    with pytest.raises(ValueError):
+        replace(spec, object_sha256="bad")
+    with pytest.raises(ValueError):
+        replace(spec, symbol="bad name")
+    with pytest.raises(ValueError):
+        replace(spec, m=0)
+    with pytest.raises(ValueError):
+        replace(x60.kernel(M), object_sha256=sha)
+    with pytest.raises(ValueError):
+        x60.library([x60.kernel(spec)])
+    with pytest.raises(ValueError):
+        x60.assembly([spec])
+    with pytest.raises(ValueError):
+        x60.panel_for(replace(x60.kernel(spec), id="other"))

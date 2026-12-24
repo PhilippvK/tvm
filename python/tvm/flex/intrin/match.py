@@ -43,7 +43,7 @@ def implementation_checks(entry):
     """Distinguish expressible descriptors from the exact contracts of compiled providers."""
     op = entry.instruction.op
     provider = entry.implementation.provider
-    if provider == "x60_panel_v1":
+    if provider in ("x60_panel_v1", "x60_import_v1"):
         from .x60 import panel_for
 
         try:
@@ -120,16 +120,22 @@ def target_checks(entry, resolution, *, compute_only=False):
         yield Rejection(
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
-    panel = entry.implementation.provider == "x60_panel_v1"
+    panel = entry.implementation.provider in ("x60_panel_v1", "x60_import_v1")
+    panel_key = "x60_import" if entry.object_sha256 else "x60"
     if panel:
         if core.name != "x60" or not compute_only and not isinstance(resolution, GroupResolution):
             yield Rejection(
                 "affinity", "full-reduction X60 panels require the verified grouped compiler"
             )
         elif isinstance(resolution, GroupResolution) and (
-            resolution.vector_bytes != 32 or "x60" not in resolution.object_digests
+            resolution.vector_bytes != 32
+            or panel_key not in resolution.object_digests
+            or (
+                entry.object_sha256 is not None
+                and resolution.object_digests.get(panel_key) != entry.object_sha256
+            )
         ):
-            yield Rejection("target", "X60 requires the generated object and VLEN=256")
+            yield Rejection("target", "X60 requires the verified object and VLEN=256")
     rvv = entry.implementation.provider == "rvv_multi_i8_v1" or (panel and entry.family == "rvv")
     ime = entry.implementation.provider == "ime1_gemm_i8_v1" or (panel and entry.family == "ime1")
     if (rvv or ime) and (
@@ -155,7 +161,7 @@ def target_checks(entry, resolution, *, compute_only=False):
             (
                 ime
                 and family.group != "all"
-                and ("x60" if panel else "ime1") in resolution.object_digests
+                and (panel_key if panel else "ime1") in resolution.object_digests
             )
             or (rvv and family.name == "rvv" and family.group == "all")
         ):
@@ -254,7 +260,7 @@ def _match(entry, resolution, work, occurrence, layer):
             or product.k % op.k
         ):
             reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
-        if entry.implementation.provider == "x60_panel_v1" and not reasons:
+        if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1") and not reasons:
             group = entry.options.row_group
             if product.m % (op.m * group) or product.k % (op.k * entry.options.unroll):
                 reasons.append(

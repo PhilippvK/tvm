@@ -242,11 +242,17 @@ class Kernel(Record):
     options: Codegen = Codegen()
     priority: int = 0
     version: int = VERSION
+    object_sha256: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.version != VERSION:
             raise ValueError(f"unsupported kernel version {self.version}")
         identifier(self.id, "id")
+        if self.implementation.provider == "x60_import_v1":
+            if not self.object_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.object_sha256):
+                raise ValueError("imported X60 kernel requires an object digest")
+        elif self.object_sha256 is not None:
+            raise ValueError("unexpected object digest for this provider")
         identifier(self.family, "family")
         op = self.instruction.op
         if (op.lhs, op.rhs, op.accumulator) != (self.abi.lhs, self.abi.rhs, self.abi.accumulator):

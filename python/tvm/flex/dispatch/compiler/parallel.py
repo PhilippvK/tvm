@@ -113,6 +113,21 @@ class CPUDeployment:
             if self.vector_bytes != 32:
                 raise ValueError("IME1 requires exactly 32 bytes per vector register")
             objects["ime1"] = object_digest(self.objects.get("ime1"))
+        external = (
+            [
+                e
+                for e in state.profile.catalog.entries
+                if e.implementation.provider == "x60_import_v1"
+            ]
+            if state.profile.version == 2
+            else []
+        )
+        if external:
+            if self.vector_bytes != 32 or state.profile.core.name != "x60":
+                raise ValueError("the panel library requires X60 with VLEN=256")
+            from ...intrin.x60 import verify_import
+
+            objects["x60_import"] = verify_import(external, self.objects.get("x60_import"))
         if set(self.objects) != set(objects):
             raise ValueError("unexpected native object")
         payload = self.link_objects(state)
@@ -218,7 +233,7 @@ def fixed_program(ex, task, original, cpu_ids):
     entry = state.profile.catalog.get(key)
     if entry.digest != task.kernel.digest or task.packing != "NK-nk":
         raise ValueError("stale packed group kernel")
-    if entry.implementation.provider == "x60_panel_v1":
+    if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1"):
         from .panel import lower_panel
 
         program = lower_panel(original, entry, expected.cpu_ids)

@@ -27,7 +27,7 @@ def _check(array, kernel, rank):
     # follows exactly the same contiguous NK permutation as the vector tile.
     layout = (
         Layout(strides="strided")
-        if kernel.implementation.provider in ("ime1_gemm_i8_v1", "x60_panel_v1")
+        if kernel.implementation.provider in ("ime1_gemm_i8_v1", "x60_panel_v1", "x60_import_v1")
         else Layout()
     )
     if kernel.instruction.layout != layout:

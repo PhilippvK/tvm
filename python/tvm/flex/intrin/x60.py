@@ -25,6 +25,8 @@ row-major M x N matrix and each tile is written exactly once.
 
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
+import re
 import subprocess
 
 
@@ -59,10 +61,7 @@ class Panel:
         return 8 if self.family == "ime1" else 1
 
     def fits(self, m, n, k):
-        return all(
-            type(dim) is int and dim > 0 and dim % tile == 0
-            for dim, tile in ((m, self.m), (n, self.n), (k, self.step * self.unroll))
-        )
+        return _fits(self, m, n, k)
 
     @property
     def symbol(self):
@@ -71,6 +70,92 @@ class Panel:
     @property
     def pack_symbol(self):
         return f"flex_x60_interleave_{self.m}" if self.family == "ime1" else None
+
+
+@dataclass(frozen=True)
+class ImportedPanel:
+    """A trusted caller's precompiled panel and its required input granularity.
+
+    The payload is supplied separately to CPUDeployment. RVV reads A directly.
+    IME1 calls <symbol>_pack to interleave one row panel into private scratch.
+    The weight layout is [N/n, K/step, n, step] and K is a multiple of
+    step * unroll. The caller must establish numerical and ABI correctness.
+    """
+
+    family: str
+    m: int
+    n: int
+    step: int
+    unroll: int
+    symbol: str
+    object_sha256: str
+
+    def __post_init__(self):
+        if self.family not in ("rvv", "ime1"):
+            raise ValueError("expected an X60 family")
+        if not all(type(v) is int and v > 0 for v in (self.m, self.n, self.step, self.unroll)):
+            raise ValueError("positive integer panel dimensions required")
+        if self.family == "ime1" and (self.step != 8 or self.m % 4 or self.n % 4):
+            raise ValueError("IME1 requires whole 4x4x8 tiles")
+        if not isinstance(self.symbol, str) or not re.fullmatch(
+            r"flex_x60_ext_[a-z0-9_]+", self.symbol
+        ):
+            raise ValueError("invalid imported X60 panel symbol")
+        if not isinstance(self.object_sha256, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", self.object_sha256
+        ):
+            raise ValueError("invalid X60 object digest")
+
+    def fits(self, m, n, k):
+        return _fits(self, m, n, k)
+
+    @property
+    def pack_symbol(self):
+        return self.symbol + "_pack" if self.family == "ime1" else None
+
+
+def _fits(panel, m, n, k):
+    return all(
+        type(dim) is int and dim > 0 and dim % tile == 0
+        for dim, tile in ((m, panel.m), (n, panel.n), (k, panel.step * panel.unroll))
+    )
+
+
+def verify_import(entries, data):
+    """Check a trusted ELF payload against every selected ABI before linking."""
+    if not isinstance(data, bytes):
+        raise ValueError("missing X60 import object")
+    digest = hashlib.sha256(data).hexdigest()
+    names = set()
+    for entry in entries:
+        spec = panel_for(entry)
+        if not isinstance(spec, ImportedPanel) or spec.object_sha256 != digest:
+            raise ValueError("X60 import object digest mismatch")
+        names.add(spec.symbol)
+        if spec.pack_symbol:
+            names.add(spec.pack_symbol)
+    if (
+        len(data) < 64
+        or data[:7] != b"\x7fELF\x02\x01\x01"
+        or data[16:20] != b"\x01\x00\xf3\x00"
+        or data[48] & 6 != 4
+    ):
+        raise ValueError("expected an RV64 little-endian LP64D relocatable object")
+    proc = subprocess.run(
+        ["llvm-nm-18", "--defined-only", "--extern-only", "-"],
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    definitions = {
+        fields[2]
+        for line in proc.stdout.decode(errors="replace").splitlines()
+        if len(fields := line.split()) == 3 and fields[1] == "T"
+    }
+    if proc.returncode or not names or not names.issubset(definitions):
+        raise ValueError("X60 import object is missing required text symbols")
+    return digest
 
 
 def vmadot(dest, left, right):
@@ -203,6 +288,8 @@ def assembly(panels):
     """Generate a deterministic set of position-independent functions."""
     functions = {}
     for p in panels:
+        if not isinstance(p, Panel):
+            raise ValueError("cannot generate an imported panel")
         functions[p.symbol] = _function(p.symbol, _ime(p) if p.family == "ime1" else _rvv(p))
         if p.pack_symbol:
             functions[p.pack_symbol] = _function(p.pack_symbol, _pack(p))
@@ -275,12 +362,15 @@ def kernel(panel, row_group=1, *, priority=0):
             None if matrix else "int16",
         ),
         ABI("int8", "int8", "int32", "pointer", "void", ("a", "b", "acc", "k", "ldc")),
-        Implementation("kernel", "x60_panel_v1"),
+        Implementation(
+            "kernel", "x60_import_v1" if isinstance(panel, ImportedPanel) else "x60_panel_v1"
+        ),
         Requirements(
             kinds=("llvm",), runtimes=("cpp",), extensions=("rvv", "ime1") if matrix else ("rvv",)
         ),
         options=Codegen(inline="never", unroll=panel.unroll, row_group=row_group),
         priority=priority,
+        object_sha256=panel.object_sha256 if isinstance(panel, ImportedPanel) else None,
     )
 
 
@@ -289,7 +379,19 @@ def panel_for(entry):
     from dataclasses import replace
 
     op = entry.instruction.op
-    p = Panel(entry.family, op.m, op.n, entry.options.unroll)
+    if entry.implementation.provider == "x60_import_v1":
+        suffix = f"_g{entry.options.row_group}"
+        p = ImportedPanel(
+            entry.family,
+            op.m,
+            op.n,
+            op.k,
+            entry.options.unroll,
+            entry.id[: -len(suffix)] if entry.id.endswith(suffix) else "",
+            entry.object_sha256,
+        )
+    else:
+        p = Panel(entry.family, op.m, op.n, entry.options.unroll)
     expected = kernel(p, entry.options.row_group, priority=entry.priority)
     if entry != replace(expected, id=entry.id):
         raise ValueError("expected an X60 full-reduction panel with its exact layout and ABI")
@@ -314,6 +416,8 @@ def profile(base, entries):
 def library(entries):
     """Cross-assemble the exact set of native panel ABIs requested by a profile."""
     panels = {panel_for(entry) for entry in entries}
+    if any(isinstance(p, ImportedPanel) for p in panels):
+        raise ValueError("supply an imported object through CPUDeployment")
     return _cached(tuple(sorted(panels, key=lambda p: p.symbol)))
 
 

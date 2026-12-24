@@ -48,6 +48,7 @@ _PROVIDERS = frozenset(
         Implementation("kernel", "rvv_multi_i8_v1"),
         Implementation("kernel", "ime1_gemm_i8_v1"),
         Implementation("kernel", "x60_panel_v1"),
+        Implementation("kernel", "x60_import_v1"),
     )
 )
 
