@@ -16,9 +16,12 @@
 # under the License.
 """AOT with C Runtime Tests"""
 
+import importlib.util
 import os
 import pathlib
 import re
+import subprocess
+import sys
 import tarfile
 from collections import OrderedDict
 
@@ -835,83 +838,19 @@ def test_constants_alignment(constants_byte_alignment):
     assert f'__attribute__((section(".rodata.tvm"), aligned({constants_byte_alignment})))' in source
 
 
-def test_output_tensor_names():
+def test_output_tensor_names(tmp_path):
     """Test that the output names generated match those in the model"""
-    pytest.importorskip("tflite")
+    model = pytest.importorskip("tflite.Model").Model
+    if importlib.util.find_spec("tensorflow") is None:
+        pytest.skip("Generating the TFLite fixture requires TensorFlow")
 
-    # pylint: disable=import-outside-toplevel
-    import tensorflow as tf
-    import tflite.Model
-
-    # pylint: enable=import-outside-toplevel
-
+    # TVM and TensorFlow can link different versions of LLVM. Generate the
+    # fixture in a fresh interpreter to keep their native symbols separate.
     ifm_shape = (1, 299, 299, 3)
-    padding = "VALID"
-    strides = (1, 1)
-    dilation = (1, 1)
-    kernel_shape = (3, 2)
-
-    def create_tflite_graph_two_outs():
-        """Create a model with 2 output tensors"""
-
-        class Model(tf.Module):
-            """Simple TFLite test model"""
-
-            @tf.function
-            def tf_function(self, tf_input_x):
-                """Single TFLite function with two convolutions"""
-                tf_strides = [1, strides[0], strides[1], 1]
-                filter_shape = [kernel_shape[0], kernel_shape[1], 3, 3]
-                filter1 = tf.constant(
-                    np.arange(np.prod(filter_shape)).reshape(filter_shape),
-                    dtype=tf.float32,
-                )
-                first_conv2d = tf.nn.conv2d(
-                    tf_input_x,
-                    filters=filter1,
-                    strides=tf_strides,
-                    padding=padding,
-                    dilations=dilation,
-                )
-                first_conv2d = tf.nn.relu(first_conv2d)
-
-                filter2 = tf.constant(
-                    1000 + np.arange(np.prod(filter_shape)).reshape(filter_shape),
-                    dtype=tf.float32,
-                )
-                second_conv2d = tf.nn.conv2d(
-                    tf_input_x,
-                    filters=filter2,
-                    strides=strides,
-                    padding=padding,
-                    data_format="NHWC",
-                    dilations=dilation,
-                )
-                second_conv2d = tf.nn.relu(second_conv2d)
-                return first_conv2d, second_conv2d
-
-        model = Model()
-        concrete_func = model.tf_function.get_concrete_function(
-            tf.TensorSpec(ifm_shape, dtype=tf.float32)
-        )
-
-        # Convert the model
-        def representative_dataset():
-            for _ in range(100):
-                data = np.random.rand(*tuple(ifm_shape))
-                yield [data.astype(np.float32)]
-
-        converter = tf.lite.TFLiteConverter.from_concrete_functions([concrete_func])
-        converter.optimizations = [tf.lite.Optimize.DEFAULT]
-        converter.representative_dataset = representative_dataset
-        converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-        converter.inference_input_type = tf.int8
-        converter.inference_output_type = tf.int8
-        tflite_model = converter.convert()
-        return tflite_model
-
-    tflite_graph = create_tflite_graph_two_outs()
-    tflite_model = tflite.Model.Model.GetRootAsModel(tflite_graph, 0)
+    generator = pathlib.Path(__file__).with_name("tflite_two_outputs.py")
+    path = tmp_path / "two_outputs.tflite"
+    subprocess.run([sys.executable, generator, path, *map(str, ifm_shape)], check=True)
+    tflite_model = model.GetRootAsModel(path.read_bytes(), 0)
     mod, params = relay.frontend.from_tflite(
         tflite_model,
         shape_dict={"input": ifm_shape},
