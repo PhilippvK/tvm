@@ -20,9 +20,11 @@
 from dataclasses import replace
 import re
 
+import numpy as np
 import pytest
 import tvm
-from tvm import te
+from tvm import relay, te
+from tvm.flex.dispatch import compiler as fc, Resources
 from tvm.flex.target import load_profile, resolve
 from tvm.target import Target
 
@@ -31,6 +33,7 @@ BASE = (
     "-mabi=lp64d -mattr=+m,+a,+f,+d,+c,+v"
 )
 EXACT = " -flex-rvv-vlen=256"
+CPUS = tuple(range(8))
 
 
 def _build(target, imported=None):
@@ -129,3 +132,56 @@ def test_conflicting_import_rejected():
     code = "define void @other() vscale_range(2,2) { ret void }\n"
     with pytest.raises(tvm.error.TVMError, match="vscale_range"):
         _build(BASE + EXACT, code)
+
+
+def _extract(device, width=EXACT):
+    data = relay.var("x", shape=(8, 128), dtype="int8")
+    weights = relay.const(np.ones((64, 128), dtype="int8"))
+    mod = tvm.IRModule.from_expr(relay.nn.dense(data, weights, out_dtype="int32"))
+    return fc.extract(
+        mod,
+        BASE + width + " -num-cores=8",
+        protocol="cases",
+        toolchain="rv64",
+        numerical="exact",
+        resources=Resources("native", 8, 0, {"all": CPUS, "ime": CPUS[:4]}, True),
+        deployment=device,
+        call_cpu_ids={"call0": CPUS[:4]},
+    )
+
+
+@pytest.mark.parametrize("evidence", [{-1: 32}, {0: 0}, {0: True}, {"0": 32}])
+def test_bad_cpu_evidence(evidence):
+    with pytest.raises(ValueError, match="VLEN"):
+        fc.CPUDeployment({"rvv": CPUS}, 32, cpu_vector_bytes=evidence)
+
+
+def test_all_possible_cpus_must_match():
+    deployment = fc.CPUDeployment({"rvv": CPUS}, 32)
+    _extract(deployment, width="")
+    with pytest.raises(ValueError, match="VLEN"):
+        _extract(deployment)
+    for count, last in [(7, 32), (8, 64)]:
+        widths = {i: 32 for i in CPUS[:count]}
+        widths[count - 1] = last
+        with pytest.raises(ValueError, match="VLEN"):
+            _extract(replace(deployment, cpu_vector_bytes=widths))
+    with pytest.raises(ValueError, match="VLEN"):
+        _extract(replace(deployment, vector_bytes=16, cpu_vector_bytes=dict.fromkeys(CPUS, 32)))
+
+
+def test_replay_checks_width():
+    widths = dict.fromkeys(CPUS, 32)
+    deployment = fc.CPUDeployment({"rvv": CPUS}, 32, cpu_vector_bytes=widths)
+    widths.clear()
+    ex = _extract(deployment)
+    factory = fc.build_default(ex)
+    assert "vscale_range(4,4)" in factory.get_lib().get_source("ll")
+    manifest = fc.Manifest.from_json(factory.flex_manifest.to_json())
+    assert fc.build_default(_extract(deployment), replay=manifest).flex_manifest == manifest
+    with pytest.raises(ValueError, match="stale"):
+        fc.build_default(_extract(deployment, width=""), replay=manifest)
+    with pytest.raises(ValueError, match="VLEN"):
+        fc.build_default(
+            replace(ex, deployment=replace(deployment, cpu_vector_bytes={})), replay=manifest
+        )

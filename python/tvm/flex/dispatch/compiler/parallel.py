@@ -34,12 +34,15 @@ class CPUDeployment:
 
     features maps a verified ISA extension to the CPU IDs supporting it.
     objects carries the relocatable payloads needed at final link time.
+    cpu_vector_bytes records VLENB observed separately on each usable CPU.
+    An exact compilation contract requires evidence for the entire pool.
     No ABI or capability is inferred from a CPU number or thread count.
     """
 
     features: Mapping[str, Tuple[int, ...]]
     vector_bytes: int
     objects: Mapping[str, bytes] = field(default_factory=dict, repr=False)
+    cpu_vector_bytes: Mapping[int, int] = field(default_factory=dict)
 
     def __post_init__(self):
         features = {}
@@ -56,6 +59,13 @@ class CPUDeployment:
             raise ValueError("invalid vector length")
         if any(not isinstance(obj, bytes) for obj in self.objects.values()):
             raise ValueError("expected immutable native object bytes")
+        widths = dict(self.cpu_vector_bytes)
+        if any(
+            type(cpu) is not int or cpu < 0 or type(size) is not int or size < 1
+            for cpu, size in widths.items()
+        ):
+            raise ValueError("invalid per-CPU VLEN evidence")
+        object.__setattr__(self, "cpu_vector_bytes", MappingProxyType(widths))
         object.__setattr__(self, "features", MappingProxyType(features))
         object.__setattr__(self, "objects", MappingProxyType(dict(self.objects)))
 
@@ -92,6 +102,12 @@ class CPUDeployment:
         cpu_ids = resources.topology["all"]
         if not set(cpu_ids).issubset(self.features.get("rvv", ())):
             raise ValueError("RVV capability is unverified for the selected CPUs")
+        bits = state.options.get("flex-rvv-vlen")
+        if bits is not None and (
+            self.vector_bytes * 8 != bits
+            or any(self.cpu_vector_bytes.get(cpu) != self.vector_bytes for cpu in cpu_ids)
+        ):
+            raise ValueError("exact RVV VLEN must be verified on every CPU in the pool")
         if self.vector_bytes < 16:
             raise ValueError("insufficient RVV vector length")
         for family in state.requested:
