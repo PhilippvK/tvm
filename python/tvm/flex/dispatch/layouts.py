@@ -151,7 +151,9 @@ def conversions(assessment, region, variant, tasks):
     required = {}
 
     def consume(edge, original, requested):
-        before = formats.get(edge, (original, original))[1]
+        # A layout-neutral producer such as add has unnamed axes. A
+        # convolution consumer supplies its original, typed interpretation.
+        before = formats.get(edge, (original, original))[1] or original
         if before != requested:
             if not before or not requested:
                 raise ValueError("unknown activation layout")

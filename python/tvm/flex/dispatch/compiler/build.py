@@ -258,5 +258,10 @@ def build_trivial(extraction, *, mod_name="default"):
 
 def build(extraction, selection, *, database=None, mod_name="default"):
     """Revalidate a complete saved selection and apply only its selected native traces."""
+    from .graph import GraphSelection, replay_graph
+
+    if isinstance(selection, GraphSelection):
+        selected, plan, replayed = replay_graph(extraction, selection, database)
+        return _build(selected, plan, replayed, mod_name)
     replayed = checked_programs(extraction, selection, database)
     return _build(extraction, selection, replayed, mod_name)

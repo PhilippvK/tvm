@@ -298,6 +298,8 @@ def select(extraction, observations, *, database=None, baseline="both"):
     Pass an existing native Database or the local directory of a JSON database.
     Prefer the directory on restart so unrelated traces do not require registration.
     """
+    if extraction.independent:
+        raise ValueError("per_call alternatives require select_graph")
     return _resolve(extraction, observations, database, baseline)[0]
 
 

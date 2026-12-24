@@ -35,7 +35,7 @@ from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
 from .materialize import Primitive, conversion_primitive, finish, primitive
-from .choices import groups_for
+from .choices import groups_for, independent_group
 from .source import SourceMap, prepare
 from .parallel import CPUDeployment, group_plan, placements
 
@@ -76,6 +76,7 @@ class Extraction:
     generation: Optional["Manifest"] = None
     deployment: Optional[CPUDeployment] = None
     call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
+    independent: bool = False
 
 
 def _tir_digest(mod):
@@ -238,6 +239,7 @@ def extract(
     pass_config=None,
     disable_qnn_legalize=None,
     groups=(),
+    per_call=None,
     conversion_us=None,
     desired_layout=None,
     resources=None,
@@ -247,7 +249,10 @@ def extract(
     """Extract unscheduled modules and source mappings without running a tuner.
 
     A Group supplies complete alternatives for its calls. Remaining calls
-    receive automatic one-call regions. Conversion prices may be a fixed
+    receive automatic one-call regions. Alternatively, per_call maps original
+    IDs to independent implementations in addition to the direct baseline.
+    Use select_graph for this mode, providing boundary costs at selection.
+    Conversion prices for fixed groups may be a fixed
     duration in microseconds or a mapping by Conversion.id. Unpriced work
     is unmeasured. The returned search filter never drops a required step.
     disable_qnn_legalize controls target legalization of dense and conv2d
@@ -276,6 +281,10 @@ def extract(
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
+    if per_call is not None:
+        if groups or deployment is not None or conversion_us is not None:
+            raise ValueError("per_call needs independent choices and costs at graph selection")
+        groups = (independent_group(source, per_call),)
     call_cpu_ids = placements(call_cpu_ids, source, deployment)
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
@@ -394,10 +403,15 @@ def extract(
         )
         for key, v in programs.items()
     }
+    if per_call is not None:
+        from .routing import possible_views
+
+        edges.update(possible_views(a.report, study))
     edge_bodies = {key: conversion_primitive(a.report, edge) for key, edge in edges.items()}
     lowered_edges = _lower(edge_bodies, target, config)
     return Extraction(
         source=source,
+        independent=per_call is not None,
         deployment=deployment,
         call_cpu_ids=call_cpu_ids,
         assessment=a,

@@ -124,3 +124,32 @@ def groups_for(assessment, groups, numerical, desired_layout, names):
                                 f"global layout {desired_layout} conflicts with {name} in {opt.id}"
                             )
         yield r, choices
+
+
+def independent_group(source, options):
+    """Align independent choices in columns for extraction, never enumerate their product."""
+    from collections.abc import Mapping
+
+    if not isinstance(options, Mapping):
+        raise ValueError("per_call requires a mapping of original call IDs to implementations")
+    unknown = set(options) - source.preserved.keys()
+    if unknown:
+        raise ValueError(f"unknown or folded source calls: {sorted(unknown)}")
+    calls = tuple(source.preserved)
+    baseline = Implementation()
+    columns = []
+    for name in calls:
+        requested = tuple(options.get(name, ()))
+        if any(not isinstance(impl, Implementation) for impl in requested):
+            raise ValueError(f"{name} requires Implementation objects")
+        values = (baseline, *requested)
+        _unique((v.to_json() for v in values), f"{name} implementation")
+        columns.append(values)
+    candidates = tuple(
+        Alternative(
+            f"option{i}" if i else "base",
+            tuple(row[i] if i < len(row) else baseline for row in columns),
+        )
+        for i in range(max(map(len, columns)))
+    )
+    return Group("graph", calls, candidates)
