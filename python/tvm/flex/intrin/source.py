@@ -73,6 +73,18 @@ def _smlad_lines():
     yield "return __builtin_arm_smlad(a2, b2, acc);"
 
 
+def _rvv_multi_lines():
+    # Packed B stores four contiguous K elements per output channel.
+    # Lanes represent output channels. Widen *before* each multiply so
+    # several (-128)*(-128) terms cannot overflow a 16-bit intermediate.
+    yield "vint32m1_t sum = __riscv_vle32_v_i32m1(acc, 4);"
+    for k in range(4):
+        yield f"vint8mf4_t w{k} = __riscv_vlse8_v_i8mf4(b + {k}, 4, 4);"
+        yield f"vint16mf2_t wide{k} = __riscv_vsext_vf2_i16mf2(w{k}, 4);"
+        yield f"sum = __riscv_vwmacc_vx_i32m1(sum, (int16_t)a[{k}], wide{k}, 4);"
+    yield "__riscv_vse32_v_i32m1(acc, sum, 4);"
+
+
 def source_code(kernel, symbol, *, external=False):
     """Emit one guarded definition. Match the typed pointer ABI used by TVM C forward declarations."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
@@ -95,11 +107,13 @@ def source_code(kernel, symbol, *, external=False):
         prefix += "__attribute__((noinline)) "
     elif kernel.options.inline == "always":
         prefix += "__attribute__((always_inline)) " + ("" if external else "inline ")
+    provider = kernel.implementation.provider
     lines = [
         "",
         f"#ifndef {guard}",
         f"#define {guard}",
         "#include <stdint.h>",
+        *(["#include <riscv_vector.h>"] if provider == "rvv_multi_i8_v1" else []),
         "#ifdef __cplusplus",
         'extern "C" {',
         "#endif",
@@ -108,7 +122,9 @@ def source_code(kernel, symbol, *, external=False):
     for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
         t = _CTYPES[dtype]
         lines.append(f"  const {t}* {name} = {name}_ptr;")
-    if kernel.implementation.provider == "arm_smlad_v1":
+    if provider == "rvv_multi_i8_v1":
+        body = _rvv_multi_lines()
+    elif provider == "arm_smlad_v1":
         body = _smlad_lines()
     else:
         body = _sum_lines(kernel)

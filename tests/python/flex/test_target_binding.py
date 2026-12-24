@@ -122,9 +122,12 @@ def test_content_identity_across_paths_and_workers(tmp_path):
     second = Target(prefix + str(b))
     assert tvm.ir.structural_equal(first, second)
     state = resolve(first)
-    assert state.profile == profile and state.requested == ("rvv",)
+    assert state.profile.version == 2 and state.requested == ("rvv",)
+    frozen = state.profile.to_dict()
+    assert [entry["id"] for entry in frozen.pop("catalog")["entries"]] == ["rvv_i8_multi4"]
+    assert frozen == dict(profile.to_dict(), version=2)
     assert state.threads == 1 and state.runtime.mode == "cpp"
-    assert state.unavailable["rvv"] and not state.enabled
+    assert state.unavailable["rvv"] == "target" and not state.enabled
     assert str(a) not in str(first) and str(first.attrs["profile"]) == "my_board"
     a.write_text(replace(profile, core=replace(profile.core, count=12)).to_json())
     assert resolve(prefix + str(a)).digest != state.digest

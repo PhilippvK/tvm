@@ -72,7 +72,8 @@ def test_optional_implementation_selection():
 
 def test_rejections_do_not_enable_unavailable_kernels():
     missing = check("llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=rvv,ime1", dense())
-    assert codes(missing) == {"unavailable"} and missing.selected is None
+    # The vector kernel has no enabled +v or ABI. IME1 has no provider yet.
+    assert codes(missing) == {"target", "unavailable"} and missing.selected is None
     assert "shape" in codes(check(BOTH, dense(k=7)))
     assert "packing" in codes(check(BOTH, dense(dynamic=True)))
     assert check(BOTH, dense(dynamic=True)).selected == "i8_dot4"

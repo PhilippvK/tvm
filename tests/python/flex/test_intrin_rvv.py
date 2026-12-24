@@ -1,0 +1,101 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Lazy RV64 Linux vector provider and exact per-occurrence packing decisions."""
+
+from dataclasses import replace
+import shutil
+
+import numpy as np
+import pytest
+import tvm
+from tvm import relay
+from tvm.flex.intrin import builtin_catalog
+from tvm.flex.intrin.artifact import artifact, canonicalize
+from tvm.flex.intrin.match import implementation_checks, target_checks
+from tvm.flex.target import assess, resolve
+from tvm.flex.workload import describe
+
+BASE = "llvm -device=flex_cpu -profile=muse_pi_pro -num-cores=1"
+RVV = BASE + " -intrinsics=rvv -mabi=lp64d -mattr=+m,+a,+f,+d,+c,+v"
+KERNEL = "rvv_i8_multi4"
+
+
+def _graph(n=64, k=128):
+    x = relay.var("x", shape=(1, k), dtype="int8")
+    w = relay.var("w", shape=(n, k), dtype="int8")
+    c = relay.const(np.arange(n * k).astype("int8").reshape(n, k))
+    calls = [relay.nn.dense(x, wt, out_dtype="int32") for wt in (c, w)]
+    return tvm.IRModule.from_expr(relay.Function([x, w], relay.Tuple(calls)))
+
+
+def test_select_only_the_packable_occurrence():
+    report = describe(_graph())
+    a = assess(RVV, report)
+    assert a.resolution.enabled == ("rvv",)
+    fixed, dynamic = a.layers
+    assert fixed.selected == KERNEL and fixed.candidates[0].packed_bytes == 64 * 128
+    assert dynamic.selected is None
+    assert [r.code for r in dynamic.candidates[0].reasons] == ["packing"]
+    assert not any(layer.selected for layer in assess(BASE, report).layers)
+    assert not assess(RVV, describe(_graph(63))).layers[0].selected
+    assert not assess(RVV, describe(_graph(k=127))).layers[0].selected
+
+
+@pytest.mark.parametrize(
+    "target, reason",
+    [
+        (RVV.replace(",+v", ""), "target"),
+        (RVV.replace(" -mabi=lp64d", ""), "target"),
+        (RVV.replace("cores=1", "cores=8"), "affinity"),
+        (BASE + " -intrinsics=rvv", "target"),
+    ],
+)
+def test_fail_closed_before_compilation(target, reason):
+    state = resolve(target)
+    assert not state.enabled and reason in state.unavailable["rvv"]
+    with pytest.raises(ValueError, match=reason):
+        artifact(state, KERNEL)
+
+
+def test_do_not_extend_provider_beyond_its_contract():
+    entry = builtin_catalog().get(KERNEL)
+    insn = entry.instruction
+    wrong = replace(entry, instruction=replace(insn, op=replace(insn.op, k=8)))
+    assert "implementation" in {r.code for r in implementation_checks(wrong)}
+    req = replace(entry.requirements, extensions=())
+    assert "extension" in {r.code for r in implementation_checks(replace(entry, requirements=req))}
+    state = resolve(RVV.replace("=rvv ", "=rvv,ime1 "))
+    assert "affinity" in {r.code for r in target_checks(replace(entry, family="ime1"), state)}
+    assert state.enabled == ("rvv",) and "ime1" in state.unavailable
+
+
+def test_vector_update_import():
+    if not tvm.runtime.enabled("llvm") or not shutil.which(
+        f"clang-{tvm.target.codegen.llvm_version_major()}"
+    ):
+        pytest.skip("requires matching Clang")
+    state = resolve(RVV)
+    entry = state.profile.catalog.get(KERNEL)
+    generated = artifact(state, KERNEL)
+    assert generated.pragma == "import_llvm"
+    assert "#include <riscv_vector.h>" in generated.source
+    assert "@llvm.riscv.vwmacc." in generated.payload
+    with pytest.raises(ValueError, match="vwmacc"):
+        canonicalize(
+            generated.payload.replace("vwmacc", "other"), generated.symbol, generated.context, entry
+        )

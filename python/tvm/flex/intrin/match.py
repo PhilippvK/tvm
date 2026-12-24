@@ -51,6 +51,7 @@ def implementation_checks(entry):
         "dot_i8_v1": ("dot", 1, op.k == 4, "int8", "value", None),
         "multi_i8_v1": ("multi_dot", op.n, 2 <= op.n <= 16 and op.k <= 64, "int8", "pointer", None),
         "dot_f32_v1": ("dot", 1, op.k <= 64, "float32", "value", None),
+        "rvv_multi_i8_v1": ("multi_dot", 4, op.k == 4, "int8", "pointer", None),
         "arm_smlad_v1": ("dot", 1, op.k == 2, "int8", "value", "int16"),
     }
     kind, n, k_ok, dtype, passing, lane = templates[provider]
@@ -66,10 +67,12 @@ def implementation_checks(entry):
     ):
         yield Rejection("implementation", f"unsupported tile or ABI for {provider}")
     options = entry.options
-    if provider in ("dot_i8_v1", "arm_smlad_v1") and any(
+    if provider in ("dot_i8_v1", "arm_smlad_v1", "rvv_multi_i8_v1") and any(
         (options.unroll, options.vectorize, options.interleave)
     ):
         yield Rejection("options", "fixed unrolled code has no loop for hints")
+    if provider == "rvv_multi_i8_v1" and "rvv" not in entry.requirements.extensions:
+        yield Rejection("extension", "vector widening update requires the rvv extension")
     if provider == "arm_smlad_v1" and "packed_dotp" not in entry.requirements.extensions:
         yield Rejection("extension", "SMLAD requires an explicit packed_dotp extension")
 
@@ -94,12 +97,28 @@ def target_checks(entry, resolution):
         yield Rejection(
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
+    rvv = entry.implementation.provider == "rvv_multi_i8_v1"
+    if rvv and (
+        resolution.kind != "llvm"
+        or resolution.runtime.mode != "cpp"
+        or isa.arch != "riscv"
+        or isa.xlen != 64
+        or isa.endian != "little"
+        or not str(resolution.options.get("mtriple", "")).startswith("riscv64-")
+        or resolution.options.get("mabi") != "lp64d"
+        or not {"+v", "+f", "+d"}.issubset(resolution.options.get("mattr", ()))
+    ):
+        yield Rejection(
+            "target", "RVV requires RV64 little-endian LLVM, C++ runtime, lp64d and +f,+d,+v"
+        )
     if entry.family not in resolution.requested:
         yield Rejection("request", entry.family)
     family = next((f for f in resolution.profile.families if f.name == entry.family), None)
     if family is None:
         yield Rejection("family", "family absent from profile")
-    elif core.groups or family.group != "all":
+    # A serial all-core RVV call needs no transition to the IME subset.
+    # Preserve the stricter placement rule for restricted or parallel work.
+    elif family.group != "all" or (core.groups and not (rvv and resolution.threads == 1)):
         yield Rejection("affinity", "no verified pinning adapter is attached to this lowering")
     needed = {entry.abi.lhs, entry.abi.rhs, entry.abi.accumulator}
     if entry.instruction.lane_dtype:

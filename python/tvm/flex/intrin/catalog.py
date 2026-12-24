@@ -26,6 +26,7 @@ from typing import Tuple
 from .schema import (
     ABI,
     VERSION,
+    Codegen,
     Implementation,
     Instruction,
     Kernel,
@@ -43,6 +44,7 @@ _PROVIDERS = frozenset(
         Implementation("pair", "multi_i8_v1"),
         Implementation("kernel", "dot_f32_v1"),
         Implementation("kernel", "arm_smlad_v1"),
+        Implementation("kernel", "rvv_multi_i8_v1"),
     )
 )
 
@@ -134,6 +136,15 @@ def builtin_catalog():
                 ABI("float32", "float32", "float32"),
                 Implementation("kernel", "dot_f32_v1"),
                 Requirements(alignment=4),
+            ),
+            Kernel(
+                "rvv_i8_multi4",
+                "rvv",
+                Instruction(Operation("multi_dot", 1, 4, 4, "int8", "int8", "int32", "update")),
+                ABI("int8", "int8", "int32", "pointer", "void"),
+                Implementation("kernel", "rvv_multi_i8_v1"),
+                Requirements(kinds=("llvm",), runtimes=("cpp",), extensions=("rvv",)),
+                options=Codegen(inline="never"),
             ),
             Kernel(
                 "arm_dot2",

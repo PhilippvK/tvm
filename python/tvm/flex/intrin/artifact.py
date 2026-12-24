@@ -150,6 +150,8 @@ def canonicalize(text, symbol, context, entry):
     types = [p.strip().split()[0] for p in params.split(",") if p.strip()]
     if (result.split()[-1], types) != _abi_types(entry):
         raise ValueError("LLVM function ABI disagrees with the catalog")
+    if entry.implementation.provider == "rvv_multi_i8_v1" and "@llvm.riscv.vwmacc." not in text:
+        raise ValueError("Clang did not emit the required vwmacc intrinsic")
     if entry.implementation.provider == "arm_smlad_v1" and "@llvm.arm.smlad(" not in text:
         raise ValueError("Clang did not emit the required SMLAD intrinsic")
     text = re.sub(r"^; ModuleID = .*$", f"; ModuleID = '{symbol}.c'", text, count=1, flags=re.M)
