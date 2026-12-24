@@ -24,7 +24,7 @@ import tvm
 from tvm import relay
 
 from ...target.legality import _checked_graph
-from ..layouts import conv_geometry, physical_workload
+from ..layouts import physical_workload
 
 from ...intrin.lowering import packed_call, packed_weight, weight_view
 
@@ -80,11 +80,6 @@ def _physical(call, occurrence, assessment, graph, constants, layout, target, ru
     view = physical_workload(original, layout)
     if view == original:
         return call, occurrence, assessment, graph, None
-    facts = conv_geometry(original)
-    if facts.connectivity != "ordinary" or not facts.pointwise:
-        raise ValueError(
-            f"{occurrence.id} only supports a changed layout for ordinary 1x1 convolutions"
-        )
     attrs = {str(k): call.attrs[k] for k in call.attrs.keys()}
     attrs.update(data_layout=layout.data, kernel_layout=layout.kernel, out_layout=layout.output)
     attrs = tvm.ir.make_node(str(call.attrs.type_key), **attrs)
