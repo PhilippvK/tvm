@@ -74,6 +74,18 @@ def _compute_dense(attrs, inputs, out_type):
     return [flex_cpu.dense(inputs[0], inputs[1], out_type.dtype)]
 
 
+@generic.sliding_window_strategy.register("flex_cpu")
+def sliding_window_strategy(attrs, inputs, out_type, target):
+    """Materialize unblocked windows without a CPU-specific schedule."""
+    return _single("sliding_window", generic.wrap_compute_sliding_window())
+
+
+@generic.softmax_strategy.register("flex_cpu")
+def softmax_strategy(attrs, inputs, out_type, target):
+    """Use the stable expression and leave its reductions unscheduled."""
+    return _single("softmax", generic.wrap_compute_softmax(topi.nn.softmax))
+
+
 @generic.dense_strategy.register("flex_cpu")
 def dense_strategy(attrs, inputs, out_type, target):
     """Use a single unmodified last-axis reduction."""

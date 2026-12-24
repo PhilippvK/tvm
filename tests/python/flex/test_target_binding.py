@@ -246,10 +246,10 @@ def test_exact_specialization_query_does_not_dispatch():
     with Target("llvm"):
         assert strategy.has_specialization("cpu")
         assert not strategy.has_specialization("missing_device")
-    op = relay.nn.softmax(relay.var("x", shape=(1, 4)))
+    op = relay.nn.log_softmax(relay.var("x", shape=(1, 4)))
     typed = relay.transform.InferType()(tvm.IRModule.from_expr(op))["main"].body
     args = (typed.op, typed.attrs, [te.placeholder((1, 4))], typed.checked_type)
-    with pytest.raises(ValueError, match=r"flex_cpu.*nn.softmax"):
+    with pytest.raises(ValueError, match=r"flex_cpu.*nn.log_softmax"):
         get_valid_implementations(*args, Target("llvm -device=flex_cpu"))
     assert get_valid_implementations(*args, Target("llvm"))
 

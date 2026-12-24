@@ -162,6 +162,6 @@ def test_profile_limits(tmp_path):
 
 def test_unsupported_workload_is_visible():
     x = relay.var("x", shape=(1, 3))
-    result = assess(K1, describe(tvm.IRModule.from_expr(relay.nn.softmax(x))))
+    result = assess(K1, describe(tvm.IRModule.from_expr(relay.nn.log_softmax(x))))
     assert "unsupported" in " ".join(result.layers[0].rewrite_blockers)
     assert not result.layers[0].eligible_families

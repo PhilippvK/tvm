@@ -179,3 +179,19 @@ def test_reduction_axes_and_conditional():
     sign = relay.greater_equal(x, relay.const(0.0))
     assert work(sign).arithmetic.comparisons == 24
     assert work(relay.where(sign, x, x)).arithmetic == Arithmetic(24, 0, 0, 0, 0)
+
+
+def test_window_and_softmax():
+    x = relay.var("image", shape=(1, 5, 7, 3), dtype="int8")
+    padded = relay.nn.pad(x, ((0, 0), (1, 1), (0, 0), (0, 0)), -128)
+    assert work(padded).arithmetic == Arithmetic(147, 0, 0, 0, 0)
+    w = work(relay.sliding_window(padded, 1, (3, 3, 3), (2, 2, 3)))
+    assert w.op == "sliding_window" and w.attributes["strides"] == (2, 2, 3)
+    assert w.arithmetic == Arithmetic(243, 0, 0, 0, 0)
+    scores = relay.var("scores", shape=(2, 3))
+    s = work(relay.nn.softmax(scores, axis=-1))
+    assert s.op == "softmax" and s.attributes == {"axis": 1}
+    assert s.arithmetic == Arithmetic(6, 0, 10, 4, 6)
+    assert s.reduction == {"D1": 3}
+    dynamic = work(relay.nn.softmax(relay.var("scores", shape=(tvm.tir.Any(), 3))))
+    assert dynamic.arithmetic == Arithmetic(None, 0, None, None, None)

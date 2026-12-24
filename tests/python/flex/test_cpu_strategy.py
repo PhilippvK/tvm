@@ -17,6 +17,7 @@
 
 """An untuned FLEX baseline must never inherit an optimized CPU strategy."""
 
+import numpy as np
 import pytest
 import tvm
 from tvm import relay, te
@@ -126,3 +127,24 @@ def test_unsupported_layout_and_dtype():
     w = relay.var("w", shape=(8, 4, 3, 3))
     with pytest.raises((ValueError, tvm.error.TVMError), match="layout"):
         get_valid_implementations(*args(relay.nn.conv2d(image, w, data_layout="NCHW4c")), t)
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+def test_window_and_softmax(kind):
+    target = Target(f"{kind} -device=flex_cpu")
+    x = relay.var("x", shape=(1, 5, 7, 3), dtype="int8")
+    patches = relay.sliding_window(x, 1, (3, 3, 3), (2, 2, 3))
+    window = check(patches, target, "sliding_window")
+    scores = relay.var("scores", shape=(2, 3))
+    softmax = check(relay.nn.softmax(scores, axis=1), target, "softmax")
+    if kind == "llvm":
+        a = np.arange(105, dtype="int8").reshape(1, 5, 7, 3) - 42
+        ref = np.lib.stride_tricks.sliding_window_view(a, (3, 3, 3), axis=(1, 2, 3))
+        y = tvm.nd.empty((1, 2, 3, 1, 3, 3, 3), "int8")
+        tvm.build(window, target=target)(tvm.nd.array(a), y)
+        np.testing.assert_array_equal(y.numpy(), ref[:, ::2, ::2])
+        b = np.array([[1, 2, 3], [105, 104, 100]], dtype="float32")
+        z = tvm.nd.empty((2, 3), "float32")
+        tvm.build(softmax, target=target)(tvm.nd.array(b), z)
+        e = np.exp(b - b.max(axis=1, keepdims=True))
+        np.testing.assert_allclose(z.numpy(), e / e.sum(axis=1, keepdims=True), rtol=1e-6)

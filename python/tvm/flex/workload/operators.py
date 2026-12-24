@@ -208,6 +208,27 @@ def operation(name, attrs, inputs, outputs):
         "layout_transform",
     ):
         return _transform(name, attrs, inputs[0], out, count)
+    if name in ("nn.pad", "sliding_window"):
+        return Workload(
+            name.removeprefix("nn."), inputs, outputs, Arithmetic(count, 0, 0, 0, 0), attrs
+        )
+    if name == "nn.softmax":
+        # Stable softmax uses one max and one sum per row. Subtractions
+        # count as adds. Arithmetic has no slot for the elementwise exp.
+        shape = out.shape
+        labels = tuple(f"D{i}" for i in range(len(shape)))
+        axis = attrs["axis"] % len(shape)
+        rows = _product(shape[:axis] + shape[axis + 1 :])
+        steps = None if count is None else max(0, count - rows)
+        adds = None if count is None else count + steps
+        return Workload(
+            "softmax",
+            (_axes(inputs[0], labels),),
+            (_axes(out, labels),),
+            Arithmetic(count, 0, adds, steps, count),
+            {"axis": axis},
+            {labels[axis]: shape[axis]},
+        )
     if name == "nn.bias_add":
         return Workload(
             "bias_add",
