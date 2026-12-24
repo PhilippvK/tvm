@@ -101,7 +101,16 @@ def inventory(root):
     unfinished = [i.key for i in charged if i.key not in done]
     debits = blocks = 0
     partial = []
+    groups = {
+        "calibrate-" + item.group
+        for item in charged
+        if p.anchor(item.backend, item.boundary) == item
+    }
     for path in sorted((root / "raw").glob("*.jsonl")):
+        if path.stem not in paths | groups:
+            raise ValueError("unpaid raw log")
+        cal = path.stem in groups
+        physical = checks = 0
         for line in path.read_text().splitlines(keepends=True):
             if not line.endswith("\n"):
                 partial.append(path.name)
@@ -112,12 +121,29 @@ def inventory(root):
                 if number not in p.COUNTS:
                     raise ValueError("invalid call debit")
                 debits += number
-                blocks += int(row["phase"] == "block")
+                if row["phase"] == "block":
+                    blocks += 1
+                    physical += 1
+                elif row["phase"] in ("before", "after") and number == 1:
+                    checks += 1
+                else:
+                    raise ValueError("unrecognized boundary call")
+                if physical > (len(p.COUNTS) if cal else p.WARMUP + p.REPEATS) or checks > (
+                    0 if cal else 2
+                ):
+                    raise ValueError("per-item call budget exceeded")
     if debits > p.call_limit() or blocks > len(p.order()) * (p.WARMUP + p.REPEATS) + len(
         p.BACKENDS
     ) * len(p.BOUNDARIES) * len(p.COUNTS):
         raise ValueError("call budget exceeded")
     end = root / "end.json"
+    wall = _json(end) if end.is_file() else None
+    if wall is not None and (
+        wall["charged"] != len(paths)
+        or wall["terminal"] != len(done)
+        or wall["unused"] != len(p.order()) - len(paths)
+    ):
+        raise ValueError("wall summary disagrees with durable charges")
     return dict(
         terminal=end.is_file(),
         charged=len(paths),
@@ -128,7 +154,7 @@ def inventory(root):
         debited_calls=debits,
         debited_blocks=blocks,
         truncated_logs=partial,
-        wall=_json(end) if end.is_file() else None,
+        wall=wall,
     )
 
 
@@ -168,7 +194,7 @@ def _graph(binary, selection, study):
         raise ValueError("wrong winner imports")
 
 
-def _condition(root, backend, mode, study, clock, cal, seal, rows, baseline):
+def _condition(root, backend, mode, study, clock, cal, seal, rows, baseline, costs):
     key = f"{backend}-{mode}"
     database = root / "databases" / key
     paid = workers.entries(root, backend, mode)
@@ -193,7 +219,7 @@ def _condition(root, backend, mode, study, clock, cal, seal, rows, baseline):
         graph = None
         if not row.reason:
             _graph(row.binary, selection, study)
-            graph = describe(row.observation.samples(clock))["mean_us"]
+            graph = costs.get(item.key)
         result["assignments"] = selection.result.assignments
         result["comparison"] = _comparison(serial, graph)
         both = all(
@@ -226,6 +252,7 @@ def _audit(root, domain, info):
     binaries = {}
     cursor = 0
     active = set()
+    pids = set()
     for item in p.order():
         row = records.Outcome.from_json((root / "outcomes" / f"{item.key}.json").read_text())
         if row.item != item:
@@ -248,6 +275,17 @@ def _audit(root, domain, info):
             artifacts.validate(w.path(root, item), program, study, item)
             binaries[program.item] = program
             result["binary"] = program.item
+            build = _json(root / "costs" / f"build-{program.item}.json")
+            if (
+                build["reason"]
+                or build["pid"] == pid
+                or row.compile_us != (build["compile_us"] if build["owner"] == item.key else 0)
+            ):
+                raise ValueError("wrong build effort or process")
+            if item.boundary == "graph" and item.label in p.PARTITIONS:
+                if build["pid"] in pids:
+                    raise ValueError("winner did not use a fresh compiler")
+            pids.add(build["pid"])
         if row.reason:
             continue
         if item.group not in active:
@@ -255,7 +293,9 @@ def _audit(root, domain, info):
             start = _worker_cost(root, "calibrate-" + item.group, pid)
             calibrations[item.group] = dict(calibration=cal, count=cal.count(clock), effort=start)
             active.add(item.group)
-            if start["start_ns"] < cursor:
+            if start["start_ns"] < cursor or (item.boundary == "graph") != (
+                start["start_ns"] >= barrier["stamp_ns"]
+            ):
                 raise ValueError("calibration order changed")
             cursor = start["stop_ns"]
         cal = calibrations[item.group]["calibration"]
@@ -271,13 +311,15 @@ def _audit(root, domain, info):
         result.update(stats=sample, effort=details)
         if item.group not in info["wall"]["blocked"]:
             costs[item.key] = sample["mean_us"]
+    if sum(bool(r.reason) for r in rows.values()) != info["wall"]["failed"]:
+        raise ValueError("failed outcome count changed")
     baseline = {b: controls(costs, b) for b in p.BACKENDS}
     conditions = {}
     for (backend, mode), study in studies.items():
         group = f"{backend}-scheduled"
         cal = calibrations.get(group, {}).get("calibration")
         conditions[f"{backend}-{mode}"] = _condition(
-            root, backend, mode, study, clock, cal, seal, rows, baseline[backend]
+            root, backend, mode, study, clock, cal, seal, rows, baseline[backend], costs
         )
     return {
         "contract": domain,
@@ -306,6 +348,8 @@ def read(root):
         row = records.Outcome.from_json(path.read_text())
         if row.reason:
             failed[path.stem] = row.reason
+    if info["terminal"] and info["wall"]["failed"] != len(failed):
+        raise ValueError("failure count differs from the wall summary")
     if (
         not info["terminal"]
         or info["unfinished"]
@@ -315,6 +359,8 @@ def read(root):
     ):
         return {"contract": domain, "accounting": info, "failures": failed, "comparisons": None}
     host.Admission(**domain.host["admission"]).require()
+    if any(v != "1" for v in domain.toolchain["threads"].values()):
+        raise ValueError("unexpected worker thread budget")
     host.Admission(**_json(root / "before-clock.json")).require()
     if info["wall"]["elapsed_us"] > p.WALL_SECONDS * 1e6:
         raise ValueError("pilot exceeded wall budget")

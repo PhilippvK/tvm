@@ -17,7 +17,6 @@
 
 """One serial, non-resumable pilot window. No operation creates a replacement trial."""
 
-import os
 from pathlib import Path
 import time
 
@@ -41,6 +40,7 @@ class Run:
         self.studies = {}
         self.charged = []
         self.completed = set()
+        self.failed = 0
         self.pending = {}
         self.builds = {}
         self.calibrated = {}
@@ -124,6 +124,7 @@ class Run:
         w.save(self.root / "outcomes" / f"{item.key}.json", result)
         self.pending.pop(item)
         self.completed.add(item)
+        self.failed += int(reason is not None)
         return result
 
     def cancel(self, reason):
@@ -259,6 +260,7 @@ class Run:
             "elapsed_us": _us(self.begin),
             "charged": len(self.charged),
             "terminal": len(self.completed),
+            "failed": self.failed,
             "unused": len(p.order()) - len(self.charged),
             "blocked": self.blocked,
             "stopped": self.stopped,

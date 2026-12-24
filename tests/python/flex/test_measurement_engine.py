@@ -166,3 +166,31 @@ def test_audit_and_paired_summary(full_fixture):
     assert all(
         v["union_minus_separate_us"] == 0 for rows in summary["paired"].values() for v in rows
     )
+
+
+def test_local_timer_shortfall_blocks_one_group_and_contention_stops_window(tmp_path):
+    class Reject:
+        def __init__(self, reason):
+            self.reason = reason
+
+        def call(self, *args, **kwargs):
+            raise ValueError(self.reason)
+
+    run = e.Run(tmp_path, time.monotonic_ns())
+    item = p.order()[0]
+    _, reason = run._invoke(Reject("insufficient timer resolution"), item, False)
+    assert reason == run.blocked[item.group] and not run.stopped
+    _, reason = run._invoke(Reject("competing work on reserved sibling"), p.order()[1], True)
+    assert run.stopped == reason
+
+
+def test_pending_charges_left_in_terminal_log(tmp_path):
+    root = tmp_path / "cancel"
+    w.initialize(root, domain(), fixture)
+    run = e.Run(root, time.monotonic_ns())
+    for item in p.order()[:3]:
+        run.charge(item)
+    run.cancel("changed placement")
+    assert run.summary()["failed"] == 3
+    assert run.summary()["unused"] == 103
+    assert len(list((root / "outcomes").glob("*.json"))) == 3

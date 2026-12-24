@@ -65,3 +65,30 @@ def test_interrupted_window_exposes_charged_prefix_without_replay(tmp_path):
     )
     with pytest.raises(ValueError, match="prefix"):
         report.inventory(root)
+
+
+def test_unknown_or_excess_raw_activities_are_rejected(tmp_path):
+    root = tmp_path / "test"
+    w.initialize(root, domain(), fixture)
+    first = p.order()[0]
+    w.save(root / "charges" / f"{first.key}.json", {"ordinal": 1, "item": first, "start_ns": 10})
+    w.save(root / "raw" / f"foreign.jsonl", {"event": "debit", "phase": "block", "number": 8})
+    with pytest.raises(ValueError, match="unpaid"):
+        report.inventory(root)
+    (root / "raw" / "foreign.jsonl").unlink()
+    row = '{"event":"debit","number":8,"phase":"block"}\n'
+    (root / "raw" / f"{first.key}.jsonl").write_text(row * 26)
+    with pytest.raises(ValueError, match="budget"):
+        report.inventory(root)
+
+
+def test_failed_window_has_no_comparison_and_never_accepts_an_extra_attempt(tmp_path):
+    from dataclasses import replace
+
+    root = tmp_path / "interrupted"
+    fake = replace(domain(), run="host-serial-1", host={"preflight": "test"})
+    w.initialize(root, fake, fixture)
+    assert report.read(root)["comparisons"] is None
+    w.save(root / "end.json", dict(charged=1, terminal=0, unused=106, stopped="interrupted"))
+    with pytest.raises(ValueError, match="wall"):
+        report.inventory(root)
