@@ -26,9 +26,9 @@ from ..._schema import _Node
 from ..eligibility import check_variant
 from ..layouts import conversions
 from ..model import VERSION, Step, Variant, _Document, _digest
-from ..selection import _step, select as _select
+from ..selection import _select, _step
 from .history import Selection, _resolve
-from .routing import Option, Prices, layers, placement, solve
+from .routing import Option, Prices, layers, placement, solve, temporary_bytes
 from .spatial import SpatialBinding, spatial_binding
 
 
@@ -40,6 +40,7 @@ class CallPick(_Node):
     task: str
     record: str
     spatial: Optional[SpatialBinding]
+    temporary_bytes: int
 
 
 @dataclass(frozen=True)
@@ -100,8 +101,9 @@ def _prices(ex, conversion_us, switch_us, workspace_bytes):
     )
 
 
-def _costed_options(ex, checked):
+def _costed_options(ex, checked, programs, limited):
     """Reuse the normal observation, task and resource rules at single-call granularity."""
+    sizes = {}
     by_task = defaultdict(list)
     for review in checked.result.trials:
         by_task[review.trial.task].append(review)
@@ -120,11 +122,33 @@ def _costed_options(ex, checked):
                 )
             ):
                 continue
-            detail, cost, _ = _step(
-                task, step, by_task[task.id], identity=task.schedule == "identity"
+            # Keep faster records and any slower record that needs less storage.
+            # Unbounded selection only needs the fastest admissible schedule.
+            rows = sorted(
+                (r for r in by_task[task.id] if not r.reasons), key=lambda r: (r.cost, r.id)
             )
-            if cost is not None:
-                out[call.id].append(Option(task, variant.id, detail.record, cost, variant.priority))
+            least = None
+            for row in rows:
+                detail, cost, _ = _step(task, step, [row], identity=task.schedule == "identity")
+                if cost is None:
+                    continue
+                key = (
+                    checked.scheduled.get(detail.record, task.tir),
+                    task.execution.threads,
+                    task.scratch_bytes,
+                    task.private_bytes,
+                )
+                if key not in sizes:
+                    program = programs.get(detail.record, ex.tasks[task.id].dispatched[0])
+                    sizes[key] = temporary_bytes(ex, task, program)
+                size = sizes[key]
+                if least is None or size < least:
+                    out[call.id].append(
+                        Option(task, variant.id, detail.record, cost, variant.priority, size)
+                    )
+                    least = size
+                if not limited or not least:
+                    break
     return out
 
 
@@ -142,7 +166,7 @@ def _project(ex, route):
         spatial = None
         if work.op in ("conv2d", "depthwise_conv2d"):
             spatial = spatial_binding(ex, opt.variant, name)
-        picks[name] = CallPick(opt.variant, opt.task.id, opt.record, spatial)
+        picks[name] = CallPick(opt.variant, opt.task.id, opt.record, spatial, opt.temporary_bytes)
         steps.append(Step(opt.task.id, (occ.id,)))
         primitives[variant_id, occ.id] = ex._primitives[opt.variant, occ.id]
     variant = Variant(variant_id, region.id, region.interface, steps, charges=route.charges)
@@ -157,9 +181,21 @@ def _resolve_graph(ex, observations, database, prices):
     if not ex.independent:
         raise ValueError("extract with per_call to request independent graph choices")
     checked, programs = _resolve(ex, observations, database, "both")
-    route = solve(ex.assessment.report, _costed_options(ex, checked), prices)
+    route = solve(
+        ex.assessment.report,
+        _costed_options(ex, checked, programs, prices.workspace_bytes is not None),
+        prices,
+    )
     selected, picks = _project(ex, route)
-    result = _select(ex.assessment, selected.study, [r.trial for r in checked.result.trials])
+    records = {
+        (call.id,): opt.record for call, opt in zip(ex.assessment.report.occurrences, route.steps)
+    }
+    result = _select(
+        ex.assessment,
+        selected.study,
+        [r.trial for r in checked.result.trials],
+        route_records=records,
+    )
     if result.estimate.total_us != float(route.cost):
         raise ValueError("selected step and transition totals disagree")
     plan = replace(checked, result=result)

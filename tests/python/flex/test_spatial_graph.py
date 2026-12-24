@@ -181,3 +181,24 @@ def test_independent_replay_keeps_packed_kernel_and_original_source():
     np.testing.assert_array_equal(run(factory, {"data": data}), expected)
     with pytest.raises(ValueError, match="stale|reproduce|source"):
         fc.build(design(conv_graph(change=1)), plan, database=db)
+
+
+def test_workspace_can_prefer_a_smaller_schedule_for_the_same_task():
+    ex, db, feed, ref = graph_case()
+    tasks = [get_task(ex, "graph.base", i) for i in range(5)]
+    obs = [native(db, ex, task, 2) for task in tasks]
+    sch = tvm.tir.Schedule(ex.tasks[tasks[2].id].dispatched[0])
+    sch.cache_write(sch.get_block("flex_pointwise_conv2d"), 0, "local")
+    sch.enter_postproc()
+    obs.append(native(db, ex, tasks[2], 1, trace=sch.trace))
+    size = ref.nbytes
+    normal = fc.select_graph(ex, obs, database=db)
+    assert normal.total_us == 9 and normal.peak_bytes == 4 * size
+    assert normal.calls["call2"].temporary_bytes == size
+    tight = fc.select_graph(ex, obs, database=db, workspace_bytes=3 * size)
+    assert tight.peak_bytes == 3 * size and tight.total_us == 10
+    assert tight.calls["call2"].task == normal.calls["call2"].task
+    assert tight.calls["call2"].record != normal.calls["call2"].record
+    assert len(tight.plan.result.trials) == len(obs)
+    for selected in (tight, normal):
+        np.testing.assert_array_equal(run(fc.build(ex, selected, database=db), feed), ref)

@@ -62,6 +62,41 @@ def _bytes(tensor):
     return prod(tensor.shape) * ((dtype.bits * dtype.lanes + 7) // 8)
 
 
+def temporary_bytes(ex, task, program):
+    """Count static TIR allocations after storage rewriting, once per executing worker.
+
+    This is the lowered tensor payload. Conservatively sum distinct Allocate
+    sites in a primitive. External inputs, constants and outputs are not
+    temporary allocations. The graph frontier already owns the outputs.
+    """
+    import tvm
+    from tvm import tir
+
+    with ex.target, tvm.transform.PassContext(opt_level=0, config=dict(ex.config)):
+        lowered = tvm.lower(program)
+    level = total = 0
+
+    def before(node):
+        nonlocal level, total
+        if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
+            level += 1
+        if isinstance(node, tir.Allocate):
+            if any(not isinstance(n, tir.IntImm) for n in node.extents):
+                raise ValueError(f"{task.id} has a dynamic temporary allocation")
+            dtype = DataType(node.dtype)
+            size = prod(int(n) for n in node.extents) * ((dtype.bits * dtype.lanes + 7) // 8)
+            total += size * (task.execution.threads if level else 1)
+
+    def after(node):
+        nonlocal level
+        if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
+            level -= 1
+
+    tir.stmt_functor.ir_transform(lowered["main"].body, before, after, ["tir.For", "tir.Allocate"])
+    declared = task.scratch_bytes + task.execution.threads * task.private_bytes
+    return max(declared, total)
+
+
 def _inputs(call, work, task, source):
     for i, (edge, tensor) in enumerate(zip(call.arguments, work.inputs)):
         # Only the activation may change layout. Filters are handled offline.
@@ -120,6 +155,7 @@ class Option:
     record: str
     cost: Fraction
     priority: int
+    temporary_bytes: int
 
 
 @dataclass(frozen=True)
@@ -134,7 +170,7 @@ class Route:
     def rank(self):
         # The live set determines future storage. The peak is a feasibility
         # constraint, never an additive tie breaker.
-        return (self.cost, -self.priority, tuple(o.variant for o in self.steps))
+        return (self.cost, -self.priority, tuple((o.variant, o.record) for o in self.steps))
 
 
 def _boundary(edge, before, after, views, prices):
@@ -205,7 +241,7 @@ class Frontier:
             steps = steps + (option,)
             value += option.cost
             priority += option.priority
-            scratch = task.scratch_bytes + task.execution.threads * task.private_bytes
+            scratch = option.temporary_bytes
             previous = current
         else:
             for edge in self.report.outputs:

@@ -148,6 +148,20 @@ def test_two_worker_compiled_launches():
     subprocess.run([sys.executable, "-B", __file__], env=env, check=True, timeout=120)
 
 
+def test_direct_quantized_temporaries_count_toward_live_workspace():
+    ex, _, ref = request()
+    db, rows = records(ex)
+    direct = fc.select_graph(ex, rows, database=db)
+    assert direct.calls["call0"].temporary_bytes > ref.nbytes
+    assert direct.peak_bytes == direct.calls["call0"].temporary_bytes + ref.nbytes
+    limit = 2 * ref.nbytes
+    with pytest.raises(ValueError, match="workspace|switch"):
+        fc.select_graph(ex, rows, database=db, workspace_bytes=limit)
+    pooled = fc.select_graph(ex, rows, database=db, workspace_bytes=limit, switch_us=10)
+    assert pooled.calls["call0"].temporary_bytes == 2 * 128
+    assert pooled.peak_bytes == limit and pooled.total_us == 13
+
+
 if __name__ == "__main__":
     actual("llvm")
     actual("c")

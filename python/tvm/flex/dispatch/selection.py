@@ -47,12 +47,14 @@ def _charges(charges):
     return known, missing
 
 
-def _step(task, step, reviews, *, identity):
+def _step(task, step, reviews, *, identity, required=None):
     # A trace may be valid for a search alternative and still violate a control.
     valid = [r for r in reviews if not r.reasons]
     excluded = tuple(r.id for r in valid if identity and r.trial.trace != ("EnterPostproc",))
     if excluded:
         valid = [r for r in valid if r.trial.trace == ("EnterPostproc",)]
+    if required is not None:
+        valid = [r for r in valid if r.id == required]
     best = min(valid, key=lambda r: (r.cost, r.id), default=None)
     issues = []
     cost = None
@@ -82,12 +84,16 @@ def _step(task, step, reviews, *, identity):
     return detail, cost, issues
 
 
-def _row(variant, tasks, by_task, blocked, controls):
+def _row(variant, tasks, by_task, blocked, controls, route_records=None):
     cost, missing = _charges(variant.charges)
     details = []
     for step in variant.steps:
         detail, amount, issues = _step(
-            tasks[step.task], step, by_task[step.task], identity=variant.control == "trivial"
+            tasks[step.task],
+            step,
+            by_task[step.task],
+            identity=variant.control == "trivial",
+            required=route_records[step.calls] if route_records is not None else None,
         )
         details.append(detail)
         missing.extend(issues)
@@ -207,6 +213,11 @@ def select(assessment, study, trials, *, baseline="both"):
     An untimed fallback can be looked up explicitly. It never completes the serial estimate.
     Observations and context counts are global, even when multiple rows share a task.
     """
+    return _select(assessment, study, trials, baseline=baseline)
+
+
+def _select(assessment, study, trials, *, baseline="both", route_records=None):
+    """A graph projection can require a smaller schedule for a specific step."""
     if baseline not in (*CONTROLS, "both"):
         raise ValueError(f"unknown baseline {baseline!r}")
     study.validate(assessment)
@@ -235,7 +246,7 @@ def select(assessment, study, trials, *, baseline="both"):
                 )
             )
             blocked.extend(edges[variant.id])
-            row, costs[variant.id] = _row(variant, tasks, by_task, blocked, controls)
+            row, costs[variant.id] = _row(variant, tasks, by_task, blocked, controls, route_records)
             rows.append(row)
             eligible += row.status in ("measured", "unmeasured")
             measured += row.status == "measured"
