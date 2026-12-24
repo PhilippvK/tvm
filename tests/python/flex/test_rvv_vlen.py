@@ -77,11 +77,20 @@ def test_exact_width_propagates_to_workers(bits):
 
 @pytest.mark.parametrize("extra", ["", ",+zvl256b", " -vector-width=256"])
 def test_hints_never_set_exact_range(extra):
-    assert "vscale_range" not in _build(Target(BASE + extra))
+    ir = _build(Target(BASE + extra))
+    assert "vscale_range" not in ir
+    assert "riscv-v-vector-bits-" not in ir
+
+
+def test_prevent_unverified_fixed_backend_flags():
+    with pytest.raises((ValueError, tvm.error.TVMError), match="cl-opt"):
+        Target(BASE + " -cl-opt=-riscv-v-vector-bits-max:int=256")
 
 
 def test_non_flex_and_machine_defaults():
-    assert "vscale_range" not in _build("llvm -mtriple=riscv64-linux-gnu -mattr=+v,+zvl256b")
+    ir = _build("llvm -mtriple=riscv64-linux-gnu -mattr=+v,+zvl256b")
+    assert "vscale_range" not in ir
+    assert "riscv-v-vector-bits-max:int=256" in ir
     assert "vscale_range" not in _build("llvm -device=flex_cpu -profile=host_scalar")
 
 

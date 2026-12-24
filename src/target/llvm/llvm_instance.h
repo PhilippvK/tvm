@@ -167,9 +167,10 @@ class LLVMTargetInfo {
    * \brief Constructs LLVMTargetInfo from `Target`
    * \param scope LLVMInstance object
    * \param target TVM JSON Target object for target "llvm"
+   * \param from_metadata Use recorded machine options without reapplying defaults.
    */
   // NOLINTNEXTLINE(runtime/references)
-  LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target);
+  LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target, bool from_metadata = false);
 
   /*!
    * \brief Destroys LLVMTargetInfo object
@@ -400,6 +401,8 @@ class LLVMTarget : public LLVMTargetInfo {
    * \param target TVM target string for target "llvm"
    */
   LLVMTarget(LLVMInstance& scope, const std::string& target_str);  // NOLINT(runtime/references)
+  /*! \brief Reconstruct the machine target used when the module was compiled. */
+  LLVMTarget(LLVMInstance& scope, const llvm::Module& module);  // NOLINT(runtime/references)
   /*!
    * \brief Destroys LLVMTarget object
    */

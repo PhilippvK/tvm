@@ -202,7 +202,8 @@ std::ostream& operator<<(std::ostream& os, const LLVMTargetInfo::Option& opt) {
 LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const Target& target)
     : LLVMTargetInfo(instance, target->Export()) {}
 
-LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target) {
+LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target,
+                               bool from_metadata) {
   triple_ = Downcast<String>(target.Get("mtriple").value_or(String("default")));
   if (triple_.empty() || triple_ == "default") {
     triple_ = llvm::sys::getDefaultTargetTriple();
@@ -322,16 +323,14 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
     CHECK(!exact_rvv_vlen_ || vector_width_ >= min_vlen) << "VLEN below the Zvl minimum";
     if (min_vlen > 0 && (vector_width_ == 0)) vector_width_ = min_vlen;
 #endif
-    if (vector_width_ > 0) {
-      // push cl-opt to LLVM
-      llvm_options_.push_back(
-          ParseOptionString("-riscv-v-vector-bits-min:int=" + std::to_string(vector_width_)));
-      llvm_options_.push_back(
-          ParseOptionString("-riscv-v-vector-bits-max:int=" + std::to_string(vector_width_)));
-    } else {
-      // fallback default (codegen will warn)
-      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-min:int=256"));
-      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-max:int=256"));
+    // FLEX leaves scalable targets to LLVM. Pinning the maximum to Zvl can
+    // cause whole-register stores to overwrite adjacent rows on wider CPUs.
+    // Saved modules already carry their complete set of machine options.
+    bool flex = Downcast<Optional<String>>(target.Get("device")).value_or("") == "flex_cpu";
+    if (!from_metadata && (!flex || exact_rvv_vlen_)) {
+      auto bits = std::to_string(vector_width_ > 0 ? vector_width_ : 256);
+      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-min:int=" + bits));
+      llvm_options_.push_back(ParseOptionString("-riscv-v-vector-bits-max:int=" + bits));
     }
   }
 
@@ -997,6 +996,11 @@ LLVMTarget::LLVMTarget(LLVMInstance& instance, const Target& target)
 
 LLVMTarget::LLVMTarget(LLVMInstance& scope, const std::string& target_str)
     : LLVMTarget(scope, Target(target_str)) {}
+
+LLVMTarget::LLVMTarget(LLVMInstance& scope, const llvm::Module& module)
+    : LLVMTarget(scope,
+                 LLVMTargetInfo(scope, Target(GetTargetMetadata(module))->Export(),
+                                /*from_metadata=*/module.getModuleFlag("tvm_target") != nullptr)) {}
 
 LLVMTarget::~LLVMTarget() {
   // Revert all applied LLVM options.

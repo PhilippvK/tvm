@@ -190,7 +190,7 @@ PackedFunc LLVMModuleNode::GetFunction(const String& name, const ObjectPtr<Objec
   std::lock_guard<std::mutex> lock(mutex_);
 
   TVMBackendPackedCFunc faddr;
-  With<LLVMTarget> llvm_target(*llvm_instance_, LLVMTarget::GetTargetMetadata(*module_));
+  With<LLVMTarget> llvm_target(*llvm_instance_, *module_);
   if (name == runtime::symbol::tvm_module_main) {
     const char* entry_name = reinterpret_cast<const char*>(
         GetGlobalAddr(runtime::symbol::tvm_module_main, *llvm_target));
@@ -252,7 +252,7 @@ void LLVMModuleNode::SaveToFile(const String& file_name_str, const String& forma
   if (is_obj_file || is_asm_file) {
     auto llvm_file_target = is_obj_file ? llvm_object_file_target : llvm_assembly_file_target;
 
-    With<LLVMTarget> llvm_target(*llvm_instance_, LLVMTarget::GetTargetMetadata(*module_));
+    With<LLVMTarget> llvm_target(*llvm_instance_, *module_);
     llvm::legacy::PassManager pass;
     llvm::TargetMachine* tm = llvm_target->GetOrCreateTargetMachine();
 
@@ -286,7 +286,7 @@ String LLVMModuleNode::GetSource(const String& format) {
   llvm::raw_svector_ostream rso(str);
 
   if (fmt == "s" || fmt == "asm") {
-    With<LLVMTarget> llvm_target(*llvm_instance_, LLVMTarget::GetTargetMetadata(*module_));
+    With<LLVMTarget> llvm_target(*llvm_instance_, *module_);
 #if TVM_LLVM_VERSION <= 60
     std::unique_ptr<llvm::Module> m = llvm::CloneModule(module_);
 #else
@@ -411,7 +411,7 @@ void LLVMModuleNode::InitMCJIT() {
     return;
   }
   // MCJIT builder
-  With<LLVMTarget> llvm_target(*llvm_instance_, LLVMTarget::GetTargetMetadata(*module_));
+  With<LLVMTarget> llvm_target(*llvm_instance_, *module_);
   llvm::EngineBuilder builder(std::move(module_owning_ptr_));
 
   // set options
@@ -475,7 +475,7 @@ void LLVMModuleNode::InitORCJIT() {
     return;
   }
   // ORCJIT builder
-  With<LLVMTarget> llvm_target(*llvm_instance_, LLVMTarget::GetTargetMetadata(*module_));
+  With<LLVMTarget> llvm_target(*llvm_instance_, *module_);
   llvm::orc::JITTargetMachineBuilder tm_builder(llvm::Triple(llvm_target->GetTargetTriple()));
 
   // set options

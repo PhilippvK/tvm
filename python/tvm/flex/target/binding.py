@@ -122,6 +122,10 @@ def _check_machine_options(isa, kind, config):
 
 def _check_exact_vlen(isa, attrs, config):
     """Only the deployment may guarantee a fixed RVV VLEN. Zvl is a lower bound."""
+    if isa.arch == "riscv":
+        for flag in config.get("cl-opt", ()):
+            if str(flag).lstrip("-").startswith("riscv-v-vector-bits-"):
+                raise ValueError("cl-opt cannot set RVV VLEN, use -flex-rvv-vlen")
     if "flex-rvv-vlen" not in config:
         return
     bits = int(config["flex-rvv-vlen"])
@@ -145,9 +149,6 @@ def _check_exact_vlen(isa, attrs, config):
                 raise ValueError(f"{attr} conflicts with exact RVV VLEN")
     if int(config.get("vector-width", bits)) != bits:
         raise ValueError("vector-width conflicts with exact RVV VLEN")
-    for flag in config.get("cl-opt", ()):
-        if str(flag).lstrip("-").startswith("riscv-v-vector-bits-"):
-            raise ValueError("cl-opt cannot override exact RVV VLEN")
 
 
 def _toolchain(profile, kind, config):
