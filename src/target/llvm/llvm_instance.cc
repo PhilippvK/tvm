@@ -286,8 +286,25 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
     }
   }
 
-  // RISCV code model & vlen
+  // A width hint, a Zvl minimum and the legacy fallback do not constrain IR vscale.
   auto arch = llvm::Triple(triple_).getArch();
+  if (const auto& v = Downcast<Optional<runtime::Int>>(target.Get("flex-rvv-vlen"))) {
+#if TVM_LLVM_VERSION >= 140
+    const auto bits = v.value()->value;
+    CHECK(Downcast<Optional<String>>(target.Get("device")).value_or("") == "flex_cpu" &&
+          (arch == llvm::Triple::riscv32 || arch == llvm::Triple::riscv64) &&
+          std::find(attrs_.begin(), attrs_.end(), "+v") != attrs_.end())
+        << "Exact RVV VLEN requires a FLEX RISC-V target with +v";
+    CHECK(bits >= 128 && bits <= 65536 && (bits & (bits - 1)) == 0) << "Invalid exact RVV VLEN";
+    CHECK(vector_width_ == 0 || vector_width_ == bits) << "Conflicting -vector-width";
+    exact_rvv_vlen_ = bits;
+    vector_width_ = bits;
+#else
+    LOG(FATAL) << "Exact RVV VLEN requires LLVM 14 or newer";
+#endif
+  }
+
+  // RISCV code model & vlen
   if (arch == llvm::Triple::riscv32 || arch == llvm::Triple::riscv64) {
     // code model
     code_model_ = llvm::CodeModel::Medium;
@@ -302,6 +319,7 @@ LLVMTargetInfo::LLVMTargetInfo(LLVMInstance& instance, const TargetJSON& target)
           if (min_vlen_ > min_vlen) min_vlen = min_vlen_;
       }
     }
+    CHECK(!exact_rvv_vlen_ || vector_width_ >= min_vlen) << "VLEN below the Zvl minimum";
     if (min_vlen > 0 && (vector_width_ == 0)) vector_width_ = min_vlen;
 #endif
     if (vector_width_ > 0) {

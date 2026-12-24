@@ -288,6 +288,7 @@ TVM_REGISTER_TARGET_KIND("llvm", kDLCPU)
     .add_attr_option<String>("jit")
     // TVM & LLVM custom vector bit width
     .add_attr_option<runtime::Int>("vector-width")
+    .add_attr_option<runtime::Int>("flex-rvv-vlen")
     .set_default_keys({"cpu"})
     // Force the external codegen kind attribute to be registered, even if no external
     // codegen targets are enabled by the TVM build.

@@ -247,6 +247,8 @@ class LLVMTargetInfo {
    * \return number of bits for vector width
    */
   const int GetVectorWidth() const { return vector_width_; }
+  /*! \brief Guaranteed RVV VLEN in bits, or zero when no deployment promise was made. */
+  unsigned GetExactRVVVLEN() const { return exact_rvv_vlen_; }
   /*!
    * \brief Get the LLVM optimization level
    * \return optimization level for this target
@@ -362,6 +364,7 @@ class LLVMTargetInfo {
   std::shared_ptr<llvm::TargetMachine> target_machine_;
   std::string jit_engine_ = "mcjit";
   int vector_width_{0};
+  unsigned exact_rvv_vlen_{0};
 };
 
 /*!

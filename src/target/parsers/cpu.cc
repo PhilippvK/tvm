@@ -47,8 +47,8 @@ TargetJSON ParseTarget(TargetJSON target) {
     target = (*resolve)(target).operator TargetJSON();
   } else {
     CHECK(!target.count("profile") && !target.count("flex-profile-data") &&
-          !target.count("intrinsics"))
-        << "FLEX profile and intrinsics require -device=flex_cpu";
+          !target.count("intrinsics") && !target.count("flex-rvv-vlen"))
+        << "FLEX profile, intrinsics and exact VLEN require -device=flex_cpu";
     if (target.count("keys")) {
       if (const auto* keys = target.at("keys").as<ArrayNode>()) {
         for (const ObjectRef& key : *keys) {

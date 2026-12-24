@@ -411,6 +411,19 @@ void CodeGenLLVM::HandleImport(const std::string& code) {
   mlib->setTargetTriple(llvm_target_->GetTargetTriple());
 #endif
   mlib->setDataLayout(llvm_target_->GetOrCreateTargetMachine()->createDataLayout());
+#if TVM_LLVM_VERSION >= 140
+  if (unsigned bits = llvm_target_->GetExactRVVVLEN()) {
+    // Never overwrite the assumptions of a separately compiled kernel.
+    unsigned scale = bits / 64;
+    for (const llvm::Function& f : mlib->functions()) {
+      if (f.isDeclaration() || !f.hasFnAttribute(llvm::Attribute::VScaleRange)) continue;
+      auto range = f.getFnAttribute(llvm::Attribute::VScaleRange);
+      auto max = range.getVScaleRangeMax();
+      CHECK(range.getVScaleRangeMin() <= scale && (!max || scale <= *max))
+          << "Imported function " << f.getName().str() << " has incompatible vscale_range";
+    }
+  }
+#endif
   if (flex_import) {
     // FLEX uses content-derived names. Link-once definitions allow reuse across
     // tiles and remain callable when the selected policy forbids inlining.
@@ -1208,6 +1221,14 @@ llvm::Function* CodeGenLLVM::GetIntrinsicDecl(llvm::Intrinsic::ID id, llvm::Type
 }
 
 void CodeGenLLVM::SetTargetAttributes(llvm::Function* func) {
+#if TVM_LLVM_VERSION >= 140
+  if (unsigned bits = llvm_target_->GetExactRVVVLEN()) {
+    // LLVM models one scalable RVV vector register as vscale x 64 bits.
+    unsigned scale = bits / 64;
+    func->addFnAttr(
+        llvm::Attribute::getWithVScaleRangeArgs(*llvm_target_->GetContext(), scale, scale));
+  }
+#endif
   const std::string& cpu = llvm_target_->GetCPU();
   if (!cpu.empty()) {
     func->addFnAttr("target-cpu", cpu);

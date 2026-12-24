@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import re
 from typing import Tuple
 
 from .._schema import _Node
@@ -119,6 +120,36 @@ def _check_machine_options(isa, kind, config):
                 raise ValueError(f"{field}={value} conflicts with riscv xlen={isa.xlen}")
 
 
+def _check_exact_vlen(isa, attrs, config):
+    """Only the deployment may guarantee a fixed RVV VLEN. Zvl is a lower bound."""
+    if "flex-rvv-vlen" not in config:
+        return
+    bits = int(config["flex-rvv-vlen"])
+    if bits < 128 or bits > 65536 or bits & (bits - 1):
+        raise ValueError("exact RVV VLEN must be a power of two in [128, 65536] bits")
+    if (
+        isa.arch != "riscv"
+        or "rvv" not in isa.extensions
+        or "+v" not in attrs
+        or any(attr.startswith(("-zve", "-zvl")) or attr in ("-d", "-f") for attr in attrs)
+    ):
+        raise ValueError("exact RVV VLEN requires an RVV profile and full +v")
+    vector = isa.vector
+    if (vector.min_bits and bits < vector.min_bits) or (vector.max_bits and bits > vector.max_bits):
+        raise ValueError("exact RVV VLEN outside profile vector bounds")
+    for attr in attrs:
+        if attr.startswith("+zvl"):
+            match = re.fullmatch(r"\+zvl([1-9][0-9]{0,4})b", attr)
+            lower = int(match[1]) if match else 0
+            if lower < 32 or lower & (lower - 1) or bits < lower:
+                raise ValueError(f"{attr} conflicts with exact RVV VLEN")
+    if int(config.get("vector-width", bits)) != bits:
+        raise ValueError("vector-width conflicts with exact RVV VLEN")
+    for flag in config.get("cl-opt", ()):
+        if str(flag).lstrip("-").startswith("riscv-v-vector-bits-"):
+            raise ValueError("cl-opt cannot override exact RVV VLEN")
+
+
 def _toolchain(profile, kind, config):
     tool = profile.toolchain
     if kind not in tool.kinds:
@@ -137,6 +168,7 @@ def _toolchain(profile, kind, config):
         attrs = _strings(config.get("mattr", ()), "mattr")
         combined = tuple(dict.fromkeys((*tool.mattr, *attrs)))
         check_mattr(combined)
+        _check_exact_vlen(isa, combined, config)
         for extension, flag in (
             ("rvv", "v"),
             ("mve", "mve"),
