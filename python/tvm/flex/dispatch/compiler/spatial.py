@@ -36,12 +36,15 @@ class Im2Col(_Node):
     order: str = "HWI"
     k_block: int = 1
     n_block: int = 1
+    workers: int = 1
 
     def _check(self):
         if self.mode not in ("global", "local"):
             raise ValueError("im2col requires global or local storage")
         if self.rows < 0 or bool(self.rows) != (self.mode == "local"):
             raise ValueError("only local im2col requires a positive row tile")
+        if self.workers < 1 or (self.mode == "global" and self.workers != 1):
+            raise ValueError("positive worker count required, only local patches can use a pool")
         if self.order not in ("HWI", "IHW") or min(self.k_block, self.n_block) < 1:
             raise ValueError("invalid im2col reduction order or block")
 
@@ -55,6 +58,8 @@ class Im2Col(_Node):
         shape = ((n + nb - 1) // nb, (k + kb - 1) // kb, nb, kb)
         if self.rows > m:
             raise ValueError("local im2col tile exceeds output positions")
+        if self.rows and self.workers > (m + self.rows - 1) // self.rows:
+            raise ValueError("more workers than spatial tiles")
         return (m, shape[1] * kb), shape
 
     def scratch(self, work):
@@ -147,6 +152,8 @@ def patch_schedule(ex, task):
     if "im2col" not in task.options:
         raise ValueError("expected an im2col task")
     spec = Im2Col(**task.options["im2col"])
+    if spec.workers != task.execution.threads:
+        raise ValueError("im2col workers disagree with the execution plan")
     sch = tir.Schedule(ex.tasks[task.id].dispatched[0], seed=1, debug_mask="all")
     if spec.mode == "local":
         block = sch.get_block("flex_patch_conv")
@@ -167,6 +174,8 @@ def patch_schedule(ex, task):
         row, _ = sch.split(m, factors=[None, spec.rows])
         sch.compute_at(patch, row, preserve_unit_loops=True)
         sch.set_scope(patch, 0, "local")
+        if spec.workers > 1:
+            sch.parallel(row)
     sch.enter_postproc()
     return sch
 

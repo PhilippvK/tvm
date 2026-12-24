@@ -66,7 +66,7 @@ class Invocation(_Node):
 
 @dataclass(frozen=True)
 class Manifest(_Document):
-    """A serial plan checked against the generated executor, in execution order."""
+    """A plan checked against the generated executor, in execution order."""
 
     source: SourceMap
     snapshot: Snapshot

@@ -213,7 +213,10 @@ def _issues(ex, task, observation, record, group):
         yield "missing_decision"
     if len(decisions) != len(record.trace[1]) or decisions - samples:
         yield "invalid_decision"
-    if any(label in ("Parallel", "Bind") for label in trial.trace):
+    # Only the exact private row-tile schedule can open a parallel region.
+    # _resolve verifies the entire replayed TIR against patch_schedule.
+    pooled = "im2col" in task.options and task.execution.threads > 1
+    if "Bind" in trial.trace or ("Parallel" in trial.trace and not pooled):
         yield "nonserial_trace"
     if bool(task.kernel) != ("Tensorize" in trial.trace):
         yield "kernel_contract"

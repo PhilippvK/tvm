@@ -55,6 +55,24 @@ class GraphSelection(_Document):
     plan: Selection
     version: int = VERSION
 
+    def check_runtime(self):
+        """Check the selected unpinned pool on the launching thread before execution.
+
+        The graph's parallel loops use the runtime's current pool. Native
+        callers must also verify runtime.NumThreads before launching.
+        """
+        import tvm
+
+        required = {
+            pick.spatial.execution.threads
+            for pick in self.calls.values()
+            if pick.spatial and pick.spatial.im2col and pick.spatial.execution.threads > 1
+        }
+        if required:
+            actual = tvm.get_global_func("runtime.NumThreads")()
+            if required != {actual}:
+                raise ValueError(f"graph expects thread pool {sorted(required)}, found {actual}")
+
 
 def _costs(name, known, values):
     if values is None:

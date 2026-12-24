@@ -30,7 +30,7 @@ from tvm.relay.backend import Executor, Runtime
 from tvm.tir.analysis import estimate_tir_flops
 
 from ..._schema import _Node, canonical_json
-from ...target.execution import GroupResolution
+from ...target.execution import GroupResolution, plan_execution
 from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
@@ -124,6 +124,11 @@ def _bind(
         check_initializer(native.dispatched[0])
         options["im2col"] = impl.im2col.to_dict()
         scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
+    execution = None
+    if grouped:
+        execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
+    elif impl.im2col and impl.im2col.workers > 1:
+        execution = plan_execution(assessment.resolution, threads=impl.im2col.workers)
     task = Task.bind(
         assessment,
         "pending",
@@ -136,10 +141,8 @@ def _bind(
         numerical=numerical,
         equality="structural",
         kernel_id=kernel,
-        execution=group_plan(assessment.resolution, resources, kernel, cpu_ids)
-        if grouped
-        else None,
-        resources=None if grouped else resources,
+        execution=execution,
+        resources=None if execution else resources,
         packing=expr.packing,
         reuse_proof=proof,
         use_meta_schedule=mode != "fixed",
@@ -155,6 +158,41 @@ def _bind(
 _ROUNDING = "tir.tflite_double_rounding"
 _LEGALIZE = "relay.qnn.disable_legalize_ops"
 _QNN_OPS = ("qnn.dense", "qnn.conv2d")
+
+
+def _pool(groups, independent, state, resources, executor, target, config):
+    """Only whole, homogeneous native thread pools can run these host trials."""
+    workers = {
+        impl.im2col.workers
+        for group in groups
+        for alternative in group.alternatives
+        for impl in alternative.implementations
+        if impl.im2col and impl.im2col.workers > 1
+    }
+    if not workers:
+        if state.threads != 1:
+            raise ValueError(
+                "FLEX planned lowering requires a serial target or verified deployment"
+            )
+        return
+    core = state.profile.core
+    if (
+        not independent
+        or executor.name != "graph"
+        or state.runtime.mode != "cpp"
+        or state.runtime.threading != "thread_pool"
+        or core.isa.arch != "native"
+        or core.groups
+        or core.cpu_ids is not None
+        or resources.pinning
+        or resources.topology
+        or workers != {state.threads}
+        or resources.workers != state.threads
+        or target.kind.name not in ("c", "llvm")
+    ):
+        raise ValueError("local im2col workers require the whole unpinned native graph thread pool")
+    if target.kind.name == "c":
+        config["tir.aot_preserve_parallel_for"] = True
 
 
 def _policy(mod, pass_config, disable_qnn_legalize):
@@ -254,6 +292,8 @@ def extract(
     receive automatic one-call regions. Alternatively, per_call maps original
     IDs to independent implementations in addition to the direct baseline.
     Use select_graph for this mode, providing boundary costs at selection.
+    For parallel local patches use the full unpinned native thread pool.
+    Call GraphSelection.check_runtime on the executing thread before launch.
     Conversion prices for fixed groups may be a fixed
     duration in microseconds or a mapping by Conversion.id. Unpriced work
     is unmeasured. The returned search filter never drops a required step.
@@ -283,6 +323,7 @@ def extract(
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
+    groups = tuple(groups)
     if per_call is not None:
         if groups or deployment is not None or conversion_us is not None:
             raise ValueError("per_call needs independent choices and costs at graph selection")
@@ -294,8 +335,8 @@ def extract(
         if not isinstance(deployment, CPUDeployment) or executor.name != "graph" or groups:
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
-    elif a.resolution.threads != 1:
-        raise ValueError("FLEX planned lowering requires a serial target or verified deployment")
+    else:
+        _pool(groups, per_call is not None, a.resolution, resources, executor, target, config)
     snap = Snapshot.capture(
         a,
         compiler=str(tvm.support.libinfo()["GIT_COMMIT_HASH"]),

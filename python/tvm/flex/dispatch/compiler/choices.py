@@ -60,6 +60,8 @@ class Alternative(_Node):
             return "fixed"
         if self.control == "trivial":
             return "identity"
+        if impl.im2col and impl.im2col.workers > 1:
+            return "parallel"
         return "tensorize" if impl.kernel else "serial"
 
 
