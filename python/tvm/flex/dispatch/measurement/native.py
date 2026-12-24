@@ -25,16 +25,21 @@ import time
 
 import numpy as np
 import tvm
+from tvm._ffi._ctypes.types import TVMValue
 from tvm._ffi.base import _LIB, raise_last_ffi_error
 from tvm._ffi.libinfo import find_include_path
 from tvm.flex.intrin.harness import _Guarded
 
-from .protocol import Block, Clock, CLOCK_READS, COUNTS, CPU, SIBLING
+from .protocol import Block, Clock, CLOCK_READS, COUNTS, CPU, NATIVE_COUNTS, SIBLING
 
 
 # No Python, graph construction, NDArray wrapping, argument staging or allocation
 # by the harness in the timed region. The CPU graph's sync is part of each run.
-SOURCE = r"""
+SOURCE = (
+    f"""#define MAX_BATCH {max(NATIVE_COUNTS)}
+#define TVM_VALUE_BYTES {ct.sizeof(TVMValue)}
+"""
+    + r"""
 #define _GNU_SOURCE
 #include <sched.h>
 #include <stdint.h>
@@ -76,16 +81,15 @@ int measure_clock(int cpu, int n, int64_t *result) {
   return 0;
 }
 
-int run_block(__typeof__(&TVMFuncCall) invoke, __typeof__(&TVMSynchronize) sync,
-              TVMFunctionHandle fn, void **handles, int nargs, int distinct,
+int run_block_v2(__typeof__(&TVMFuncCall) invoke, __typeof__(&TVMSynchronize) sync,
+              TVMFunctionHandle fn, TVMValue *args, size_t slots, int nargs, int distinct,
               int number, int graph, int timed, int cpu, int64_t *result) {
-  if (number < 1 || number > 256 || nargs < 0 || nargs > 3) return -1;
-  TVMValue args[256][3], ret;
+  _Static_assert(sizeof(TVMValue) == TVM_VALUE_BYTES, "TVMValue ABI changed");
+  if (number < 1 || number > MAX_BATCH || (number & (number - 1)) ||
+      nargs < 0 || nargs > 3 || !args || slots < 3u * (distinct ? number : 1)) return -1;
+  TVMValue ret;
   int codes[3] = {kTVMNDArrayHandle, kTVMNDArrayHandle, kTVMNDArrayHandle};
   int type = kTVMNullptr;
-  for (int i = 0; i < (distinct ? number : 1); ++i) {
-    for (int j = 0; j < nargs; ++j) args[i][j].v_handle = handles[i*nargs+j];
-  }
   struct rusage before, after;
   int status = 0;
   if (getrusage(RUSAGE_THREAD, &before)) return -1;
@@ -95,7 +99,7 @@ int run_block(__typeof__(&TVMFuncCall) invoke, __typeof__(&TVMSynchronize) sync,
   int64_t start = timed ? now() : 0;
   if (start < 0) return -1;
   for (int i = 0; i < number; ++i) {
-    status = invoke(fn, args[distinct ? i : 0], codes, nargs, &ret, &type);
+    status = invoke(fn, args + (distinct ? 3 * i : 0), codes, nargs, &ret, &type);
     if (!status && graph) status = sync(kDLCPU, 0, NULL);
     if (status) break;
   }
@@ -109,6 +113,7 @@ int run_block(__typeof__(&TVMFuncCall) invoke, __typeof__(&TVMSynchronize) sync,
   return 0;
 }
 """
+)
 
 
 def compile_bridge(path):
@@ -144,15 +149,22 @@ def sibling_ticks():
     raise ValueError("missing SMT sibling counters")
 
 
+def _counts(counts):
+    if counts not in (COUNTS, NATIVE_COUNTS) or any(type(n) is not int for n in counts):
+        raise ValueError("unapproved native counts")
+    return counts
+
+
 class Bridge:
     """Load a verified local loop. Library loading is outside the measurement boundary."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, counts=COUNTS):
+        self.counts = _counts(counts)
         self.lib = ct.CDLL(str(path))
         self.lib.measure_clock.argtypes = [ct.c_int, ct.c_int, ct.POINTER(ct.c_int64)]
-        self.lib.run_block.argtypes = (
+        self.lib.run_block_v2.argtypes = (
             [ct.c_void_p] * 3
-            + [ct.POINTER(ct.c_void_p)]
+            + [ct.POINTER(TVMValue), ct.c_size_t]
             + [ct.c_int] * 6
             + [ct.POINTER(ct.c_int64)]
         )
@@ -164,6 +176,8 @@ class Bridge:
         return Clock(data[0], data[1], CLOCK_READS)
 
     def bind(self, func, batch):
+        if batch.counts != self.counts:
+            raise ValueError("different protocol counts on bridge and batch")
         return Invocation(self, func, batch)
 
 
@@ -174,11 +188,16 @@ def _same(got, expected):
 class Batch:
     """Guard all physical buffers. Use a distinct accumulator for each tile update."""
 
-    def __init__(self, case, capacity, *, initial=None, heads=None):
+    def __init__(self, case, capacity, *, initial=None, heads=None, counts=COUNTS):
+        self.counts = _counts(counts)
         self.case = case
         self.initial = initial
         self.graph = heads is not None
-        if capacity not in COUNTS or (initial is None and capacity != 1):
+        if (
+            type(capacity) is not int
+            or capacity not in self.counts
+            or (initial is None and capacity != 1)
+        ):
             raise ValueError("invalid batch length")
         if initial is not None and (
             len(case.outputs) != 1
@@ -207,7 +226,11 @@ class Batch:
         self.arrays = [[tvm.nd.from_dlpack(x.view) for x in row] for row in self.buffers]
 
     def _rows(self, number):
-        if number not in COUNTS or (self.initial is not None and number > len(self.buffers)):
+        if (
+            type(number) is not int
+            or number not in self.counts
+            or (self.initial is not None and number > len(self.buffers))
+        ):
             raise ValueError("invalid block length")
         return self.buffers[:number] if self.initial is not None else self.buffers
 
@@ -242,8 +265,13 @@ class Invocation:
     def __init__(self, bridge, func, batch):
         self.bridge, self.func, self.batch = bridge, func, batch
         self.nargs = 0 if batch.graph else len(batch.arrays[0])
-        pointers = [ct.cast(a.handle, ct.c_void_p) for row in batch.arrays for a in row]
-        self.handles = (ct.c_void_p * len(pointers))(*pointers)
+        # Keep the bounded ABI storage and the NDArrays it references alive together.
+        # Graph calls have no packed arguments. Their zero-copy arrays belong to the batch.
+        self.args = (TVMValue * (3 * len(batch.arrays)))()
+        if self.nargs:
+            for index, row in enumerate(batch.arrays):
+                for arg, arr in enumerate(row):
+                    self.args[3 * index + arg].v_handle = ct.cast(arr.handle, ct.c_void_p).value
         self.owners = []
         self.reset_ns = 0
 
@@ -254,11 +282,12 @@ class Invocation:
             self.reset_ns += time.perf_counter_ns() - start
         data = (ct.c_int64 * 7)()
         old = sibling_ticks() if timed else 0
-        if self.bridge.lib.run_block(
+        if self.bridge.lib.run_block_v2(
             _LIB.TVMFuncCall,
             _LIB.TVMSynchronize,
             self.func.handle,
-            self.handles,
+            self.args,
+            len(self.args),
             self.nargs,
             int(self.batch.initial is not None),
             number,
@@ -315,7 +344,7 @@ def graph(bridge, path, case, input_names, graph_json, costs=None):
     params = tuple(executor.get_input(name).numpy() for name in constants)
     case = Case(case.inputs + params, case.outputs)
     heads = [tuple(h) for h in graph_data["heads"]]
-    batch = Batch(case, 1, heads=heads)
+    batch = Batch(case, 1, heads=heads, counts=bridge.counts)
     arrays = batch.arrays[0]
     for i, name in enumerate((*input_names, *constants)):
         executor.set_input_zero_copy(name, arrays[i])

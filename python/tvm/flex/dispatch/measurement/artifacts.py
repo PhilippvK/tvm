@@ -238,15 +238,15 @@ def _bind(path, binary, study, item, bridge, costs):
     module = native.load_module(path, costs)
     if item.boundary == "tile":
         case, initial = pilot.tile_case(study.base.assessment.resolution, item.label)
-        batch = native.Batch(case, max(p.COUNTS), initial=initial)
+        batch = native.Batch(case, max(bridge.counts), initial=initial, counts=bridge.counts)
         symbol = "flex_tile"
     elif item.candidate:
-        batch = native.Batch(study.cases[_candidate(study, item).task], 1)
+        batch = native.Batch(study.cases[_candidate(study, item).task], 1, counts=bridge.counts)
         symbol = "main"
     else:
         name = f"call{item.index}.{item.label}"
         (symbol,) = tuple(s.symbol for s in binary.graph.invocations if s.variant == name)
-        batch = native.Batch(study.controls[name], 1)
+        batch = native.Batch(study.controls[name], 1, counts=bridge.counts)
     call = bridge.bind(module.get_function(symbol, query_imports=True), batch)
     call.owners.append(module)
     return call
