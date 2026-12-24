@@ -27,7 +27,12 @@ from typing import Tuple, Union, get_args, get_origin
 
 def _encode(obj):
     if isinstance(obj, _Node):
-        return {f.name: _encode(getattr(obj, f.name)) for f in fields(obj)}
+        # Opt-in extension fields must not change existing profile and replay digests.
+        return {
+            f.name: _encode(getattr(obj, f.name))
+            for f in fields(obj)
+            if not (f.metadata.get("omit_none") and getattr(obj, f.name) is None)
+        }
     if isinstance(obj, Mapping):
         return {k: _encode(v) for k, v in obj.items()}
     if isinstance(obj, tuple):

@@ -18,6 +18,7 @@
 """Bind grouped fixed lowering to verified CPU capabilities and native objects."""
 
 from dataclasses import dataclass, field
+import hashlib
 from types import MappingProxyType
 from typing import Mapping, Tuple
 
@@ -58,6 +59,18 @@ class CPUDeployment:
         object.__setattr__(self, "features", MappingProxyType(features))
         object.__setattr__(self, "objects", MappingProxyType(dict(self.objects)))
 
+    def link_objects(self, state):
+        """Generate only the explicitly requested X60 catalog, keeping native bytes out of JSON."""
+        entries = state.profile.catalog.entries if state.profile.version == 2 else ()
+        panels = [e for e in entries if e.implementation.provider == "x60_panel_v1"]
+        if not panels:
+            return self.objects
+        if self.vector_bytes != 32 or state.profile.core.name != "x60":
+            raise ValueError("the panel library requires X60 with VLEN=256")
+        from ...intrin.x60 import library
+
+        return MappingProxyType({**self.objects, "x60": library(panels)})
+
     def assess(self, original, resources):
         """Recompute every legality decision before extraction and before materialization."""
         state = original.resolution
@@ -88,7 +101,13 @@ class CPUDeployment:
             if not set(plan.cpu_ids).issubset(self.features.get(family, ())):
                 raise ValueError(f"{family} capability missing for the planned CPU group")
         objects = {}
-        if "ime1" in state.requested:
+        if "ime1" in state.requested and (
+            state.profile.version != 2
+            or any(
+                e.implementation.provider == "ime1_gemm_i8_v1"
+                for e in state.profile.catalog.entries
+            )
+        ):
             from ...intrin.ime1 import object_digest
 
             if self.vector_bytes != 32:
@@ -96,6 +115,9 @@ class CPUDeployment:
             objects["ime1"] = object_digest(self.objects.get("ime1"))
         if set(self.objects) != set(objects):
             raise ValueError("unexpected native object")
+        payload = self.link_objects(state)
+        if "x60" in payload:
+            objects["x60"] = hashlib.sha256(payload["x60"]).hexdigest()
         bound = inventory(
             GroupResolution(
                 **vars(state),
@@ -193,9 +215,15 @@ def fixed_program(ex, task, original, cpu_ids):
         raise ValueError(f"stale group or fixed task {task.id}")
     if not task.kernel:
         return ir.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
-    binding = register(state, key)
-    if binding.kernel.digest != task.kernel.digest or task.packing != "NK-nk":
+    entry = state.profile.catalog.get(key)
+    if entry.digest != task.kernel.digest or task.packing != "NK-nk":
         raise ValueError("stale packed group kernel")
+    if entry.implementation.provider == "x60_panel_v1":
+        from .panel import lower_panel
+
+        program = lower_panel(original, entry, expected.cpu_ids)
+        return ir.IRModule({"main": program})
+    binding = register(state, key)
     tile = binding.kernel.instruction.op
     sch = tir.Schedule(original, seed=1, debug_mask="all")
     block = sch.get_block("flex_packed_dense")

@@ -43,6 +43,16 @@ def implementation_checks(entry):
     """Distinguish expressible descriptors from the exact contracts of compiled providers."""
     op = entry.instruction.op
     provider = entry.implementation.provider
+    if provider == "x60_panel_v1":
+        from .x60 import panel_for
+
+        try:
+            panel_for(entry)
+        except ValueError as err:
+            yield Rejection("implementation", str(err))
+        return
+    if entry.options.row_group is not None:
+        yield Rejection("options", "row grouping requires a full-reduction kernel")
     ime = provider == "ime1_gemm_i8_v1"
     expected_layout = Layout(strides="strided") if ime else Layout()
     if entry.instruction.layout != expected_layout:
@@ -61,6 +71,7 @@ def implementation_checks(entry):
     if (
         op.m != (4 if ime else 1)
         or (len(entry.abi.order) == 5) != ime
+        or "k" in entry.abi.order
         or op.n != n
         or op.kind != kind
         or not k_ok
@@ -109,8 +120,18 @@ def target_checks(entry, resolution, *, compute_only=False):
         yield Rejection(
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
-    rvv = entry.implementation.provider == "rvv_multi_i8_v1"
-    ime = entry.implementation.provider == "ime1_gemm_i8_v1"
+    panel = entry.implementation.provider == "x60_panel_v1"
+    if panel:
+        if core.name != "x60" or not compute_only and not isinstance(resolution, GroupResolution):
+            yield Rejection(
+                "affinity", "full-reduction X60 panels require the verified grouped compiler"
+            )
+        elif isinstance(resolution, GroupResolution) and (
+            resolution.vector_bytes != 32 or "x60" not in resolution.object_digests
+        ):
+            yield Rejection("target", "X60 requires the generated object and VLEN=256")
+    rvv = entry.implementation.provider == "rvv_multi_i8_v1" or (panel and entry.family == "rvv")
+    ime = entry.implementation.provider == "ime1_gemm_i8_v1" or (panel and entry.family == "ime1")
     if (rvv or ime) and (
         resolution.kind != "llvm"
         or resolution.runtime.mode != "cpp"
@@ -131,7 +152,11 @@ def target_checks(entry, resolution, *, compute_only=False):
         yield Rejection("family", "family absent from profile")
     elif isinstance(resolution, GroupResolution):
         if not (
-            (ime and family.group != "all" and "ime1" in resolution.object_digests)
+            (
+                ime
+                and family.group != "all"
+                and ("x60" if panel else "ime1") in resolution.object_digests
+            )
             or (rvv and family.name == "rvv" and family.group == "all")
         ):
             yield Rejection("affinity", "kernel does not support this CPU group")
@@ -229,6 +254,12 @@ def _match(entry, resolution, work, occurrence, layer):
             or product.k % op.k
         ):
             reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
+        if entry.implementation.provider == "x60_panel_v1" and not reasons:
+            group = entry.options.row_group
+            if product.m % (op.m * group) or product.k % (op.k * entry.options.unroll):
+                reasons.append(
+                    Rejection("shape", "requires complete row groups and unrolled reductions")
+                )
         if work.outputs[0].dtype != op.accumulator:
             reasons.append(Rejection("dtype", f"requires {op.accumulator} accumulation"))
         for index, dest in enumerate((op.lhs, op.rhs)):

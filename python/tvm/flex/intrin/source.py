@@ -107,6 +107,8 @@ def source_code(kernel, symbol, *, external=False):
     errors = list(implementation_checks(kernel))
     if errors:
         raise ValueError(f"{kernel.id}: {errors[0].detail}")
+    if kernel.implementation.provider == "x60_panel_v1":
+        raise ValueError("X60 panels use native objects in grouped lowering")
     abi = kernel.abi
     value = abi.passing == "value"
     out = _CTYPES[abi.accumulator]

@@ -236,7 +236,7 @@ def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
         )
         factory.flex_manifest = audit(factory, ex, builder.expected)
         if ex.deployment is not None:
-            factory.flex_objects = ex.deployment.objects
+            factory.flex_objects = ex.deployment.link_objects(ex.assessment.resolution)
         if fixed is not None and factory.flex_manifest != fixed:
             raise ValueError("fixed executor invocations, operands or outputs changed")
         return factory

@@ -17,7 +17,7 @@
 
 """Versioned contracts for operation semantics, lane mapping and external call boundaries."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
@@ -151,9 +151,9 @@ class ABI(Record):
     noalias: bool = False
 
     def _check(self):
-        # For a strided matrix update the final two values are element strides,
-        # not byte offsets. The packed NK operand is always contiguous.
-        if self.order == ("a", "b", "acc", "lda", "ldc"):
+        # Matrix updates receive both element strides. Full reductions
+        # receive the length of K instead of the input stride.
+        if self.order in (("a", "b", "acc", "lda", "ldc"), ("a", "b", "acc", "k", "ldc")):
             if self.passing != "pointer":
                 raise ValueError("matrix strides require an accumulator pointer")
         elif sorted(self.order) != ["a", "acc", "b"]:
@@ -198,8 +198,12 @@ class Codegen(Record):
     vectorize: int = 0
     interleave: int = 0
     explicit_unroll: bool = False
+    # Number of output row panels sharing one packed weight panel.
+    row_group: Optional[int] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
+        if self.row_group is not None and self.row_group < 1:
+            raise ValueError("row_group must be positive")
         if self.inline not in ("default", "always", "never"):
             raise ValueError("invalid inline mode")
         for v in (self.unroll, self.vectorize, self.interleave):

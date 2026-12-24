@@ -24,6 +24,7 @@ row-major M x N matrix and each tile is written exactly once.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 import subprocess
 
 
@@ -243,3 +244,79 @@ def assemble(panels):
     if proc.returncode:
         raise ValueError("X60 assembly failed: " + proc.stderr.decode(errors="replace")[:500])
     return proc.stdout
+
+
+def kernel(panel, row_group=1, *, priority=0):
+    """Describe the register tile and its K step for a version-two profile.
+
+    The native function initializes a complete result over K, supplied as
+    an ABI argument. The packed weight layout uses one reduction step.
+    """
+    from .schema import (
+        ABI,
+        Codegen,
+        Implementation,
+        Instruction,
+        Kernel,
+        Layout,
+        Operation,
+        Requirements,
+    )
+
+    if type(row_group) is not int or row_group not in (1, 2, 4, 8):
+        raise ValueError("invalid X60 row group")
+    matrix = panel.family == "ime1"
+    return Kernel(
+        f"{panel.symbol}_g{row_group}",
+        panel.family,
+        Instruction(
+            Operation("gemm", panel.m, panel.n, panel.step, "int8", "int8", "int32", "initialize"),
+            Layout(strides="strided"),
+            None if matrix else "int16",
+        ),
+        ABI("int8", "int8", "int32", "pointer", "void", ("a", "b", "acc", "k", "ldc")),
+        Implementation("kernel", "x60_panel_v1"),
+        Requirements(
+            kinds=("llvm",), runtimes=("cpp",), extensions=("rvv", "ime1") if matrix else ("rvv",)
+        ),
+        options=Codegen(inline="never", unroll=panel.unroll, row_group=row_group),
+        priority=priority,
+    )
+
+
+def panel_for(entry):
+    """Reject inconsistent or unsupported variants before selecting a generator."""
+    from dataclasses import replace
+
+    op = entry.instruction.op
+    p = Panel(entry.family, op.m, op.n, entry.options.unroll)
+    expected = kernel(p, entry.options.row_group, priority=entry.priority)
+    if entry != replace(expected, id=entry.id):
+        raise ValueError("expected an X60 full-reduction panel with its exact layout and ABI")
+    return p
+
+
+def profile(base, entries):
+    """Create an explicit opt-in X60 catalog, leaving the built-in profile intact."""
+    from .catalog import Catalog
+    from ..target.catalog import CatalogProfile
+    from ..target.profiles import load_profile
+
+    board = load_profile(base)
+    if board.core.name != "x60":
+        raise ValueError("an X60 board profile is required")
+    cat = Catalog(tuple(entries))
+    for entry in cat.entries:
+        panel_for(entry)
+    return CatalogProfile(**{**board.to_dict(), "version": 2, "catalog": cat})
+
+
+def library(entries):
+    """Cross-assemble the exact set of native panel ABIs requested by a profile."""
+    panels = {panel_for(entry) for entry in entries}
+    return _cached(tuple(sorted(panels, key=lambda p: p.symbol)))
+
+
+@lru_cache(maxsize=16)
+def _cached(panels):
+    return assemble(panels)
