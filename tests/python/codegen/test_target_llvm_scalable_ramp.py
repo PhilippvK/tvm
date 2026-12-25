@@ -134,8 +134,18 @@ def test_unsupported_scalable_values(dtype, reason):
         reason = "LLVM 13 or newer"
     base = tir.Var("base", dtype)
     value = tir.Ramp(base, 1, 4 * tir.vscale())
-    with pytest.raises(tvm.error.InternalError, match=reason):
+    with pytest.raises(tvm.TVMError, match=reason):
         _compile(tvm.target.Target("llvm"), [base], tir.Evaluate(value))
+
+
+@tvm.testing.requires_llvm
+def test_pre_13_scalable_integer_diagnostic():
+    if codegen.llvm_version_major() >= 13:
+        pytest.skip("Only LLVM before 13 lacks stepvector")
+    # Reach the version guard with an otherwise valid dtype, even without RVV or SVE.
+    value = tir.Ramp(5, 3, 4 * tir.vscale())
+    with pytest.raises(tvm.TVMError, match="Scalable ramps require LLVM 13 or newer"):
+        _compile(tvm.target.Target("llvm"), [], tir.Evaluate(value))
 
 
 @tvm.testing.requires_llvm
