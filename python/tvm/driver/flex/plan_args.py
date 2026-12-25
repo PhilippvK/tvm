@@ -41,6 +41,11 @@ def add_plan(parser, *, local=False):
             help="measure a FLEX queue on this CPU and show a live Rich dispatch table. Use a fresh -o directory",
         )
         group.add_argument(
+            "--flex-evolutionary",
+            action="store_true",
+            help="add seeded LLVM MetaSchedule search to ordinary INT8 dense tasks in a host FLEX study",
+        )
+        group.add_argument(
             "--flex-stop-after",
             type=int,
             metavar="N",
@@ -95,6 +100,8 @@ def requested(args):
         if args.flex_history and not args.flex_resume:
             raise TVMCException("Use --flex-resume with a verified FLEX live directory.")
         return True
+    if getattr(args, "flex_evolutionary", False) and not args.flex_plan_only:
+        raise TVMCException("--flex-evolutionary requires --flex-live or --flex-plan-only.")
     if getattr(args, "flex_stop_after", None) is not None:
         raise TVMCException("--flex-stop-after requires --flex-live.")
     if getattr(args, "flex_plan_only", False) or getattr(args, "flex_replay", None):

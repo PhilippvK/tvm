@@ -17,7 +17,7 @@
 
 """FLEX-only preparation, explicit local measurements and replay."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from typing import Optional, Tuple
@@ -230,6 +230,8 @@ def _plan(args, model, target, options, database, trials_set):
         if args.flex_space
         else (prior.manifest.config if prior else space.Config())
     )
+    if getattr(args, "flex_evolutionary", False) and not config.evolutionary:
+        config = replace(config, rules=(*config.rules, "llvm"))
     seed = args.flex_seed if args.flex_seed is not None else (prior.manifest.seed if prior else 1)
     baseline = args.baseline or (prior.baseline if prior else "both")
     budget = prior.budget if prior and not trials_set else args.trials
@@ -238,14 +240,19 @@ def _plan(args, model, target, options, database, trials_set):
     )
     ledger = tuning.Ledger.load(args.flex_ledger) if args.flex_ledger else None
     observations = ()
+    checked = planner
     if saved:
-        ledger = planner.resume(saved, database=database, updated=ledger)
+        if planner.plan.search is not None:
+            from tvm.flex.dispatch.tuning.adaptive import project
+
+            checked = project(planner, saved)
+        ledger = checked.resume(saved, database=database, updated=ledger)
         observations = saved.external
     elif database and (database / "selection.json").exists():
         observations = fc.Selection.from_json(
             (database / "selection.json").read_text()
         ).observations
-    report = planner.report(ledger, observations=observations, database=database)
+    report = checked.report(ledger, observations=observations, database=database)
     audit = None
     if args.flex_features:
         from tvm.flex.dispatch import features
