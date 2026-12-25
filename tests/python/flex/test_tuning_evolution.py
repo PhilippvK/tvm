@@ -124,11 +124,18 @@ def test_separate_native_streams_and_one_global_cap():
     assert planner.plan == tuning.Plan.from_json(planner.plan.to_json())
 
 
-@pytest.mark.parametrize("target", [PACKED.replace("=1 ", "=4 "), PACKED.replace("llvm", "c")])
-def test_unmeasurable_target_cannot_silently_change_worker_or_backend(target):
-    with pytest.raises(ValueError, match="LLVM|core|worker|serial target"):
+@pytest.mark.parametrize(
+    "machine",
+    [
+        PACKED.replace("=1 ", "=4 "),
+        PACKED.replace("llvm", "c"),
+        CPU.replace("host_scalar", "spacemit_k1"),
+    ],
+)
+def test_unmeasurable_target_cannot_silently_change_worker_or_backend(machine):
+    with pytest.raises(ValueError, match="LLVM|core|worker|serial target|host CPU"):
         tuning.create(
-            extract(one_dense(), target=target),
+            extract(one_dense(), target=machine),
             config=replace(SMALL, rules=("serial", "llvm")),
             budget=32,
             seed=13,

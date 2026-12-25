@@ -65,6 +65,11 @@ def policy(ex, queue):
         or int(ex.target.attrs.get("num-cores", 1)) != 1
     ):
         raise ValueError("LLVM evolutionary search requires a one-core host graph with C++ runtime")
+    # Match the local runner at plan time too. A cross-target profile can
+    # describe a single LLVM worker while requiring a remote CPU.
+    from ...intrin.harness import _host
+
+    _host(ex.target)
     eligible = {c.task for c in queue}
     result = []
     for task in ex.study.tasks:
