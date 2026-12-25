@@ -278,7 +278,6 @@ class TaskScheduler(Object):
         design_spaces_mask : TODO
         """
         task_weights = [float(w) for w in task_weights]
-        print("mmoodd", tasks[0].mod)
         _ffi_api.TaskSchedulerTune(  # type: ignore # pylint: disable=no-member
             self,
             tasks,
