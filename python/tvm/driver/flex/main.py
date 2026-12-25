@@ -81,7 +81,8 @@ def _dispatch(root):
         plan_args.add_replay(compiler.add_compile_parser(commands, parser, defaults))
     elif root.command == "tune":
         plan_args.add_plan(
-            autotuner.add_tune_parser(commands, parser, defaults, metaschedule_only=True)
+            autotuner.add_tune_parser(commands, parser, defaults, metaschedule_only=True),
+            local=True,
         )
     elif root.command == "run":
         runner.add_run_parser(commands, parser, defaults, argv=argv)

@@ -87,8 +87,12 @@ class Table:
             for s in snap.scheduler:
                 if focus is not None and focus != s.id:
                     continue
+                name = s.name
+                if name.startswith("flex.") and len(name) > 24:
+                    labels = dict.fromkeys(t.split(".")[0] for t in s.tasks)
+                    name = "+".join(labels) + " " + name[5:13]
                 cells = [
-                    f"{s.id} {s.name}",
+                    f"{s.id} {name}",
                     f"{s.weight:g}",
                     s.trials,
                     f"{s.build_errors}/{s.run_errors}",
@@ -163,7 +167,7 @@ class Table:
                     _line(table, ["    " + _charge(charge)])
         yield table
         if focus is not None:
-            yield Text("Active context only. Full report in flex-live.txt.", style="dim")
+            yield Text("Active context only. The final table includes all regions.", style="dim")
 
 
 class Display:
@@ -210,7 +214,8 @@ class Display:
                 (
                     s.id
                     for s in snapshot.scheduler
-                    if previous is None or s.trials != previous.scheduler[s.id].trials
+                    if s.trials
+                    and (previous is None or s.trials != previous.scheduler[s.id].trials)
                 ),
                 max(snapshot.scheduler, key=lambda s: s.trials).id,
             )

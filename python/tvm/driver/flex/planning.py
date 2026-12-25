@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""FLEX-only preparation and replay. Regular TVMC and live tuning keep their drivers."""
+"""FLEX-only preparation, explicit local measurements and replay."""
 
 from dataclasses import dataclass
 import os
@@ -252,9 +252,25 @@ def _plan(args, model, target, options, database, trials_set):
 
         modes = features.MODES if args.flex_features == "all" else (args.flex_features,)
         audit = features.audit_study(planner, modes=modes)
-    if args.output:
-        _write(args.output, report, audit)
-    print(report.render())
+    if getattr(args, "flex_live", False):
+        from tvm.flex.dispatch.tuning import host, local
+
+        options = host.Options(args.number, args.repeat, args.min_repeat_ms or 0, args.timeout)
+        local.tune(
+            planner,
+            args.output,
+            options=options,
+            previous=report,
+            history=database,
+            stop_after=args.flex_stop_after,
+        )
+        if audit is not None:
+            with (Path(args.output) / "flex-features.json").open("x") as stream:
+                stream.write(audit.to_json() + "\n")
+    else:
+        if args.output:
+            _write(args.output, report, audit)
+        print(report.render())
     if audit is not None:
         print(audit.render())
 
@@ -283,7 +299,7 @@ def _compile(args, model, target, options, database):
 
 
 def drive(args, *, trials_set):
-    """Handle only explicitly selected offline paths, preserving TVMC argument validation."""
+    """Handle only explicitly selected FLEX study paths, preserving TVMC argument validation."""
     from tvm.driver.tvmc import TVMCException
 
     try:

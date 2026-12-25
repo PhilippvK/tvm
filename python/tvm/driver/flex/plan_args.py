@@ -19,7 +19,7 @@
 
 
 def _common(parser):
-    group = parser.add_argument_group("FLEX offline studies")
+    group = parser.add_argument_group("FLEX dispatch studies")
     group.add_argument(
         "--flex-inputs", metavar="JSON", help="versioned extraction inputs and group choices"
     )
@@ -31,9 +31,22 @@ def _common(parser):
     return group
 
 
-def add_plan(parser):
+def add_plan(parser, *, local=False):
     group = _common(parser)
-    group.add_argument(
+    mode = group.add_mutually_exclusive_group()
+    if local:
+        mode.add_argument(
+            "--flex-live",
+            action="store_true",
+            help="measure a FLEX queue on this CPU and show a live Rich dispatch table. Use a fresh -o directory",
+        )
+        group.add_argument(
+            "--flex-stop-after",
+            type=int,
+            metavar="N",
+            help="pause after N new live proposals, preserving the original --trials budget",
+        )
+    mode.add_argument(
         "--flex-plan-only",
         action="store_true",
         help="plan --trials across all tasks without tuning. -o writes a new report directory",
@@ -76,6 +89,14 @@ def add_replay(parser):
 def requested(args):
     from tvm.driver.tvmc import TVMCException
 
+    if getattr(args, "flex_live", False):
+        if args.rpc_key or args.rpc_tracker or args.flex_ledger:
+            raise TVMCException("--flex-live requires local measurements and its own saved ledger.")
+        if args.flex_history and not args.flex_resume:
+            raise TVMCException("Use --flex-resume with a verified FLEX live directory.")
+        return True
+    if getattr(args, "flex_stop_after", None) is not None:
+        raise TVMCException("--flex-stop-after requires --flex-live.")
     if getattr(args, "flex_plan_only", False) or getattr(args, "flex_replay", None):
         return True
     if (
@@ -96,7 +117,7 @@ def requested(args):
         or (hasattr(args, "flex_replay") and args.include_simple_tasks)
     ):
         raise TVMCException(
-            "Offline options require --flex-plan-only for tuning or --flex-replay for compilation."
+            "Offline options require --flex-plan-only for tuning or --flex-replay for compilation. Host tuning also supports --flex-live."
         )
     return False
 
