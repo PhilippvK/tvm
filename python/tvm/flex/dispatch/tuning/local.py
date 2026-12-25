@@ -81,7 +81,7 @@ class _Session:
             raise ValueError("could not restore the checked native rows")
         if self.ledger.active:
             self.ledger = planner.fail(self.ledger, "interrupted")
-        self.latest = None
+        self.latest = previous if self.planner.plan.search else None
 
     def report(self):
         return self.planner.report(self.ledger, database=self.database, observations=self.external)
@@ -94,6 +94,7 @@ class _Session:
         for task in ex.study.tasks:
             if task.id in required and task.id not in known:
                 self.external.append(_control(ex, task, self.worker, self.database))
+                self.latest = None
         self.save()
 
     def _checked_prefix(self):
@@ -289,12 +290,22 @@ def tune(
             raise ValueError("live measurement protocol changed")
     with ExitStack() as stack:
         engine = None
-        if planner.plan.search is not None:
+        if (
+            planner.plan.search is not None
+            and stop_after != 0
+            and len(previous.ledger.attempts) < planner.plan.budget
+        ):
             from .adaptive import Engine
 
             engine = stack.enter_context(Engine(planner))
             planner = engine.recover(previous, database=history)
         else:
+            # Closed and paused studies still re-audit the saved traces. No new
+            # proposals need to be generated, even in a fresh process.
+            if planner.plan.search is not None:
+                from .adaptive import project
+
+                planner = project(planner, previous)
             planner.resume(previous, database=history)
         directory.mkdir(parents=True)
         atomic(

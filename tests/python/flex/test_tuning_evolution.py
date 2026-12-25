@@ -373,6 +373,11 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
         raise AssertionError("compilation must not ask a cost model")
 
     monkeypatch.setattr(ms.cost_model, "XGBModel", forbid)
+    assert local.tune(planner, tmp_path / "closed", previous=b, history=resumed) == b
+    assert (
+        local.tune(planner, tmp_path / "no-extra", previous=copy, history=part, stop_after=0)
+        == copy
+    )
     base = extract(chain(), target=PACKED)
     factory = tuning.replay(base, tuning.Report.from_json(b.to_json()), database=resumed)
     runtime = graph_executor.GraphModule(factory["default"](tvm.cpu()))

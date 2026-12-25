@@ -239,27 +239,34 @@ def _plan(args, model, target, options, database, trials_set):
         model, target, budget=budget, seed=seed, config=config, baseline=baseline, **options
     )
     ledger = tuning.Ledger.load(args.flex_ledger) if args.flex_ledger else None
-    observations = ()
-    checked = planner
+    live = getattr(args, "flex_live", False)
     if saved:
-        if planner.plan.search is not None:
-            from tvm.flex.dispatch.tuning.adaptive import project
+        # The local runner verifies the checkpoint and native history before
+        # creating its directory. Avoid replaying every paid trace twice here.
+        report = saved
+        if not live or ledger is not None:
+            checked = planner
+            if planner.plan.search is not None:
+                from tvm.flex.dispatch.tuning.adaptive import project
 
-            checked = project(planner, saved)
-        ledger = checked.resume(saved, database=database, updated=ledger)
-        observations = saved.external
-    elif database and (database / "selection.json").exists():
-        observations = fc.Selection.from_json(
-            (database / "selection.json").read_text()
-        ).observations
-    report = checked.report(ledger, observations=observations, database=database)
+                checked = project(planner, saved)
+            ledger = checked.resume(saved, database=database, updated=ledger)
+            if ledger != saved.ledger:
+                report = checked.report(ledger, observations=saved.external, database=database)
+    else:
+        observations = ()
+        if database and (database / "selection.json").exists():
+            observations = fc.Selection.from_json(
+                (database / "selection.json").read_text()
+            ).observations
+        report = planner.report(ledger, observations=observations, database=database)
     audit = None
     if args.flex_features:
         from tvm.flex.dispatch import features
 
         modes = features.MODES if args.flex_features == "all" else (args.flex_features,)
         audit = features.audit_study(planner, modes=modes)
-    if getattr(args, "flex_live", False):
+    if live:
         from tvm.flex.dispatch.tuning import host, local
 
         options = host.Options(args.number, args.repeat, args.min_repeat_ms or 0, args.timeout)
