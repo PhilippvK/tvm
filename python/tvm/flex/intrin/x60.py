@@ -26,6 +26,7 @@ row-major M x N matrix and each tile is written exactly once.
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+from pathlib import Path
 import re
 import subprocess
 
@@ -121,6 +122,18 @@ def _fits(panel, m, n, k):
     )
 
 
+def _llvm_tool(name):
+    """Use sibling tools from the LLVM configured for this TVM build."""
+    from tvm.support import libinfo
+
+    config = Path(libinfo()["USE_LLVM"])
+    if config.name.startswith("llvm-config"):
+        candidate = config.with_name(name + config.name[len("llvm-config") :])
+        if candidate.is_file():
+            return str(candidate)
+    return name
+
+
 def verify_import(entries, data):
     """Check a trusted ELF payload against every selected ABI before linking."""
     if not isinstance(data, bytes):
@@ -142,7 +155,7 @@ def verify_import(entries, data):
     ):
         raise ValueError("expected an RV64 little-endian LP64D relocatable object")
     proc = subprocess.run(
-        ["llvm-nm-18", "--defined-only", "--extern-only", "-"],
+        [_llvm_tool("llvm-nm"), "--defined-only", "--extern-only", "-"],
         input=data,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -312,7 +325,7 @@ def assemble(panels):
     """Cross-assemble locally. No native object is loaded into the host Python process."""
     source = assembly(panels)
     cmd = [
-        "clang-18",
+        _llvm_tool("clang"),
         "--target=riscv64-linux-gnu",
         "-march=rv64gcv",
         "-mabi=lp64d",
