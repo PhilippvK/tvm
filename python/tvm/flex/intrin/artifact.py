@@ -141,6 +141,32 @@ def _abi_types(entry):
     return ("void" if abi.returns == "void" else acc), [types[k] for k in abi.order]
 
 
+def _parameter_types(source):
+    """Read primitive ABI types from Clang's single-line argument list.
+
+    Only top-level commas separate parameters. Newer Clang releases emit
+    attributes such as captures(none) and initializes((0, 4), (8, 12)).
+    """
+    depth = start = 0
+    types = []
+    for pos, char in enumerate(source):
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+        elif not depth and char in ",)":
+            fields = source[start:pos].split()
+            if not fields:
+                if not types and char == ")":
+                    return []
+                raise ValueError("empty LLVM function parameter")
+            types.append(fields[0])
+            if char == ")":
+                return types
+            start = pos + 1
+    raise ValueError("unterminated LLVM function parameter list")
+
+
 def canonicalize(text, symbol, context, entry):
     """Validate a single Clang-generated definition and normalize only provenance and spelling."""
     layouts = re.findall(r'^target datalayout = "([^"]+)"$', text, re.M)
@@ -149,11 +175,11 @@ def canonicalize(text, symbol, context, entry):
     triples = re.findall(r'^target triple = "([^"]+)"$', text, re.M)
     if len(triples) != 1 or triples[0] not in (context.triple, context.normalized):
         raise ValueError("LLVM triple conflicts with target machine")
-    definitions = re.findall(r"^define (.+?) @([a-zA-Z0-9_]+)\(([^)]*)\).*$", text, re.M)
+    definitions = re.findall(r"^define (.+?) @([a-zA-Z0-9_]+)\((.*)$", text, re.M)
     if len(definitions) != 1 or definitions[0][1] != symbol:
         raise ValueError(f"expected a single definition of symbol {symbol}")
     result, _, params = definitions[0]
-    types = [p.strip().split()[0] for p in params.split(",") if p.strip()]
+    types = _parameter_types(params)
     if (result.split()[-1], types) != _abi_types(entry):
         raise ValueError("LLVM function ABI disagrees with the catalog")
     if entry.implementation.provider == "ime1_gemm_i8_v1":
