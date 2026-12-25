@@ -187,16 +187,19 @@ def lower(ex, task, original, cpus):
     return ir.IRModule({"main": program(original["main"], work, p, spec, cpus)})
 
 
-def program(func, work, p, spec, cpus):
-    """Replace only the gathered reduction. Weights and offsets remain explicit graph inputs."""
-    x, b, correction, y = (func.buffer_map[v] for v in func.params)
+def program(func, work, p, spec, cpus, *, finish=None):
+    """Emit the full-K panel, optionally consuming its tile before the final INT8 store."""
+    buffers = [func.buffer_map[v] for v in func.params]
+    if finish is None and len(buffers) != 4:
+        raise ValueError("unexpected patch arity")
+    x, b, correction, *_, y = buffers
     (m, k), weight = spec.storage(work)
     n = work.outputs[0].shape[-1]
     shapes = (work.inputs[0].shape, weight, (n,), work.outputs[0].shape)
     if any(
         buf.strides or tuple(map(int, buf.shape)) != shape or buf.dtype != dtype
         for buf, shape, dtype in zip(
-            (x, b, correction, y), shapes, ("int8", "int8", "int32", "int32")
+            (x, b, correction, y), shapes, ("int8", "int8", "int32", "int8" if finish else "int32")
         )
     ):
         raise ValueError("unexpected patch buffers")
@@ -256,6 +259,8 @@ def program(func, work, p, spec, cpus):
     with ib.for_range(0, workers, name="worker", kind="parallel") as tid:
         if local:
             patch = ib.allocate("int8", span, name="patch", scope="local")
+        if finish:
+            accum = ib.allocate("int32", p.m * n, name="accum", scope="local")
         if p.pack_symbol:
             scratch = ib.allocate("int8", span, name="interleaved", scope="local").asobject()
         with ib.for_range(0, tiles, name="block") as block:
@@ -277,15 +282,20 @@ def program(func, work, p, spec, cpus):
                         p.symbol,
                         lhs,
                         b.access_ptr("r", offset=col * k),
-                        y.access_ptr("w", offset=base * n + col),
+                        accum.asobject().access_ptr("w", offset=col)
+                        if finish
+                        else y.access_ptr("w", offset=base * n + col),
                         length,
                         tir.const(n, "int64"),
                     )
                 )
-            if zero_point(work):
+            if finish or zero_point(work):
                 with ib.for_range(0, p.m, name="row") as row:
                     pos = base + row
                     with ib.for_range(0, n, name="out_c") as ch:
                         index = (pos // (oh * ow), pos // ow % oh, pos % ow, ch)
-                        result[index] = result[index] + offset[ch]
+                        if finish:
+                            result[index] = finish(accum[row * n + ch] + offset[ch], index)
+                        else:
+                            result[index] = result[index] + offset[ch]
     return func.with_body(ib.get()).with_cpu_affinity(cpus)

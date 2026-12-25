@@ -24,7 +24,7 @@ from .panel_search import PanelSchedule, panel_context
 from .kernel import kernel_trace
 from .choices import Alternative, Group, Implementation
 from .source import SourceMap
-from .audit import Invocation, Manifest
+from .audit import Invocation, Manifest, PatchEpilogue
 from .parallel import CPUDeployment, run_grouped
 from .x60_patch import PatchPanel
 from .spatial import Im2Col, SpatialBinding, spatial_binding, im2col_trace, im2col_space

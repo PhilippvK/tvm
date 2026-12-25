@@ -17,7 +17,7 @@
 
 """Join the requested call DAG to actual graph or AOT executor invocations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import NamedTuple, Optional, Tuple
 
@@ -30,6 +30,20 @@ from ..model import VERSION, Snapshot, _Document, _required
 from .source import SourceMap
 
 
+@dataclass(frozen=True)
+class PatchEpilogue(_Node):
+    """Two exclusive source calls executed on a patch worker's private INT32 tile."""
+
+    bias: str
+    requantize: str
+    private_bytes: int
+
+    def _check(self):
+        _required(self, "bias", "requantize")
+        if self.private_bytes <= 0:
+            raise ValueError("invalid private epilogue storage")
+
+
 class Use(NamedTuple):
     """One selected operation before executor-specific symbol allocation."""
 
@@ -38,10 +52,11 @@ class Use(NamedTuple):
     task: str
     record: Optional[str]
     code: str
+    epilogue: Optional[PatchEpilogue] = None
 
     @property
     def output(self):
-        return Edge(self.call or self.task)
+        return Edge(self.epilogue.requantize if self.epilogue else self.call or self.task)
 
 
 @dataclass(frozen=True)
@@ -55,11 +70,14 @@ class Invocation(_Node):
     code: str
     symbol: str
     inputs: Tuple[Edge, ...]
+    epilogue: Optional[PatchEpilogue] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         _required(self, "task", "code", "symbol")
         if (self.call is None) != (self.variant is None):
             raise ValueError("incomplete source invocation")
+        if self.epilogue and (self.call is None or self.record is not None):
+            raise ValueError("an epilogue requires a fixed source invocation")
         if self.call is None and self.record is not None:
             raise ValueError("a fixed conversion cannot have a record")
 
@@ -77,6 +95,9 @@ class Manifest(_Document):
     def _check(self):
         super()._check()
         live = [item.call for item in self.invocations if item.call is not None]
+        for item in self.invocations:
+            if item.epilogue:
+                live.extend((item.epilogue.bias, item.epilogue.requantize))
         if sorted(live) != sorted(self.source.preserved):
             raise ValueError("missing or duplicated source invocation")
 
@@ -224,5 +245,5 @@ def audit(factory, ex, expected):
                 raise ValueError(
                     f"invocation {symbol} does not match the selected code for {use.task}"
                 )
-        rows.append(Invocation(*use, symbol, inputs))
+        rows.append(Invocation(**use._asdict(), symbol=symbol, inputs=inputs))
     return Manifest(ex.source, ex.study.snapshot, rows, ports)

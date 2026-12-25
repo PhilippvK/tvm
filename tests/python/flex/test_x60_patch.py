@@ -49,6 +49,8 @@ def example(
     mode_search=False,
     deploy=True,
     layout=None,
+    tail=None,
+    rounding=False,
 ):
     p = x60.Panel(family, 4, 16, 2)
     entry = x60.kernel(p, 1)
@@ -73,7 +75,11 @@ def example(
         kernel_layout="HWIO",
         out_dtype="int32",
     )
-    mod = tvm.IRModule.from_expr(relay.Function([x], op))
+    if tail:
+        op = quantized_tail(op, tail, n)
+    mod = tvm.IRModule.from_expr(relay.Function(relay.analysis.free_vars(op), op))
+    if rounding:
+        mod = mod.with_attr("tir.tflite_double_rounding", True)
     if layout:
         from tvm.driver import flex
         from tvm.flex.dispatch import conv_layout
@@ -186,37 +192,10 @@ def test_layout_view(tmp_path, data, kernel):
     assert ex.study.tasks[0].layout.kernel == kernel
 
 
-@pytest.mark.parametrize(
-    "family,mode,channels,order,layout,stride",
-    [
-        ("rvv", "global", 16, "HWI", None, 1),
-        ("rvv", "local", 16, "IHW", ("NCHW", "OHWI", "NHWC"), 2),
-        ("ime1", "local", 3, "HWI", None, 1),
-        ("ime1", "global", 16, "IHW", ("NHWC", "HWOI", "NHWC"), 2),
-    ],
-)
-def test_host_panel_abi(tmp_path, family, mode, channels, order, layout, stride):
-    """Run the actual gather, compensation and row partition against a C ABI oracle.
-
-    The host cannot execute X60 instructions. Only the two external symbols
-    are replaced, and host execution uses its ordinary unpinned worker pool.
-    """
+def host_module(tmp_path, p, prim):
     import subprocess
-    from tvm.flex.dispatch.compiler.x60_patch import lower
 
-    ex, p, w = example(
-        tmp_path,
-        family=family,
-        mode=mode,
-        channels=channels,
-        order=order,
-        layout=layout,
-        stride=stride,
-    )
-    (task,) = ex.study.tasks
-    original = ex.tasks[task.id].dispatched[0]
-    prim = lower(ex, task, original, SUB)["main"].without_attr("tir.cpu_affinity")
-    prim = prim.with_attr("global_symbol", "check_patch")
+    prim = prim.without_attr("tir.cpu_affinity").with_attr("global_symbol", "check_patch")
     mod = tvm.build(tvm.IRModule({"check_patch": prim}), target="llvm")
     # Use distinct input address calculations for the two panel ABIs.
     code = """
@@ -246,7 +225,39 @@ def test_host_panel_abi(tmp_path, family, mode, channels, order, layout, stride)
     )
     lib = tmp_path / "host.so"
     mod.export_library(str(lib), addons=[str(obj)])
-    module = tvm.runtime.load_module(str(lib))
+    return tvm.runtime.load_module(str(lib))
+
+
+@pytest.mark.parametrize(
+    "family,mode,channels,order,layout,stride",
+    [
+        ("rvv", "global", 16, "HWI", None, 1),
+        ("rvv", "local", 16, "IHW", ("NCHW", "OHWI", "NHWC"), 2),
+        ("ime1", "local", 3, "HWI", None, 1),
+        ("ime1", "global", 16, "IHW", ("NHWC", "HWOI", "NHWC"), 2),
+    ],
+)
+def test_host_panel_abi(tmp_path, family, mode, channels, order, layout, stride):
+    """Run the actual gather, compensation and row partition against a C ABI oracle.
+
+    The host cannot execute X60 instructions. Only the two external symbols
+    are replaced, and host execution uses its ordinary unpinned worker pool.
+    """
+    from tvm.flex.dispatch.compiler.x60_patch import lower
+
+    ex, p, w = example(
+        tmp_path,
+        family=family,
+        mode=mode,
+        channels=channels,
+        order=order,
+        layout=layout,
+        stride=stride,
+    )
+    (task,) = ex.study.tasks
+    original = ex.tasks[task.id].dispatched[0]
+    prim = lower(ex, task, original, SUB)["main"]
+    module = host_module(tmp_path, p, prim)
     (primitive,) = ex._primitives.values()
     packed, corr = [val.data.numpy() for val in primitive.arguments[1:]]
     rng = np.random.default_rng(451)
@@ -257,4 +268,142 @@ def test_host_panel_abi(tmp_path, family, mode, channels, order, layout, stride)
     physical = image.transpose(0, 3, 1, 2).copy() if layout and layout[0] == "NCHW" else image
     result = tvm.nd.empty(expected.shape, "int32")
     module["check_patch"](*map(tvm.nd.array, (physical, packed, corr)), result)
+    np.testing.assert_array_equal(result.numpy(), expected)
+
+
+def quantized_tail(x, kind, n):
+    param = (
+        relay.var("bias", shape=(n,), dtype="int32")
+        if kind == "variable"
+        else relay.const(np.arange(n, dtype="int32") - 3)
+    )
+    bias = relay.nn.bias_add(x, param, axis=3)
+    scales = np.linspace(0.002, 0.047, n, dtype="float32")
+    if kind == "scalar":
+        scales = np.float32(0.035)
+    out = relay.qnn.op.requantize(
+        bias,
+        relay.const(scales),
+        relay.const(0, "int32"),
+        relay.const(0.25, "float32"),
+        relay.const(-7, "int32"),
+        axis=3,
+        out_dtype="int8",
+    )
+    if kind in ("tap_conv", "tap_bias"):
+        return relay.Tuple([out, x if kind == "tap_conv" else bias])
+    if kind == "branch":
+        return relay.Tuple([out, relay.add(bias, relay.const(1, "int32"))])
+    return relay.clip(out, -7, 127)
+
+
+def test_opt_in_patch_epilogue(tmp_path):
+    ex, p, _ = example(tmp_path, family="ime1", tail="ordinary", rounding=True)
+    ref = fc.build_default(ex).flex_manifest
+    assert len(ref.invocations) == 4 and "epilogue" not in ref.to_json()
+    factory = fc.build_default(ex, patch_epilogue="call0")
+    manifest = factory.flex_manifest
+    conv, clip = manifest.invocations
+    assert conv.call == "call0" and clip.call == "call3" and clip.inputs[0].source == "call2"
+    assert (conv.epilogue.bias, conv.epilogue.requantize) == ("call1", "call2")
+    assert conv.epilogue.private_bytes == p.m * 16 * 4
+    assert len(conv.inputs) == 8 and conv.code != ref.invocations[0].code
+    assert clip.code == ref.invocations[-1].code and clip.epilogue is None
+    (prim,) = factory.function_metadata[conv.symbol].tir_primfuncs.values()
+    assert tuple(map(int, prim.attrs["tir.cpu_affinity"])) == SUB
+    # Factory metadata is after the late double-rounding pass.
+    assert p.symbol in prim.script() and "q_multiply_shift_per_axis" not in prim.script()
+    assert prim.buffer_map[prim.params[-1]].dtype == "int8"
+    saved = fc.Manifest.from_json(manifest.to_json())
+    assert fc.build_default(ex, patch_epilogue="call0", replay=saved).flex_manifest == manifest
+    assert fc.build_default(ex, replay=ref).flex_manifest == ref
+    with pytest.raises(ValueError, match="epilogue"):
+        fc.build_default(ex, replay=manifest)
+    with pytest.raises(ValueError, match="epilogue"):
+        fc.build_default(ex, patch_epilogue="call0", replay=ref)
+    with pytest.raises(ValueError, match="duplicated"):
+        replace(
+            manifest,
+            invocations=(replace(conv, epilogue=replace(conv.epilogue, bias="call3")), clip),
+        )
+    with pytest.raises(ValueError, match="changed|stale"):
+        stale = replace(manifest, invocations=(replace(conv, code="old"), clip))
+        fc.build_default(ex, patch_epilogue="call0", replay=stale)
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({"tail": "tap_conv"}, "exclusive"),
+        ({"tail": "tap_bias"}, "exclusive"),
+        ({"tail": "variable"}, "constant"),
+        ({"tail": "branch"}, "exclusive"),
+        ({"tail": "scalar"}, "per-axis"),
+        ({"tail": None}, "exclusive"),
+        ({"rounding": False}, "rounding"),
+        ({"mode": "global"}, "local"),
+        ({"budget": 4 * 4 * 144 * 2}, "scratch"),
+        ({"family": "rvv"}, "IME1"),
+    ],
+)
+def test_patch_epilogue_guard(tmp_path, changes, reason):
+    args = dict(family="ime1", tail="ordinary", rounding=True)
+    args.update(changes)
+    ex, _, _ = example(tmp_path, **args)
+    assert fc.build_default(ex).flex_manifest
+    with pytest.raises(ValueError, match=reason):
+        fc.build_default(ex, patch_epilogue="call0")
+
+
+def test_epilogue_needs_preserved_id(tmp_path):
+    ex, _, _ = example(tmp_path, family="ime1", tail="ordinary", rounding=True)
+    for value in (True, "call1", "call999"):
+        with pytest.raises(ValueError, match="preserved|patch"):
+            fc.build_default(ex, patch_epilogue=value)
+
+
+def test_epilogue_tflite_ties_and_saturation(tmp_path, monkeypatch):
+    """Run the actual TIR over two N tiles with the host panel ABI oracle."""
+    import json
+    from tvm.flex.dispatch.compiler import x60_patch
+
+    captured = []
+    program = x60_patch.program
+
+    def capture(*args, **kwargs):
+        prim = program(*args, **kwargs)
+        if kwargs.get("finish"):
+            captured.append(prim)
+        return prim
+
+    monkeypatch.setattr(x60_patch, "program", capture)
+    ex, p, w = example(tmp_path, family="ime1", n=32, tail="ordinary", rounding=True)
+    fac = fc.build_default(ex, patch_epilogue="call0")
+    (prim,) = captured
+    assert "q_multiply_shift_per_axis" in prim.script()
+    with tvm.transform.PassContext(config=dict(ex.config)):
+        module = host_module(tmp_path, p, prim)
+    # Use the graph's actual packed weights, correction, bias, zero point and Q31 operands.
+    graph = json.loads(fac.get_graph_json())
+    nodes = graph["nodes"]
+    conv = next(n for n in nodes if n["op"] == "tvm_op")
+    arguments = [fac.get_params()[nodes[i]["name"]] for i, _, _ in conv["inputs"][1:]]
+    _, _, bias, zp, mult, left, right = [v.numpy() for v in arguments]
+    assert not left.any() and (right > 0).all()
+    rng = np.random.default_rng(451)
+    image = rng.integers(-19, -14, (1, 8, 8, 16), dtype="int8")
+    centered = np.pad(image.astype("int64") + 17, ((0, 0), (1, 1), (1, 1), (0, 0)))
+    windows = np.lib.stride_tricks.sliding_window_view(centered, (3, 3), axis=(1, 2))
+    sums = np.einsum("byxihw,hwio->byxo", windows, w.astype("int64"))
+    product = (sums + bias) * mult
+    high = (product + 2 ** 30) >> 31
+    rounded = np.sign(high) * ((np.abs(high) + (1 << (right - 1))) >> right)
+    expected = np.clip(rounded + zp, -128, 127).astype("int8")
+    once = np.clip(
+        ((product + (1 << (30 + right.astype("int64")))) >> (31 + right)) + zp, -128, 127
+    )
+    assert np.count_nonzero(expected != once) > 0
+    assert expected.min() == -128 and expected.max() == 127
+    result = tvm.nd.empty(expected.shape, "int8")
+    module["check_patch"](tvm.nd.array(image), *arguments, result)
     np.testing.assert_array_equal(result.numpy(), expected)

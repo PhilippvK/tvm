@@ -32,7 +32,9 @@ from .audit import Manifest, Use, audit, ordered_uses
 
 
 class _Materializer:
-    def __init__(self, ex, plan, replayed, *, trivial=False, fixed=None, candidate=None):
+    def __init__(
+        self, ex, plan, replayed, *, trivial=False, fixed=None, candidate=None, patch_epilogue=None
+    ):
         saved = {}
         if fixed is not None:
             if not isinstance(fixed, Manifest):
@@ -40,6 +42,10 @@ class _Materializer:
             if fixed.source != ex.source or fixed.snapshot != ex.study.snapshot:
                 raise ValueError("stale fixed source, target or deployment")
             saved = {r.call: r for r in fixed.invocations if r.call is not None}
+            fused = [r.call for r in fixed.invocations if r.epilogue]
+            if fused != ([] if patch_epilogue is None else [patch_epilogue]):
+                raise ValueError("fixed replay requires the same explicit patch epilogue")
+        self.patch_epilogue = patch_epilogue
         self.required = set()
         self.ex = ex
         tasks = {t.id: t for t in ex.study.tasks}
@@ -135,7 +141,10 @@ class _Materializer:
                     assignment.record if assignment else None,
                     code,
                 )
-                if previous is not None and (previous.task, previous.code) != (task.id, code):
+                # A composite code digest is checked after joining its exclusive source calls.
+                if previous is not None and (
+                    previous.task != task.id or (not previous.epilogue and previous.code != code)
+                ):
                     raise ValueError("stale fixed task or code")
                 self.bindings[name] = (function, p.arguments, task.layout, region.id, use)
                 self.required.update(
@@ -180,8 +189,15 @@ class _Materializer:
             if not isinstance(edge, Edge):
                 raise ValueError("tuple parameters are unsupported in planned lowering")
             values[edge] = param
+        absorbed = ()
+        if self.patch_epilogue is not None:
+            from .epilogue import fuse
+
+            absorbed = fuse(ex, report, self.patch_epilogue, values, self.bindings, self.programs)
         formats = {}
         for call in report.occurrences:
+            if call.id in absorbed:
+                continue
             work = report.workloads[call.workload_id]
             function, args, layout, region, use = self.bindings[call.id]
             inputs = []
@@ -204,7 +220,7 @@ class _Materializer:
                     after = layout.data if index == 0 and layout else original
                     value = self._convert(edge, value, before, after)
                 inputs.append(value)
-            output = Edge(call.id, 0)
+            output = Edge(absorbed[-1] if use.epilogue else call.id, 0)
             values[output] = relay.Call(function, inputs)
             self.uses[values[output]] = use
             if layout:
@@ -227,7 +243,9 @@ class _Materializer:
         return relay.transform.InferType()(typed)
 
 
-def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate=None):
+def _build(
+    ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate=None, patch_epilogue=None
+):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
         grouped and not isinstance(ex.deployment, CPUDeployment)
@@ -239,7 +257,15 @@ def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate
             raise ValueError("missing VLEN evidence for panel deployment")
     if ex.deployment is not None and not ex.tune_panels and (trivial or plan is not None):
         raise ValueError("grouped CPU lowering currently requires fixed assignments")
-    builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed, candidate=candidate)
+    builder = _Materializer(
+        ex,
+        plan,
+        replayed,
+        trivial=trivial,
+        fixed=fixed,
+        candidate=candidate,
+        patch_epilogue=patch_epilogue,
+    )
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
     with transform.PassContext(opt_level=0, config=config):
@@ -267,13 +293,17 @@ def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate
         return factory
 
 
-def build_default(extraction, *, mod_name="default", replay=None):
+def build_default(extraction, *, mod_name="default", replay=None, patch_epilogue=None):
     """Build a fixed baseline or replay its saved Manifest without timing records.
 
     Fixed assignments must still be the legal defaults in the current
     extraction. A tuned selection always requires build and its database.
+
+    Pass an original convolution ID as patch_epilogue to execute one
+    exclusive bias and signed per-axis requantization on its local IME1
+    workers. Replay requires the same explicit opt-in.
     """
-    return _build(extraction, None, {}, mod_name, fixed=replay)
+    return _build(extraction, None, {}, mod_name, fixed=replay, patch_epilogue=patch_epilogue)
 
 
 def build_trivial(extraction, *, mod_name="default"):
