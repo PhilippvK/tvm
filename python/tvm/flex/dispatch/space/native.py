@@ -67,7 +67,7 @@ class MutateRows(PyMutator):
 
 
 def _shared(policy):
-    mutate = policy.config.mutate_rows and "tiled" in policy.config.rules
+    mutate = policy.config.mutate_rows and "tiled" in policy.config.finite_rules
     return [SerialPostproc(policy)], {MutateRows(policy): 1.0} if mutate else {}
 
 
@@ -101,7 +101,7 @@ def tune_context(policy, target):
     if policy.config.union and len(items) > 0:
         children = []
         for choice in policy.choices:
-            for rule in policy.config.rules:
+            for rule in policy.config.finite_rules:
                 selected = tuple(
                     pair for pair in items if pair[0].task == choice.task and pair[0].rule == rule
                 )

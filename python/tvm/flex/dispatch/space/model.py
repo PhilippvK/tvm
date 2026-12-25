@@ -27,7 +27,7 @@ from ..model import VERSION, Snapshot, _Document, _digest, _unique
 
 @dataclass(frozen=True)
 class Config(_Document):
-    """Finite choices for two serial rules. Tile and unroll factors are exact."""
+    """Finite schedules and optional LLVM search. Tile and unroll factors are exact."""
 
     rules: Tuple[str, ...] = ("serial", "tiled")
     orders: Tuple[str, ...] = ("mn", "nm")
@@ -45,14 +45,25 @@ class Config(_Document):
             _unique(values, key)
             if not values and key != "unroll":
                 raise ValueError(f"{key} must have at least one choice")
-        if set(self.rules) - {"serial", "tiled"} or set(self.orders) - {"mn", "nm"}:
+        if set(self.rules) - {"serial", "tiled", "llvm"} or set(self.orders) - {"mn", "nm"}:
             raise ValueError("unknown serial rule or order")
+        if not self.finite_rules:
+            raise ValueError("LLVM search needs at least one finite rule")
         if any(n < 1 or n >= 2 ** 31 for n in self.row_tiles) or any(
             n < 2 or n >= 2 ** 31 for n in self.unroll
         ):
             raise ValueError("invalid row tile or unroll factor")
         if self.max_schedules < 1:
             raise ValueError("max_schedules must be positive")
+
+    @property
+    def evolutionary(self):
+        return "llvm" in self.rules
+
+    @property
+    def finite_rules(self):
+        # The adaptive branch is generated only after a live session starts.
+        return tuple(rule for rule in self.rules if rule != "llvm")
 
     @property
     def digest(self):

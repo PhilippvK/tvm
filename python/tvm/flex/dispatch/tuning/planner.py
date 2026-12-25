@@ -92,7 +92,12 @@ def create(base, *, budget, seed, config=space.Config(), baseline="both"):
     plan = Plan(
         _digest("budget.study", ex.study), spaces.manifest, budget, baseline, queue, summaries
     )
-    return Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
+    planner = Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
+    if config.evolutionary:
+        from .evolution import streams
+
+        streams(planner)
+    return planner
 
 
 @dataclass(frozen=True)

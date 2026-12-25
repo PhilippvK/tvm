@@ -89,7 +89,7 @@ class Program:
     def _prefixes(self, choice):
         """Share a per-task limit fairly across rules. The seed orders exact divisors."""
         rules = []
-        for rule in self.config.rules:
+        for rule in self.config.finite_rules:
             items = []
             for order in self.config.orders:
                 recipe = Recipe(self.id, choice.task, rule, order, False)
@@ -117,7 +117,7 @@ class Program:
     def valid(self, recipe, factor):
         if (
             recipe.context != self.id
-            or recipe.rule not in self.config.rules
+            or recipe.rule not in self.config.finite_rules
             or recipe.order not in self.config.orders
         ):
             return False
