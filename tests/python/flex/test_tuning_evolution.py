@@ -88,6 +88,17 @@ def test_physical_costs_and_incompatible_fast_history():
     assert report.progress.submitted == 6 and report.progress.remaining == 0
     missing = planner.report(ledger, database=db, observations=controls[:4] + controls[6:])
     assert missing.selection.result.estimate.total_us is None
+    # Marginal value is the complete re-optimized estimate without these trials.
+    # An inadmissible 0.1 us observation can never become the replacement.
+    from tvm.flex.dispatch.tuning.insights import marginal_us
+
+    ids = {result.assignments[key].record for key in ("call0", "call3")}
+    assert marginal_us(result, ids) == pytest.approx((20 - 3) + (20 - 5))
+    assert marginal_us(result, {wrong.id}) == 0
+    assert marginal_us(missing.selection.result, ids) is None
+    assert marginal_us(result, {result.assignments["call1"].record}) == pytest.approx(1)
+    assert marginal_us(result, {o.id for o in controls}) is None
+    assert "search_view" not in report.to_dict()
 
 
 def test_separate_native_streams_and_one_global_cap():
@@ -173,6 +184,14 @@ def test_native_plan_only_is_lazy_and_versioned(monkeypatch):
     assert planner.plan.search.batch_size == 16
     assert planner.plan.search.warmup == 100
     assert planner.plan.search == mixed().plan.search
+    pending = planner.report()
+    assert len(pending.search_view.branches) == 8
+    assert sum(r.admitted for r in pending.search_view.branches) == 6
+    assert [r.phase for r in pending.search_view.branches if r.strategy == "llvm"] == [
+        "planned"
+    ] * 2
+    assert pending.search_view.last_trial is None
+    assert "populations start with live tuning" in pending.render()
     fixed = tuning.create(extract(chain(), target=PACKED), config=SMALL, budget=48, seed=13)
     assert "search" not in fixed.plan.to_dict()
     assert fixed.plan.id != planner.plan.id
@@ -270,7 +289,7 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
 
     monkeypatch.setattr(host, "Worker", Clock)
     # Freeze diagnostic effort as well as operator latency, including fixed controls.
-    monkeypatch.setattr(host, "elapsed", lambda _: 0.0)
+    monkeypatch.setattr(host, "elapsed", lambda _: 38.0)
     full, part, resumed = (tmp_path / d for d in ("full", "part", "resumed"))
     planner = mixed(budget=42)
     a = local.tune(planner, full)
@@ -287,6 +306,31 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
     ]
     assert a == b
     assert b.selection.result.estimate.total_us == pytest.approx(15)
+    from io import StringIO
+    from rich.console import Console
+    from tvm.flex.dispatch.tuning import live
+
+    view = live.Snapshot.from_json((resumed / "flex-live.json").read_text())
+    assert view.search_view == b.search_view
+    assert view.render() + "\n" == (resumed / "flex-live.txt").read_text()
+    branches = view.search_view.branches
+    assert sum(row.submitted for row in branches) == 42
+    assert sum(row.failed for row in branches) == 1
+    assert sum(row.admitted for row in branches) == b.progress.eligible
+    assert sum(row.generated for row in branches) == sum(len(s.outcomes) for s in b.plan.summaries)
+    assert all(
+        row.trained == 16 and row.phase == "warmup" for row in branches if row.strategy == "llvm"
+    )
+    assert sorted(row.marginal_us for row in branches if row.marginal_us) == pytest.approx([18, 19])
+    assert view.search_view.last_trial.marginal_us == 0
+    assert view.search_view.last_trial.wall_us == 38
+    assert sorted(row.break_even for row in branches if row.marginal_us) == [3, 36]
+    assert sum(row.submitted for row in branches if row.strategy == "llvm") == 36
+    for width in (72, 132):
+        sink = StringIO()
+        Console(width=width, file=sink).print(view.table())
+        assert "Gen/Adm/Paid" in sink.getvalue() and "warmup" in sink.getvalue()
+    assert "Break-even" in b.render() and "Break-even" in view.render()
     assert b.selection.assignments["call0"].variant == "call0.scalar"
     assert b.selection.assignments["call3"].variant == "call3.i8_multi4"
     picked = b.selection.assignments["call0"].record

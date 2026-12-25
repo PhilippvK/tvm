@@ -21,7 +21,7 @@ Only a selector result supplies latency. Scheduler minima are diagnostic, includ
 for union contexts, rejected measurements and resumes from a different session.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from typing import Mapping, Optional, Tuple
@@ -30,6 +30,7 @@ from ..._schema import _Node
 from ..model import _Document, VERSION
 from ..result import Result
 from ..summary import format_summary, _us
+from .insights import SearchView
 from .report import Coverage, Progress, Report
 
 
@@ -78,6 +79,7 @@ class Snapshot(_Document):
     coverage: Mapping[str, Coverage]
     errors: Mapping[str, Tuple[str, ...]]
     version: int = VERSION
+    search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
 
     def render(self):
         """Render the canonical region summary plus unaggregated native effort."""
@@ -86,6 +88,8 @@ class Snapshot(_Document):
             lines.append(
                 "Search | " + " ".join(f"{k}={v}" for k, v in self.progress.to_dict().items())
             )
+        if self.search_view is not None:
+            lines.append(self.search_view.render())
         for key, reasons in sorted(self.errors.items()):
             lines.append(f"Issue {key} | {', '.join(reasons)}")
         for key, value in sorted(self.coverage.items()):
@@ -171,4 +175,5 @@ def capture(evidence, bindings=(), stats=()):
     else:
         raise TypeError("expected a checked Report or Result")
     rows = tuple(_scheduler_rows(result, source, bindings, stats))
-    return Snapshot(result, rows, source, progress, coverage, errors)
+    search = evidence.search_view if isinstance(evidence, Report) else None
+    return Snapshot(result, rows, source, progress, coverage, errors, search_view=search)

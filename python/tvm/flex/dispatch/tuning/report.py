@@ -18,13 +18,14 @@
 """Display budget consumption independently from selected region contributions."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Optional, Tuple
 
 from ..._schema import _Node
 from ..compiler import Selection
 from ..model import _Document, VERSION
 from ..summary import format_summary
+from .insights import SearchView, explain
 from .ledger import Ledger, Plan
 
 
@@ -71,6 +72,7 @@ class Report(_Document):
     pending: Tuple[str, ...]
     selection: Selection
     version: int = VERSION
+    search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
 
     @property
     def external(self):
@@ -94,6 +96,8 @@ class Report(_Document):
             lines.append(
                 f"  {name} {c.context} {c.candidates} {c.planned} {c.submitted} {c.completed} {c.observed}"
             )
+        if self.search_view is not None:
+            lines.append(self.search_view.render())
         for task, reason in sorted(self.plan.manifest.excluded.items()):
             lines.append(f"Excluded {task} | {reason}")
         for summary in self.plan.summaries:
@@ -155,4 +159,12 @@ def describe(plan, ledger, selection, pending):
         if any(a.wall_us is None for a in attempts)
         else sum(a.wall_us for a in attempts),
     )
-    return Report(plan, ledger, progress, coverage, tuple(p.id for p in pending), selection)
+    return Report(
+        plan,
+        ledger,
+        progress,
+        coverage,
+        tuple(p.id for p in pending),
+        selection,
+        search_view=explain(plan, ledger, selection.result),
+    )

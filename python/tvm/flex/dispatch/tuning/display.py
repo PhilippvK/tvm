@@ -46,7 +46,46 @@ def _headline(snapshot):
     if snapshot.progress:
         p = snapshot.progress
         label += f" | submitted {p.submitted}/{p.budget} | ok {p.completed} failed {p.failed}"
+    if snapshot.search_view:
+        streams = [b for b in snapshot.search_view.branches if b.strategy == "llvm"]
+        learned = sum(b.phase == "xgb" for b in streams)
+        label += f" | XGB {learned}/{len(streams)}"
     return label
+
+
+def _search_table(snapshot, width, focus):
+    view = snapshot.search_view
+    headers = ["Task / search", "Phase", "Labels", "Gen/Adm/Paid", "Err", "Saved us"]
+    if width >= 92:
+        headers += ["Raw us", "Break-even"]
+    if width >= 116:
+        headers += ["Dup/Rej", "Worker s"]
+    table = _grid(headers)
+    names = {}
+    for variant in snapshot.result.study.variants:
+        for step in variant.steps:
+            names.setdefault(step.task, []).append(variant.id)
+    mapping = {t: row.id for row in snapshot.scheduler for t in row.tasks}
+    for b in view.branches:
+        if focus is not None and mapping.get(b.task) != focus:
+            continue
+        name = ",".join(dict.fromkeys(names.get(b.task, [b.task])))
+        if b.strategy == "llvm":
+            name += " LLVM"
+        cells = [
+            f"{mapping.get(b.task, '-')} {name}",
+            b.phase,
+            "-" if b.trained is None else b.trained,
+            f"{b.generated}/{b.admitted}/{b.submitted}",
+            b.failed,
+            _us(b.marginal_us),
+            _us(b.best_us),
+            b.break_even if b.break_even is not None else "-",
+            f"{b.duplicates}/{b.rejected}",
+            "?" if b.wall_us is None else f"{b.wall_us * 1e-6:.3f}",
+        ]
+        _line(table, cells[: len(headers)], "cyan" if b.phase == "xgb" else "")
+    return table
 
 
 class Table:
@@ -103,6 +142,14 @@ class Table:
                     cells += [",".join(s.calls), "done" if s.done else "open"]
                 _line(native, cells)
             yield native
+        if snap.search_view:
+            view = snap.search_view
+            yield _search_table(snap, width, focus)
+            note = f"Labels at ask (warmup {view.warmup}). Savings per branch, never summed."
+            if view.last_trial:
+                e = view.last_trial
+                note += f" Last slot {_us(e.wall_us)} us, saved {_us(e.marginal_us)} us/call."
+            yield Text(note, style="dim")
         headers = ["Region / option", "us", "Trials", "Status"]
         if width >= 82:
             headers += ["Priority", "MS id"]
@@ -209,6 +256,8 @@ class Display:
             + snapshot.result.counts.regions
             + snapshot.result.counts.variants
         )
+        if snapshot.search_view:
+            size += len(snapshot.search_view.branches) + 6
         if size + 12 > self.console.height and snapshot.scheduler:
             focus = next(
                 (
