@@ -25,7 +25,7 @@ import numpy as np
 import tvm
 from tvm import meta_schedule as ms
 
-from .evolution import BATCH, WARMUP, streams
+from .evolution import BATCH, WARMUP, population_limit, streams
 
 
 class Native:
@@ -74,7 +74,7 @@ class Native:
             self.workload = self.db.commit_workload(self.ctx.mod)
             # Bound proposal generation independently of the global paid budget.
             # The scheduler will never spend a slot on a rejected proposal.
-            self.limit = 2 * max(1, (planner.plan.budget + BATCH - 1) // BATCH)
+            self.limit = population_limit(planner.plan.budget)
             self.asked = 0
             self.ctx.pre_tuning(
                 self.limit * BATCH,

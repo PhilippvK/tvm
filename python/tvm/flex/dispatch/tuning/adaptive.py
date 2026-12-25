@@ -175,7 +175,9 @@ def project(base, previous):
         raise ValueError("stale adaptive plan or changed proposal order")
     if attempts and not plan.search.rounds:
         raise ValueError("paid LLVM study without admission evidence")
-    return _bind(base, plan, dict(base.candidates))
+    projected = _bind(base, plan, dict(base.candidates))
+    projected.validate(previous.ledger)
+    return projected
 
 
 class Engine:
@@ -202,6 +204,8 @@ class Engine:
         if planner.plan.id != self.current:
             raise ValueError("stale adaptive engine")
         planner.validate(ledger)
+        if self.exhausted:
+            raise ValueError("all LLVM streams exhausted")
         if len(ledger.attempts) >= planner.plan.budget:
             raise ValueError("adaptive budget exhausted")
         history = _feedback(planner.plan, ledger.attempts)

@@ -83,6 +83,11 @@ BATCH = 16
 WARMUP = 100
 
 
+def population_limit(budget):
+    # Avoid an unbounded loop if no draws survive postprocessing or de-duplication.
+    return 2 * max(1, (budget + BATCH - 1) // BATCH)
+
+
 @dataclass(frozen=True)
 class Draw(_Node):
     """The identities of an ordered proposal, including those never measured."""
@@ -119,11 +124,25 @@ class Search(_Node):
         if (self.batch_size, self.warmup) != (BATCH, WARMUP):
             raise ValueError("unsupported LLVM search policy")
         owners = tuple(s.task for s in self.streams)
+        if len(set(owners)) != len(owners) or len({s.context for s in self.streams}) != len(owners):
+            raise ValueError("duplicate LLVM search stream")
+        closed = set()
+        labels = {key: 0 for key in owners}
         for group in self.rounds:
             if tuple(batch.task for batch in group) != owners:
                 raise ValueError("changed LLVM stream order")
-            if any(len(batch.draws) > self.batch_size or batch.trained < 0 for batch in group):
-                raise ValueError("invalid native batch")
+            if len(closed) == len(owners):
+                raise ValueError("round after all LLVM streams exhausted")
+            for batch in group:
+                if len(batch.draws) > self.batch_size or batch.trained < labels[batch.task]:
+                    raise ValueError("invalid native batch or decreasing label count")
+                if batch.learned != (batch.trained >= self.warmup):
+                    raise ValueError("inconsistent LLVM warmup phase")
+                if batch.task in closed and (batch.draws or batch.trained != labels[batch.task]):
+                    raise ValueError("exhausted LLVM stream restarted")
+                if not batch.draws:
+                    closed.add(batch.task)
+                labels[batch.task] = batch.trained
 
 
 @lru_cache(maxsize=4)

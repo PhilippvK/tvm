@@ -318,13 +318,21 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
     assert sum(row.failed for row in branches) == 1
     assert sum(row.admitted for row in branches) == b.progress.eligible
     assert sum(row.generated for row in branches) == sum(len(s.outcomes) for s in b.plan.summaries)
+    # A short native population may return fewer draws than its requested batch size.
+    labels = {batch.task: batch.trained for batch in b.plan.search.rounds[-1]}
     assert all(
-        row.trained == 16 and row.phase == "warmup" for row in branches if row.strategy == "llvm"
+        row.trained == labels[row.task] and row.phase == "warmup"
+        for row in branches
+        if row.strategy == "llvm"
     )
     assert sorted(row.marginal_us for row in branches if row.marginal_us) == pytest.approx([18, 19])
     assert view.search_view.last_trial.marginal_us == 0
     assert view.search_view.last_trial.wall_us == 38
-    assert sorted(row.break_even for row in branches if row.marginal_us) == [3, 36]
+    assert all(
+        row.break_even == (3 if row.strategy == "finite" else 2 * row.submitted)
+        for row in branches
+        if row.marginal_us
+    )
     assert sum(row.submitted for row in branches if row.strategy == "llvm") == 36
     for width in (72, 132):
         sink = StringIO()
@@ -336,6 +344,30 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
     picked = b.selection.assignments["call0"].record
     by_id = {p.id: p for p in b.plan.candidates}
     assert by_id[next(t.candidate for t in b.ledger.attempts if t.id == picked)].rule == "llvm"
+
+    # Simulate the atomic checkpoint between submission and builder return.
+    # Its slot stays paid and the first new submission starts after it.
+    from tvm.flex.dispatch.tuning.adaptive import project
+
+    restored = project(planner, copy)
+    inflight = restored.submit(copy.ledger)
+    interrupted = restored.report(inflight, database=part, observations=copy.external)
+    recovered = local.tune(
+        planner, tmp_path / "recovered", previous=interrupted, history=part, stop_after=2
+    )
+    assert recovered.progress.submitted == 10 and recovered.progress.remaining == 32
+    charged = recovered.ledger.attempts[7]
+    assert charged.id == inflight.active.id and charged.reasons == ("interrupted",)
+    assert recovered.ledger.attempts[8:] == b.ledger.attempts[8:10]
+    assert recovered.progress.wall_us is None
+    with pytest.raises(ValueError, match="protocol"):
+        local.tune(
+            planner,
+            tmp_path / "foreign-timer",
+            previous=copy,
+            history=part,
+            options=host.Options(number=253),
+        )
 
     def forbid(*args, **kwargs):
         raise AssertionError("compilation must not ask a cost model")

@@ -29,7 +29,7 @@ from ..._schema import _Node
 from ..compiler import Observation
 from ..model import CONTROLS, VERSION, _Document, _digest, _required, _unique
 from ..space import Manifest, Summary
-from .evolution import Search
+from .evolution import Search, population_limit
 
 
 def check_limits(budget, baseline):
@@ -75,6 +75,12 @@ class Plan(_Document):
         check_limits(self.budget, self.baseline)
         if self.manifest.config.evolutionary != (self.search is not None):
             raise ValueError("missing or unexpected LLVM search description")
+        if self.search and len(self.search.rounds) > population_limit(self.budget) + 1:
+            raise ValueError("excessive LLVM populations")
+        if not (self.search and self.search.rounds) and any(
+            c.rule == "llvm" for c in self.candidates
+        ):
+            raise ValueError("LLVM proposal without admission")
         _unique((c.id for c in self.candidates), "candidate")
         if tuple(s.context for s in self.summaries) != tuple(g.id for g in self.manifest.contexts):
             raise ValueError("context summary mismatch")
@@ -192,6 +198,11 @@ class Accounting:
             raise ValueError("ledger belongs to another plan")
         if len(ledger.attempts) > self.plan.budget:
             raise ValueError("trial budget exceeded")
+        if self.plan.search and ledger.attempts:
+            if not self.plan.search.rounds:
+                raise ValueError("submission before LLVM admission")
+            if any(a.number != 1 for a in ledger.attempts):
+                raise ValueError("adaptive search cannot repeat paid candidates")
         counts = {}
         for attempt in ledger.attempts:
             key = attempt.candidate
@@ -220,7 +231,12 @@ class Accounting:
         return self.plan.candidates[index : index + remaining]
 
     def submit(self, ledger, *, repeat=None):
-        """Charge one attempt. Repeating a failed or successful attempt also consumes a slot."""
+        """Charge one attempt. Finite plans can spend another slot to repeat a trial."""
+        if self.plan.search:
+            if not self.plan.search.rounds:
+                raise ValueError("submission before LLVM admission")
+            if repeat is not None:
+                raise ValueError("adaptive search cannot repeat paid candidates")
         pending = self.pending(ledger)
         if ledger.active:
             raise ValueError("resolve the active attempt first")
