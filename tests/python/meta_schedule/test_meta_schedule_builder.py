@@ -16,9 +16,11 @@
 # under the License.
 """ Test Meta Schedule Builder """
 
+import gc
 import os
 import sys
 import time
+import weakref
 from typing import List
 
 import pytest
@@ -157,6 +159,34 @@ def test_meta_schedule_error_handle_test_builder():
         error_msg = result.error_msg
         assert artifact_path is None
         assert error_msg == "error"
+
+
+def test_failed_worker_releases_builder_pool(monkeypatch):
+    """A failed batch must release the other workers without cyclic GC."""
+    from tvm.meta_schedule.builder import local_builder
+
+    def exit_worker(*_):
+        os._exit(1)
+
+    builder = LocalBuilder(max_workers=1, f_build=exit_worker)
+    pool_cls = local_builder.PopenPoolExecutor
+    pools = []
+
+    def track_pool(**kwargs):
+        pool = pool_cls(**kwargs)
+        pools.append(weakref.ref(pool))
+        return pool
+
+    monkeypatch.setattr(local_builder, "PopenPoolExecutor", track_pool)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        results = builder.build([BuilderInput(MatmulModule, Target("llvm"))])
+        assert results[0].error_msg.startswith("LocalBuilder: An exception occurred")
+        assert pools and pools[0]() is None
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_meta_schedule_error_handle_build_func():

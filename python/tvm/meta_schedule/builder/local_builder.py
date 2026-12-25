@@ -174,6 +174,10 @@ class LocalBuilder(PyBuilder):
                 for build_input in build_inputs
             ],
         ):
+            # The traceback retains the executor through _worker_run. Release it
+            # here so a failed batch can close its workers before the next build.
+            if isinstance(map_result.value, BaseException):
+                map_result.value.__traceback__ = None
             if map_result.status == StatusKind.COMPLETE:
                 results.append(BuilderResult(map_result.value, None))
             elif map_result.status == StatusKind.TIMEOUT:
