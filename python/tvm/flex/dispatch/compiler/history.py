@@ -171,6 +171,13 @@ def _read(database, observations):
     return rows, records
 
 
+def _admitted(ex, task, record):
+    if not ex.llvm_admissions or record is None:
+        return None
+    trace = _digest("budget.trace", _trace_value(record.trace))
+    return ex.llvm_admissions.get((task.id, trace))
+
+
 def _issues(ex, task, observation, record, group):
     trial = observation.trial
     if not task.use_meta_schedule:
@@ -213,14 +220,28 @@ def _issues(ex, task, observation, record, group):
         yield "missing_decision"
     if len(decisions) != len(record.trace[1]) or decisions - samples:
         yield "invalid_decision"
-    # Only approved private patches and X60 panel schedules can open a parallel region.
+    # Ordinary LLVM may emit Parallel even with a one-worker runtime. Only
+    # independently admitted programs are eligible for this branch.
+    learned = _admitted(ex, task, record) is not None
+    if learned:
+        from ..tuning.evolution import ordinary, trace_issue
+
+        if (
+            group is None
+            or not ex.generation.config.evolutionary
+            or not ordinary(ex, task)
+            or ex.target.kind.name != "llvm"
+            or int(ex.target.attrs.get("num-cores", 1)) != 1
+            or trace_issue(record.instructions)
+        ):
+            yield "llvm_contract"
     panel = ex.tune_panels and task.schedule in ("panel", "identity")
     if panel and trial.context != task.id:
         yield "panel_context"
     pooled = ("im2col" in task.options and task.execution.threads > 1) or (
         panel and task.schedule == "panel"
     )
-    if "Bind" in trial.trace or ("Parallel" in trial.trace and not pooled):
+    if "Bind" in trial.trace or ("Parallel" in trial.trace and not (pooled or learned)):
         yield "nonserial_trace"
     if (bool(task.kernel) and not panel) != ("Tensorize" in trial.trace):
         yield "kernel_contract"
@@ -267,7 +288,8 @@ def _resolve(ex, observations, database, baseline):
         if not problems and task.use_meta_schedule:
             try:
                 expected = None
-                if group is not None:
+                admitted = _admitted(ex, task, record)
+                if group is not None and admitted is None:
                     expected, problem = expected_program(ex, group, task, record)
                     if problem:
                         problems.append(problem)
@@ -277,7 +299,7 @@ def _resolve(ex, observations, database, baseline):
                     _, expected = checked_trace(ex, task, record.trace)
                 elif ex.tune_panels and task.schedule == "identity":
                     expected = ex.tasks[task.id].dispatched[0]
-                elif not checked_binding(ex, task, record):
+                elif admitted is None and not checked_binding(ex, task, record):
                     problems.append("kernel_implementation")
                 if not problems:
                     if o.native not in records:
@@ -285,7 +307,9 @@ def _resolve(ex, observations, database, baseline):
                     # The native workload is the shared context representative. The
                     # compiler lowers the selected branch's own, possibly distinct TIR.
                     scheduled_mod = _replay(ex, task, records[o.native])
-                    if expected is not None and not tvm.ir.structural_equal(
+                    if admitted is not None and _tir_digest(scheduled_mod) != admitted:
+                        problems.append("llvm_replay")
+                    elif expected is not None and not tvm.ir.structural_equal(
                         scheduled_mod, expected
                     ):
                         problems.append("generator_replay")

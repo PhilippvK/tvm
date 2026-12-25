@@ -78,6 +78,8 @@ class Extraction:
     call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
     independent: bool = False
     tune_panels: bool = False
+    # (physical task, native trace digest) -> expected scheduled program.
+    llvm_admissions: Optional[Mapping[Tuple[str, str], str]] = None
 
 
 def _tir_digest(mod):

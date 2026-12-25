@@ -156,3 +156,54 @@ def compiler_signature():
 def streams(planner):
     search = planner.plan.search
     return search.streams if search else ()
+
+
+# Supported postprocessed LLVM dense traces. Validate before native trace
+# deserialization, including when a report and JSON database are read together.
+_LLVM_INSTRUCTIONS = frozenset(
+    {
+        "GetBlock",
+        "GetLoops",
+        "SamplePerfectTile",
+        "SampleCategorical",
+        "Split",
+        "Fuse",
+        "Reorder",
+        "Annotate",
+        "Unannotate",
+        "EnterPostproc",
+        "GetChildBlocks",
+        "CacheWrite",
+        "ReverseComputeAt",
+        "Vectorize",
+        "Parallel",
+        "DecomposeReduction",
+        "Unroll",
+    }
+)
+_LLVM_ATTRIBUTES = frozenset(
+    {
+        "meta_schedule.tiling_structure",
+        "meta_schedule.parallel",
+        "meta_schedule.vectorize",
+        "meta_schedule.unroll_explicit",
+        "pragma_auto_unroll_max_step",
+        "pragma_unroll_explicit",
+    }
+)
+
+
+def trace_issue(instructions):
+    """The ordinary branch can neither change the ABI nor import an implementation."""
+    kinds = []
+    for kind, _, attrs, _ in instructions:
+        kinds.append(kind)
+        if kind not in _LLVM_INSTRUCTIONS:
+            return f"unsupported LLVM instruction {kind}"
+        if kind in ("Annotate", "Unannotate") and (
+            len(attrs) != 1 or attrs[0] not in _LLVM_ATTRIBUTES
+        ):
+            return "unexpected LLVM annotation"
+    if kinds.count("EnterPostproc") != 1 or "SamplePerfectTile" not in kinds:
+        return "missing sampled LLVM schedule"
+    return None

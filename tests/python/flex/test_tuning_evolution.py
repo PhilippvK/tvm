@@ -176,3 +176,59 @@ def test_native_plan_only_is_lazy_and_versioned(monkeypatch):
     fixed = tuning.create(extract(chain(), target=PACKED), config=SMALL, budget=48, seed=13)
     assert "search" not in fixed.plan.to_dict()
     assert fixed.plan.id != planner.plan.id
+
+
+def test_feedback_and_restore_ledger_orders_and_rejections(tmp_path):
+    from tvm.flex.dispatch.tuning.adaptive import Engine, project
+    from tvm.flex.dispatch.tuning.evolution import BATCH
+
+    base = mixed(budget=8)
+    db = ms.database.JSONDatabase(work_dir=str(tmp_path))
+    with Engine(base) as engine:
+        planner, ledger = engine.advance(base, base.start())
+        assert len(planner.plan.search.rounds) == 1
+        spec = planner.plan.initial
+        assert {p.rule for p in spec} == {"serial", "llvm"}
+        assert len(spec) == len({p.id for p in spec}) == 8
+        assert {p.task for p in spec} == set(planner.extraction.search_tasks)
+        assert all(p.rule == "llvm" for p in spec[:2])
+        assert all(len(b.draws) <= BATCH for b in planner.plan.search.rounds[0])
+        ledger = submit_fake(planner, ledger, db, correct=False)
+        assert ledger.attempts[-1].status == "failed"
+        ledger = submit_fake(planner, ledger, db, cost=1.5)
+        assert ledger.attempts[-1].status == "completed", ledger.attempts[-1].reasons
+        ledger = submit_fake(planner, ledger, db)
+        active = planner.submit(ledger)
+        pending = planner.report(active, database=tmp_path)
+        assert pending.progress.submitted == 4 and pending.progress.failed == 1
+        assert pending.progress.generated >= pending.progress.eligible > 8
+        assert pending.progress.eligible == len(planner.plan.candidates)
+        assert not pending.selection.errors
+        assert pending.selection.result.estimate.total_us is None
+        with pytest.raises(ValueError, match="unfinished"):
+            engine.advance(planner, active)
+    read = tuning.Report.from_json(pending.to_json())
+    saved = project(base, read)
+    assert saved.resume(read, database=tmp_path) == active
+    with Engine(base) as engine:
+        rebound = engine.recover(read, database=tmp_path)
+        assert rebound.plan == planner.plan
+        assert set(rebound.candidates) == set(planner.candidates)
+        assert rebound.pending(active) == planner.pending(active)
+    with pytest.raises(ValueError, match="stale|changed"):
+        project(mixed(seed=2, budget=8), read)
+    with pytest.raises(ValueError, match="stale|changed"):
+        project(mixed(budget=8, offset=2), read)
+    wrong = replace(read.plan, search=replace(read.plan.search, compiler="other"))
+    with pytest.raises(ValueError, match="stale|changed"):
+        project(base, replace(read, plan=wrong))
+
+
+def test_unapproved_trace_and_foreign_annotation_are_rejected():
+    from tvm.flex.dispatch.tuning.evolution import trace_issue
+
+    assert trace_issue([["EnterPostproc", [], [], []]])
+    assert trace_issue([["Annotate", ["b", "code"], ["pragma_import_c"], []]])
+    assert trace_issue([["Annotate", ["b", "code"], ["pragma_import_llvm"], []]])
+    assert trace_issue([["TransformLayout", [], [], []]])
+    assert trace_issue([["Tensorize", [], [], []]])
