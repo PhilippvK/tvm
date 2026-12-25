@@ -102,7 +102,20 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                         continue
                     if task.options.get("physical_workload") == view.id:
                         layer = _layer(assessment.resolution, call, view, layer.constant_only)
-                yield from _kernel(assessment.resolution, task, layer)
+                if "im2col" in task.options:
+                    from .compiler.x60_patch import validate
+
+                    try:
+                        work = assessment.report.workloads[calls[name].workload_id]
+                        if task.layout:
+                            if task.options.get("physical_workload") != view.id:
+                                raise ValueError("stale physical patch layout")
+                            work = view
+                        validate(assessment.resolution, task, work)
+                    except (ValueError, KeyError) as err:
+                        yield f"panel: {err}"
+                else:
+                    yield from _kernel(assessment.resolution, task, layer)
             if task.layout is not None:
                 yield from layer.rewrite_blockers
 

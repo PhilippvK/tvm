@@ -114,8 +114,9 @@ def _bind(
     config,
     resources,
     cpu_ids,
+    patch=None,
 ):
-    kernel = impl.kernel
+    kernel = patch.kernel if patch else impl.kernel
     grouped = isinstance(assessment.resolution, GroupResolution)
     options = dict(config, physical_workload=expr.physical) if impl.layout else dict(config)
     scratch = private = 0
@@ -126,8 +127,17 @@ def _bind(
         options["im2col"] = impl.im2col.to_dict()
         scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
     execution = None
+    if patch:
+        from .x60_patch import scratch as panel_scratch, _entry
+
+        _, panel = _entry(assessment.resolution, kernel)
+        scratch, private = panel_scratch(
+            assessment.report.workloads[occurrence.workload_id], impl.im2col, panel
+        )
     if grouped:
         execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
+        if patch and scratch + private * execution.threads > resources.scratch_bytes:
+            raise ValueError("insufficient scratch for gathered patches")
         if mode in ("panel", "identity"):
             from ...intrin.x60 import panel_for
 
@@ -306,6 +316,7 @@ def extract(
     deployment=None,
     call_cpu_ids=None,
     tune_panels=False,
+    patch_panels=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -324,6 +335,8 @@ def extract(
 
     Set tune_panels=True to expose checked X60 schedules alongside the
     selected fixed program and a serial identity on its packed operands.
+    For a fixed spatial deployment, patch_panels maps preserved call IDs
+    to PatchPanel descriptors. Unmapped calls keep their own default.
 
     Optional Resources bind every task to the same deployment topology.
     The caller must implement the declared pinning before executing a
@@ -354,6 +367,9 @@ def extract(
         groups = (independent_group(source, per_call),)
     if type(tune_panels) is not bool or (tune_panels and deployment is None):
         raise ValueError("panel search requires a verified CPU deployment")
+    from .x60_patch import requests, implementation
+
+    patches = requests(source, patch_panels, deployment, tune_panels)
     call_cpu_ids = placements(call_cpu_ids, source, deployment)
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
@@ -361,7 +377,7 @@ def extract(
         if not isinstance(deployment, CPUDeployment) or executor.name != "graph" or groups:
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
-        if tune_panels and any(
+        if (tune_panels or patches) and any(
             deployment.cpu_vector_bytes.get(i) != 32 for i in resources.topology["all"]
         ):
             raise ValueError("panel search requires measured VLEN 256 for the pool")
@@ -380,6 +396,11 @@ def extract(
         selected = []
         for r, choices in specs:
             (default,) = (opt for opt in choices if opt.control == "default")
+            call = names[r.calls[0]]
+            if call in patches:
+                default = implementation(
+                    a.resolution, resources, patches[call], call_cpu_ids.get(call)
+                )
             variants = [default]
             if tune_panels:
                 (impl,) = default.implementations
@@ -455,6 +476,7 @@ def extract(
                     options_for_task,
                     resources,
                     call_cpu_ids.get(names[name]),
+                    patches.get(names[name]),
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]

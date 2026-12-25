@@ -26,5 +26,6 @@ from .choices import Alternative, Group, Implementation
 from .source import SourceMap
 from .audit import Invocation, Manifest
 from .parallel import CPUDeployment, run_grouped
+from .x60_patch import PatchPanel
 from .spatial import Im2Col, SpatialBinding, spatial_binding, im2col_trace, im2col_space
 from .graph import GraphSelection, select_graph

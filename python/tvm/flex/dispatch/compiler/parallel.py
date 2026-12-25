@@ -206,6 +206,11 @@ def validate_weights(assessment, graph, bindings, tasks):
         task = tasks[use.task]
         layer = layers[call.id]
         key = task.kernel.id if task.kernel else None
+        if key and "im2col" in task.options:
+            from .x60_patch import validate_operands
+
+            validate_operands(task, report.workloads[call.workload_id], graph.arrays, call, args)
+            continue
         if key != layer.selected:
             raise ValueError(f"stale group selection for {call.id}")
         if key is None:
@@ -246,6 +251,10 @@ def fixed_program(ex, task, original, cpu_ids):
         raise ValueError(f"stale group or fixed task {task.id}")
     if not task.kernel:
         return ir.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
+    if "im2col" in task.options:
+        from .x60_patch import lower
+
+        return lower(ex, task, original, expected.cpu_ids)
     entry = state.profile.catalog.get(key)
     if entry.digest != task.kernel.digest or task.packing != "NK-nk":
         raise ValueError("stale packed group kernel")
