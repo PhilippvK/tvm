@@ -83,7 +83,7 @@ class RunnerResult(Object):
     error_msg : Optional[str]
         The error message, if any.
     timestamp : Optional[float]
-        TODO.
+        Measurement time in seconds since the Unix epoch, if supplied by the runner.
     """
 
     run_secs: Optional[List[float]]
@@ -94,7 +94,7 @@ class RunnerResult(Object):
         self,
         run_secs: Optional[List[float]],
         error_msg: Optional[str],
-        timestamp: Optional[float],
+        timestamp: Optional[float] = None,
     ) -> None:
         """Constructor
 
@@ -104,6 +104,8 @@ class RunnerResult(Object):
             The run time in seconds.
         error_msg : Optional[str]
             The error message, if any.
+        timestamp : Optional[float]
+            Measurement time in seconds since the Unix epoch, if supplied by the runner.
         """
         self.__init_handle_by_constructor__(
             _ffi_api.RunnerResult,  # type: ignore # pylint: disable=no-member

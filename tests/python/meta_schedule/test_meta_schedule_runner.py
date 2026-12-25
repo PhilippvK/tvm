@@ -36,6 +36,7 @@ from tvm.meta_schedule.runner import (
     RPCRunner,
     RunnerFuture,
     RunnerInput,
+    RunnerResult,
 )
 from tvm.meta_schedule.runner.local_runner import (
     default_alloc_argument as local_default_alloc_argument,
@@ -373,6 +374,17 @@ def test_meta_schedule_local_multiple_runs():
 
     for builder_result in builder_results:
         _clean_build(builder_result.artifact_path)
+
+
+def test_runner_result_optional_timestamp():
+    """Accept legacy two-argument runners and retain an explicit timestamp."""
+    timed = RunnerResult([0.125], None, 1234.5)
+    assert float(timed.timestamp) == 1234.5
+    result = RunnerResult([0.125], None)
+    assert float(result.run_secs[0]) == 0.125
+    assert result.error_msg is None and result.timestamp is None
+    failed = RunnerResult(run_secs=None, error_msg="failed")
+    assert failed.error_msg == "failed" and failed.timestamp is None
 
 
 def test_meta_schedule_py_runner():
