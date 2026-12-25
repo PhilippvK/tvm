@@ -18,12 +18,18 @@
 """Physical owners of the opt-in LLVM evolutionary branch."""
 
 from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
+from pathlib import Path
+from typing import Optional, Tuple
+
+from ..._schema import _Node
 
 from ..model import _digest
 
 
 @dataclass(frozen=True)
-class Stream:
+class Stream(_Node):
     """One native search per ordinary contraction, with private observations."""
 
     task: str
@@ -46,12 +52,11 @@ def ordinary(ex, task):
     )
 
 
-def streams(planner):
+def policy(ex, queue):
     """Keep distinct physical contracts separate even when TIR shapes match."""
-    manifest = planner.plan.manifest
+    manifest = ex.generation
     if not manifest.config.evolutionary:
-        return ()
-    ex = planner.extraction
+        return None
     if (
         ex.target.kind.name != "llvm"
         or ex.runtime.name != "cpp"
@@ -60,7 +65,7 @@ def streams(planner):
         or int(ex.target.attrs.get("num-cores", 1)) != 1
     ):
         raise ValueError("LLVM evolutionary search requires a one-core host graph with C++ runtime")
-    eligible = {c.task for c in planner.plan.candidates}
+    eligible = {c.task for c in queue}
     result = []
     for task in ex.study.tasks:
         if task.id in eligible and ordinary(ex, task):
@@ -71,4 +76,83 @@ def streams(planner):
             result.append(Stream(task.id, group.id, 1 + int(key[:16], 16) % (2 ** 31 - 2)))
     if not result:
         raise ValueError("include a finite rule and a searchable ordinary INT8 dense call")
-    return tuple(result)
+    return Search(tuple(result), compiler_signature())
+
+
+BATCH = 16
+WARMUP = 100
+
+
+@dataclass(frozen=True)
+class Draw(_Node):
+    """The identities of an ordered proposal, including those never measured."""
+
+    digest: str
+    trace: str
+    rejection: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Batch(_Node):
+    """Snapshot immediately before sampling one context. Empty means exhausted."""
+
+    task: str
+    trained: int
+    learned: bool
+    feedback: str
+    draws: Tuple[Draw, ...]
+
+
+@dataclass(frozen=True)
+class Search(_Node):
+    """Adaptive state contained in the atomic plan and attempt ledger checkpoint."""
+
+    streams: Tuple[Stream, ...]
+    compiler: str
+    rounds: Tuple[Tuple[Batch, ...], ...] = ()
+    batch_size: int = BATCH
+    warmup: int = WARMUP
+
+    def _check(self):
+        if not self.streams or not self.compiler:
+            raise ValueError("missing native search contract")
+        if (self.batch_size, self.warmup) != (BATCH, WARMUP):
+            raise ValueError("unsupported LLVM search policy")
+        owners = tuple(s.task for s in self.streams)
+        for group in self.rounds:
+            if tuple(batch.task for batch in group) != owners:
+                raise ValueError("changed LLVM stream order")
+            if any(len(batch.draws) > self.batch_size or batch.trained < 0 for batch in group):
+                raise ValueError("invalid native batch")
+
+
+@lru_cache(maxsize=4)
+def _binary_digest(path, mtime_ns, size):
+    del mtime_ns, size
+    h = hashlib.sha256()
+    with path.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compiler_signature():
+    """Bind the schedule contract to the loaded native binary, including local patches."""
+    import tvm
+
+    info = tvm.support.libinfo()
+    lib = Path(tvm._ffi.base._LIB._name).resolve()
+    st = lib.stat()
+    return _digest(
+        "llvm.compiler.v1",
+        (
+            info["GIT_COMMIT_HASH"],
+            info["LLVM_VERSION"],
+            _binary_digest(lib, st.st_mtime_ns, st.st_size),
+        ),
+    )
+
+
+def streams(planner):
+    search = planner.plan.search
+    return search.streams if search else ()

@@ -29,6 +29,7 @@ from tvm import meta_schedule as ms
 from .. import compiler as fc, space
 from ..compiler.history import _read, _trace_value
 from ..model import _digest
+from .evolution import policy
 from .ledger import Accounting, Plan, Proposal, check_limits
 
 
@@ -90,14 +91,15 @@ def create(base, *, budget, seed, config=space.Config(), baseline="both"):
     ordered = _tasks(ex, by_task, baseline)
     queue = tuple(_rounds([sorted(by_task[t], key=lambda c: _priority(seed, c)) for t in ordered]))
     plan = Plan(
-        _digest("budget.study", ex.study), spaces.manifest, budget, baseline, queue, summaries
+        _digest("budget.study", ex.study),
+        spaces.manifest,
+        budget,
+        baseline,
+        queue,
+        summaries,
+        search=policy(ex, queue),
     )
-    planner = Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
-    if config.evolutionary:
-        from .evolution import streams
-
-        streams(planner)
-    return planner
+    return Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
 
 
 @dataclass(frozen=True)

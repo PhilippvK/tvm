@@ -17,7 +17,7 @@
 
 """Persistent, serial attempt accounting for a bounded FLEX study."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import os
 from pathlib import Path
@@ -29,6 +29,7 @@ from ..._schema import _Node
 from ..compiler import Observation
 from ..model import CONTROLS, VERSION, _Document, _digest, _required, _unique
 from ..space import Manifest, Summary
+from .evolution import Search
 
 
 def check_limits(budget, baseline):
@@ -67,10 +68,13 @@ class Plan(_Document):
     candidates: Tuple[Proposal, ...]
     summaries: Tuple[Summary, ...]
     version: int = VERSION
+    search: Optional[Search] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         super()._check()
         check_limits(self.budget, self.baseline)
+        if self.manifest.config.evolutionary != (self.search is not None):
+            raise ValueError("missing or unexpected LLVM search description")
         _unique((c.id for c in self.candidates), "candidate")
         if tuple(s.context for s in self.summaries) != tuple(g.id for g in self.manifest.contexts):
             raise ValueError("context summary mismatch")

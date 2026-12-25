@@ -122,3 +122,57 @@ def test_unmeasurable_target_cannot_silently_change_worker_or_backend(target):
             budget=32,
             seed=13,
         )
+
+
+def test_ordinary_native_ask_tell_preserves_random_state_and_checked_samples():
+    import random
+    import sys
+
+    from tvm.flex.dispatch.tuning import evolution
+    from tvm.flex.dispatch.tuning.llvm import Native
+
+    # An ordinary context is private even if another layer has the same TIR.
+    planner = mixed()
+    first, second = evolution.streams(planner)
+    before = np.random.get_state()
+    py_state = random.getstate()
+
+    def run(stream):
+        with Native(planner, stream) as native:
+            assert len(native.db) == native.trained == 0
+            assert not native.learned
+            one = native.ask()
+            assert 2 <= len(one) <= evolution.BATCH
+            with pytest.raises(ValueError, match="pending"):
+                native.ask()
+            with pytest.raises(ValueError, match="positive"):
+                native.tell({0: (0.0,)})
+            native.tell({0: (0.012, 0.011)})
+            assert len(native.db) == native.trained == 1
+            two = native.ask()
+            return [c.sch.trace.as_json() for c in (*one, *two)]
+
+    first_trace = run(first)
+    assert first_trace == run(first)
+    assert first_trace != run(second)
+    assert "xgboost" in sys.modules
+    assert random.getstate() == py_state
+    after = np.random.get_state()
+    assert before[0] == after[0] and before[2:] == after[2:]
+    np.testing.assert_array_equal(before[1], after[1])
+
+
+def test_native_plan_only_is_lazy_and_versioned(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("offline planning started a learned model")
+
+    monkeypatch.setattr(ms.cost_model, "XGBModel", forbidden)
+    planner = mixed()
+    assert not planner.plan.search.rounds
+    assert planner.plan.search.compiler
+    assert planner.plan.search.batch_size == 16
+    assert planner.plan.search.warmup == 100
+    assert planner.plan.search == mixed().plan.search
+    fixed = tuning.create(extract(chain(), target=PACKED), config=SMALL, budget=48, seed=13)
+    assert "search" not in fixed.plan.to_dict()
+    assert fixed.plan.id != planner.plan.id
