@@ -121,6 +121,67 @@ def test_meta_schedule_replay_func(
     assert num_trials_each_iter == [7, 7, 6]
 
 
+def test_evolution_mutator_sampling_is_independent_of_map_order():
+    """Exercise the actual native sampling loop, including null mutations."""
+    import numpy as np
+
+    @derived_object
+    class RecordChoice(ms.mutator.PyMutator):
+        def __init__(self, label, calls):
+            self.label = label
+            self.calls = calls
+
+        def _initialize_with_tune_context(self, context):
+            pass
+
+        def apply(self, trace, _):
+            self.calls.append(self.label)
+            return trace
+
+        def clone(self):
+            return RecordChoice(self.label, self.calls)
+
+    def sample(weights):
+        calls = []
+        context = ms.TuneContext(
+            mod=Matmul,
+            target="llvm",
+            rand_state=47,
+            num_threads=1,
+            space_generator=ms.space_generator.ScheduleFn(
+                sch_fn=_schedule_matmul,
+                sch_rules=[],
+                postprocs=[],
+                mutator_probs={RecordChoice(w, calls): w for w in weights},
+            ),
+            search_strategy=ms.search_strategy.EvolutionarySearch(
+                population_size=32, init_min_unmeasured=8, genetic_num_iters=2
+            ),
+        )
+        order = tvm.get_global_func("meta_schedule.SearchStrategyEvolutionarySearchMutatorOrder")
+        probs = context.space_generator.mutator_probs
+        assert [float(probs[m]) for m in order(context.search_strategy)] == [0.75, 0.25]
+        context.pre_tuning(
+            4,
+            num_trials_per_iter=4,
+            design_spaces=context.generate_design_space(),
+            database=ms.database.MemoryDatabase(),
+            cost_model=ms.cost_model.RandomModel(seed=13),
+        )
+        try:
+            assert context.generate_measure_candidates()
+            assert set(calls) == set(weights)
+            return calls
+        finally:
+            context.post_tuning()
+
+    state = np.random.get_state()
+    try:
+        assert sample([0.75, 0.25]) == sample([0.25, 0.75])
+    finally:
+        np.random.set_state(state)
+
+
 def test_meta_schedule_evolutionary_search():  # pylint: disable = invalid-name
     def _schedule_matmul_small(sch: Schedule):
         block = sch.get_block("matmul")

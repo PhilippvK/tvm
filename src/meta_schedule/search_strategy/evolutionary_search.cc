@@ -16,7 +16,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 
 #include "../module_equality.h"
@@ -30,6 +32,7 @@ namespace tvm {
 namespace meta_schedule {
 
 using tir::Schedule;
+using MutatorWeights = std::vector<std::pair<Mutator, FloatImm>>;
 
 /**************** Data Structure ****************/
 
@@ -124,10 +127,10 @@ struct PerThreadData {
    * \brief Set the value for the trace and mutator samplers per thread.
    * \param scores The predicted score for the given samples.
    * \param genetic_mutate_prob The probability of mutation.
-   * \param mutator_probs The probability of each mutator as a dict.
+   * \param mutator_probs The probability of each mutator in sampling order.
    */
   void Set(const std::vector<double>& scores, double genetic_mutate_prob,
-           const Map<Mutator, FloatImm>& mutator_probs) {
+           const MutatorWeights& mutator_probs) {
     trace_sampler = tir::MakeMultinomialSampler(&rand_state, scores);
     mutator_sampler = MakeMutatorSampler(genetic_mutate_prob, mutator_probs, &rand_state);
   }
@@ -139,8 +142,8 @@ struct PerThreadData {
    * \return The sampler created
    */
   static std::function<Optional<Mutator>()> MakeMutatorSampler(
-      double genetic_mutate_prob,                   //
-      const Map<Mutator, FloatImm>& mutator_probs,  //
+      double genetic_mutate_prob,           //
+      const MutatorWeights& mutator_probs,  //
       TRandState* rand_state) {
     std::vector<Optional<Mutator>> mutators;
     std::vector<double> masses;
@@ -391,7 +394,7 @@ class EvolutionarySearchNode : public SearchStrategyNode {
   /*! \brief The postprocessors */
   Array<Postproc> postprocs_;
   /*! \brief The mutators and their probability. */
-  Map<Mutator, FloatImm> mutator_probs_;
+  MutatorWeights mutator_probs_;
   /*! \brief The random state. To be initialized with TuneContext. */
   TRandState rand_state_;
   /*! \brief The state of the search strategy. */
@@ -458,7 +461,22 @@ class EvolutionarySearchNode : public SearchStrategyNode {
         << "ValueError: `TuneContext.space_generator.mutator_probs` must be defined";
     this->ctx_ = ctx.get();
     this->postprocs_ = ctx->space_generator.value()->postprocs.value();
-    this->mutator_probs_ = ctx->space_generator.value()->mutator_probs.value();
+    // Object-keyed maps need not have a reproducible iteration order. Build the
+    // sampling intervals once in descending mass order, before consuming RNG.
+    // Equal masses of the same type keep their relative order (e.g. PyMutators).
+    mutator_probs_.clear();
+    for (const auto& kv : ctx->space_generator.value()->mutator_probs.value()) {
+      CHECK(std::isfinite(kv.second->value) && kv.second->value >= 0)
+          << "ValueError: expected a finite nonnegative mutator weight";
+      mutator_probs_.push_back(kv);
+    }
+    std::stable_sort(mutator_probs_.begin(), mutator_probs_.end(),
+                     [](const auto& a, const auto& b) {
+                       if (a.second->value != b.second->value) {
+                         return a.second->value > b.second->value;
+                       }
+                       return a.first->GetTypeKey() < b.first->GetTypeKey();
+                     });
     this->rand_state_ = ForkSeed(&ctx->rand_state);
     this->state_.reset();
   }
@@ -1196,6 +1214,14 @@ Array<Schedule> EvolutionarySearchEvolveWithCostModel(EvolutionarySearch self,
 }
 
 TVM_REGISTER_NODE_TYPE(EvolutionarySearchNode);
+TVM_REGISTER_GLOBAL("meta_schedule.SearchStrategyEvolutionarySearchMutatorOrder")
+    .set_body_typed([](EvolutionarySearch self) {
+      Array<Mutator> order;
+      for (const auto& kv : self->mutator_probs_) {
+        order.push_back(kv.first);
+      }
+      return order;
+    });
 TVM_REGISTER_GLOBAL("meta_schedule.SearchStrategyEvolutionarySearch")
     .set_body_typed(SearchStrategy::EvolutionarySearch);
 TVM_REGISTER_GLOBAL("meta_schedule.SearchStrategyEvolutionarySearchSampleInitPopulation")
