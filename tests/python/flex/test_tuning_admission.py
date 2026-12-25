@@ -51,6 +51,7 @@ def test_uncharged_generation_and_paid_admission():
     planner = first_wave(base)
     report = planner.report()
     assert report.progress.submitted == 0
+    assert not report.winning_trials
     assert report.progress.eligible == 6
     assert report.progress.duplicates == report.progress.rejected == 2
     for b in report.search_view.branches:

@@ -30,7 +30,7 @@ from ..._schema import _Node
 from ..model import _Document, VERSION
 from ..result import Result
 from ..summary import format_summary, _us
-from .insights import SearchView
+from .insights import SearchView, WinningTrial, format_winners
 from .report import Coverage, Progress, Report
 
 
@@ -80,6 +80,9 @@ class Snapshot(_Document):
     errors: Mapping[str, Tuple[str, ...]]
     version: int = VERSION
     search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
+    winning_trials: Optional[Mapping[str, WinningTrial]] = field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def render(self):
         """Render the canonical region summary plus unaggregated native effort."""
@@ -90,6 +93,8 @@ class Snapshot(_Document):
             )
         if self.search_view is not None:
             lines.append(self.search_view.render())
+        if self.winning_trials:
+            lines.append(format_winners(self.winning_trials))
         for key, reasons in sorted(self.errors.items()):
             lines.append(f"Issue {key} | {', '.join(reasons)}")
         for key, value in sorted(self.coverage.items()):
@@ -176,4 +181,7 @@ def capture(evidence, bindings=(), stats=()):
         raise TypeError("expected a checked Report or Result")
     rows = tuple(_scheduler_rows(result, source, bindings, stats))
     search = evidence.search_view if isinstance(evidence, Report) else None
-    return Snapshot(result, rows, source, progress, coverage, errors, search_view=search)
+    winners = evidence.winning_trials if isinstance(evidence, Report) else None
+    return Snapshot(
+        result, rows, source, progress, coverage, errors, search_view=search, winning_trials=winners
+    )

@@ -25,7 +25,7 @@ from ..._schema import _Node
 from ..compiler import Selection
 from ..model import _Document, VERSION
 from ..summary import format_summary
-from .insights import SearchView, explain
+from .insights import SearchView, explain, format_winners, winning_trials
 from .ledger import Ledger, Plan
 
 
@@ -75,6 +75,11 @@ class Report(_Document):
     search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
 
     @property
+    def winning_trials(self):
+        """Paid winners by record ID. Controls and pre-existing history have no slot."""
+        return winning_trials(self.plan, self.ledger, self.selection.result)
+
+    @property
     def external(self):
         """Return the prior evidence independently from the current attempt ledger."""
         paid = {a.id for a in self.ledger.attempts}
@@ -98,6 +103,9 @@ class Report(_Document):
             )
         if self.search_view is not None:
             lines.append(self.search_view.render())
+            winners = self.winning_trials
+            if winners:
+                lines.append(format_winners(winners))
         for task, reason in sorted(self.plan.manifest.excluded.items()):
             lines.append(f"Excluded {task} | {reason}")
         for summary in self.plan.summaries:

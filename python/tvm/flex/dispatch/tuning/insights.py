@@ -216,3 +216,56 @@ def explain(plan, ledger, result):
         _effort(result, [last]) if last else None,
         last.id if last else None,
     )
+
+
+@dataclass(frozen=True)
+class WinningTrial(_Node):
+    """Trace a chosen physical record back to its paid slot and proposal source."""
+
+    task: str
+    slot: int
+    rule: str
+    phase: str
+    batch: Optional[int]
+
+    @property
+    def label(self):
+        return f"#{self.slot} {self.rule if self.phase == 'finite' else self.phase}"
+
+
+def winning_trials(plan, ledger, result):
+    if not plan.search:
+        return None
+    selected = {v.record for v in result.assignments.values() if v.record}
+    proposals = {p.id: p for p in plan.candidates}
+    origins = {}
+    for number, wave in enumerate(plan.search.rounds, 1):
+        for batch in wave:
+            for draw in batch.draws:
+                if not draw.rejection:
+                    # Later populations may draw the same trace again. Only the
+                    # first candidate for each program can consume a slot.
+                    origins.setdefault(
+                        (batch.task, draw.trace), (number, "xgb" if batch.learned else "warmup")
+                    )
+    winners = {}
+    for slot, attempt in enumerate(ledger.attempts, 1):
+        if attempt.id not in selected:
+            continue
+        p = proposals[attempt.candidate]
+        batch, phase = None, "finite"
+        if p.rule == "llvm":
+            if (p.task, p.trace) not in origins:
+                raise ValueError("missing LLVM proposal source")
+            batch, phase = origins[p.task, p.trace]
+        winners[attempt.id] = WinningTrial(p.task, slot, p.rule, phase, batch)
+    return winners
+
+
+def format_winners(winners):
+    lines = ["Winning trials | paid slot task rule phase batch record"]
+    for key, trial in sorted(winners.items(), key=lambda entry: entry[1].slot):
+        lines.append(
+            f"  #{trial.slot} {trial.task} {trial.rule} {trial.phase} {trial.batch or '-'} {key}"
+        )
+    return "\n".join(lines)

@@ -312,6 +312,14 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
 
     view = live.Snapshot.from_json((resumed / "flex-live.json").read_text())
     assert view.search_view == b.search_view
+    assert view.winning_trials == b.winning_trials
+    first = view.winning_trials[b.selection.assignments["call0"].record]
+    second = view.winning_trials[b.selection.assignments["call3"].record]
+    assert first.phase == "warmup" and first.rule == "llvm" and first.batch == 1
+    assert second.phase == "finite" and second.rule == "serial" and second.batch is None
+    assert b.ledger.attempts[first.slot - 1].id == b.selection.assignments["call0"].record
+    assert len(b.winning_trials) == 2  # Exclude untuned controls and the repeated output.
+    assert "Winning trials" in b.render() and "Winning trials" in view.render()
     assert view.render() + "\n" == (resumed / "flex-live.txt").read_text()
     branches = view.search_view.branches
     assert sum(row.submitted for row in branches) == 42
@@ -338,6 +346,9 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
         sink = StringIO()
         Console(width=width, file=sink).print(view.table())
         assert "Gen/Adm/Paid" in sink.getvalue() and "warmup" in sink.getvalue()
+        if width >= 100:
+            assert f"#{first.slot} warmup" in sink.getvalue()
+            assert f"#{second.slot} serial" in sink.getvalue()
     assert "Break-even" in b.render() and "Break-even" in view.render()
     assert b.selection.assignments["call0"].variant == "call0.scalar"
     assert b.selection.assignments["call3"].variant == "call3.i8_multi4"

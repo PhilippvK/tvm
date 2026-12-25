@@ -188,6 +188,12 @@ class Table:
                         desc,
                     ]
 
+                def status_for(step, status):
+                    chosen = (snap.winning_trials or {}).get(step.record)
+                    if row.status == "selected" and chosen:
+                        return f"{status} {chosen.label}"
+                    return status
+
                 extras = ["", "", ""]
                 if len(row.steps) == 1:
                     extras = details(row.steps[0])
@@ -196,7 +202,7 @@ class Table:
                     "  " + v.id,
                     _us(row.cost_us),
                     row.steps[0].trials if len(row.steps) == 1 else "",
-                    row.status,
+                    status_for(row.steps[0], row.status) if len(row.steps) == 1 else row.status,
                     v.priority,
                 ] + extras
                 _line(table, cells[: len(headers)], style)
@@ -206,7 +212,7 @@ class Table:
                             "    " + step.task,
                             _us(step.cost_us),
                             step.trials,
-                            f"x{step.count}",
+                            status_for(step, f"x{step.count}"),
                             "",
                         ] + details(step)
                         _line(table, cells[: len(headers)])
@@ -248,7 +254,7 @@ class Display:
             snapshot.save(self.directory)
         if self._live is None:
             if previous is None or _headline(snapshot) != _headline(previous):
-                self.console.print(Text(_headline(snapshot)))
+                self.console.print(Text(_headline(snapshot)), soft_wrap=True)
             return
         focus = None
         size = (
