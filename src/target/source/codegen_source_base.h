@@ -96,8 +96,9 @@ class CodeGenSourceBase {
    *  If necessary, generate new assignment
    * \param src The source expression
    * \param t The type of the expression.
+   * \param can_reuse Whether a binding of this expression can be reused.
    */
-  std::string SSAGetID(std::string src, DataType t);
+  std::string SSAGetID(std::string src, DataType t, bool can_reuse);
   /*!
    * \brief mark the beginning of a new scope
    * \return The scope id.

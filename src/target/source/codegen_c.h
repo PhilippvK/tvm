@@ -235,6 +235,8 @@ class CodeGenC : public ExprFunctor<void(const PrimExpr&, std::ostream&)>,
   }
 
  protected:
+  // Bind an operand once, reusing an existing binding only for pure expressions.
+  std::string PrintExprToSSA(const PrimExpr& expr);
   // Print reference to struct location
   std::string GetStructRef(DataType t, const PrimExpr& buffer, const PrimExpr& index, int kind);
   // Print reference to a buffer as type t in index.

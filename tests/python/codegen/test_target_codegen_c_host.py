@@ -52,6 +52,44 @@ def test_add():
     check_c()
 
 
+def test_min_max_after_buffer_store():
+    # An unrolled reduction can reuse an accumulator across output elements.
+    @T.prim_func
+    def clip(A: T.Buffer((4,), "int32"), B: T.Buffer((4,), "int32")):
+        T.func_attr({"global_symbol": "clip", "tir.noalias": True})
+        acc = T.allocate([1], "int32", "global")
+        tmp = T.decl_buffer((1,), "int32", data=acc)
+        for i in range(2):
+            tmp[0] = A[2 * i]
+            B[2 * i] = T.max(T.min(tmp[0], 127), -128)
+            tmp[0] = A[2 * i + 1]
+            B[2 * i + 1] = T.max(T.min(tmp[0], 127), -128)
+
+    module = tvm.build(clip, target="c", name="clip")
+    temp = utils.tempdir()
+    path = temp.relpath("clip.so")
+    module.export_library(path, cc="cc")
+    lib = tvm.runtime.load_module(path)
+    a = tvm.nd.array(np.array([200, -300, -7, 42], dtype="int32"))
+    b = tvm.nd.empty((4,), "int32")
+    lib["clip"](a, b)
+    np.testing.assert_array_equal(b.numpy(), [127, -128, -7, 42])
+
+
+def test_reuse_pure_min_max_operand_across_store():
+    @T.prim_func
+    def pure(B: T.Buffer((4,), "int32"), x: T.int32):
+        T.func_attr({"tir.noalias": True})
+        for i in range(2):
+            B[2 * i] = T.min(x + 1, 127)
+            B[2 * i + 1] = T.max(x + 1, -128)
+
+    # Exercise the C generator's cache independently of TIR-level CSE.
+    with tvm.transform.PassContext(config={"tir.disable_cse_tir": True}):
+        source = tvm.build(pure, target="c").get_source()
+    assert source.count("x + 1") == 1
+
+
 def test_add_pipeline():
     nn = 1024
     n = tvm.runtime.convert(nn)

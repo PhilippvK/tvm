@@ -25,6 +25,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/runtime/registry.h>
+#include <tvm/tir/analysis.h>
 #include <tvm/tir/index_map.h>
 #include <tvm/tir/stmt_functor.h>
 
@@ -473,8 +474,8 @@ void CodeGenCUDA::PrintVecBinaryOp(const std::string& op, DataType t, PrimExpr l
   int ssa_scope = BeginScope();
   {
     // Unpack into individual ops.
-    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.dtype());
-    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.dtype());
+    std::string vlhs = PrintExprToSSA(lhs);
+    std::string vrhs = PrintExprToSSA(rhs);
 
     for (int i = 0, lanes = t.lanes(); i < lanes; ++i) {
       std::ostringstream value_temp;
@@ -693,7 +694,7 @@ void CodeGenCUDA::VisitExpr_(const CastNode* op, std::ostream& os) {
   this->PrintType(target_ty, stream);
   stream << ' ' << sret << ";\n";
   {
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
+    std::string src = PrintExprToSSA(op->value);
     for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
       std::ostringstream val;
       val << "(";
@@ -739,7 +740,7 @@ void CodeGenCUDA::PrintCallExtern(Type ret_type, String global_symbol, const Arr
       std::vector<std::string> sargs;
       size_t arg_begin = static_cast<size_t>(skip_first_arg);
       for (size_t i = arg_begin; i < args.size(); ++i) {
-        std::string val = SSAGetID(PrintExpr(args[i]), args[i].dtype());
+        std::string val = PrintExprToSSA(args[i]);
         sargs.push_back(std::move(val));
       }
 
@@ -1343,9 +1344,10 @@ void CodeGenCUDA::VisitExpr_(const SelectNode* op, std::ostream& os) {
   this->PrintType(op->dtype, stream);
   stream << ' ' << r_var << ";\n";
   {
-    std::string c_var = SSAGetID(PrintExpr(op->condition), op->dtype);
-    std::string t_var = SSAGetID(PrintExpr(op->true_value), op->dtype);
-    std::string f_var = SSAGetID(PrintExpr(op->false_value), op->dtype);
+    std::string c_var = SSAGetID(PrintExpr(op->condition), op->dtype,
+                                 tir::SideEffect(op->condition) == tir::CallEffectKind::kPure);
+    std::string t_var = PrintExprToSSA(op->true_value);
+    std::string f_var = PrintExprToSSA(op->false_value);
 
     // The condition is stored as an ushort vector.
     int lanes = op->dtype.lanes();

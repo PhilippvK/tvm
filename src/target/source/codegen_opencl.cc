@@ -458,7 +458,7 @@ void CodeGenOpenCL::VisitExpr_(const CallNode* op, std::ostream& os) {
     this->PrintExpr(op->args[2], ss);
     ss << ")))";
 
-    std::string rhs = SSAGetID(ss.str(), op->dtype.with_lanes(4));
+    std::string rhs = SSAGetID(ss.str(), op->dtype.with_lanes(4), /*can_reuse=*/false);
     if (op->args.back().as<RampNode>()) {
       os << rhs;
     } else {

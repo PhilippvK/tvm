@@ -24,6 +24,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/name_supply.h>
+#include <tvm/tir/analysis.h>
 
 #include <cctype>
 #include <iomanip>
@@ -186,10 +187,15 @@ void CodeGenC::PrintExpr(const PrimExpr& n, std::ostream& os) {  // NOLINT(*)
   if (print_ssa_form_) {
     std::ostringstream temp;
     VisitExpr(n, temp);
-    os << SSAGetID(temp.str(), n.dtype());
+    os << SSAGetID(temp.str(), n.dtype(), SideEffect(n) == CallEffectKind::kPure);
   } else {
     VisitExpr(n, os);
   }
+}
+
+std::string CodeGenC::PrintExprToSSA(const PrimExpr& expr) {
+  // Identical loads may read different values after a store to an aliased buffer.
+  return SSAGetID(PrintExpr(expr), expr.dtype(), SideEffect(expr) == CallEffectKind::kPure);
 }
 
 static bool CheckOutermostBracketMatch(const std::string& s);
@@ -678,7 +684,7 @@ void CodeGenC::VisitExpr_(const CallNode* op, std::ostream& os) {  // NOLINT(*)
                source_dtype.lanes() * source_dtype.bits())
           << "reinterpret expects source and target to have the same number of bits";
       int ssa_scope = BeginScope();
-      std::string rhs = SSAGetID(PrintExpr(op->args[0]), source_dtype);
+      std::string rhs = PrintExprToSSA(op->args[0]);
       os << "(*(";
       this->PrintType(target_dtype, os);
       os << " *)(&(" << rhs << ")))";
@@ -794,7 +800,7 @@ void CodeGenC::VisitExpr_(const BufferLoadNode* op, std::ostream& os) {  // NOLI
       HandleVolatileLoads(ref, op, os);
     } else {
       std::ostringstream svalue_expr;
-      std::string sindex = SSAGetID(PrintExpr(index), index.dtype());
+      std::string sindex = PrintExprToSSA(index);
       std::string vid = GetVarID(buffer_var.get());
       DataType elem_type = op->dtype.element_of();
       for (int i = 0; i < lanes; ++i) {
@@ -848,8 +854,8 @@ void CodeGenC::VisitStmt_(const BufferStoreNode* op) {
       int vec_scope = BeginScope();
 
       // store elements separately
-      std::string index = SSAGetID(PrintExpr(index_expr), index_expr.dtype());
-      std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+      std::string index = PrintExprToSSA(index_expr);
+      std::string value = PrintExprToSSA(op->value);
       std::string vid = GetVarID(buffer_var.get());
       for (int i = 0; i < value_dtype.lanes(); ++i) {
         this->PrintIndent();

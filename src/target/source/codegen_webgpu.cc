@@ -273,7 +273,7 @@ void CodeGenWebGPU::BindThreadIndex(const IterVar& iv) {
     // We allow runtime to spread the load out to blockIdx.z so it can be a large number.
     os << "(blockIdx.z * gridDim.x + blockIdx.x)";
     std::string tidx = os.str();
-    std::string aggregated_bidx = SSAGetID(os.str(), iv->var.dtype());
+    std::string aggregated_bidx = SSAGetID(os.str(), iv->var.dtype(), /*can_reuse=*/true);
     var_idmap_[iv->var.get()] = aggregated_bidx;
   } else {
     os << "(" << iv->thread_tag << ")";
@@ -527,7 +527,7 @@ void CodeGenWebGPU::VisitExpr_(const BufferLoadNode* op, std::ostream& os) {  //
     arith::PVar<PrimExpr> base;
     if (arith::ramp(base, 1, op->dtype.lanes()).Match(index)) {
       // vec3<f32>(buf[base + 0], buf[base + 1], buf[base + 2]);
-      std::string base_vid = SSAGetID(PrintExpr(base.Eval()), base.Eval().dtype());
+      std::string base_vid = PrintExprToSSA(base.Eval());
       PrintType(element_dtype.with_lanes(value_dtype.lanes()), os);
       os << "(";
       for (int i = 0; i < lanes; ++i) {
@@ -537,7 +537,7 @@ void CodeGenWebGPU::VisitExpr_(const BufferLoadNode* op, std::ostream& os) {  //
       os << ")";
     } else {
       // vec3<f32>(buf[index[0]], buf[index[1]], buf[index[2]]);
-      std::string index_vid = SSAGetID(PrintExpr(index), index.dtype());
+      std::string index_vid = PrintExprToSSA(index);
       PrintType(element_dtype.with_lanes(value_dtype.lanes()), os);
       os << "(";
       for (int i = 0; i < lanes; ++i) {
@@ -607,7 +607,7 @@ void CodeGenWebGPU::VisitStmt_(const BufferStoreNode* op) {
     if (arith::ramp(base, 1, value_dtype.lanes()).Match(index)) {
       // buf[base + 0] = value[0]
       // buf[base + 1] = value[1]
-      std::string base_vid = SSAGetID(PrintExpr(base.Eval()), base.Eval().dtype());
+      std::string base_vid = PrintExprToSSA(base.Eval());
       for (int i = 0; i < value_dtype.lanes(); ++i) {
         this->PrintIndent();
         stream << buffer_vid << "[" << base_vid << " + " << i << "] = " << value_vid << "[" << i
@@ -616,7 +616,7 @@ void CodeGenWebGPU::VisitStmt_(const BufferStoreNode* op) {
     } else {
       // buf[index[0]] = value[0]
       // buf[index[1]] = value[1]
-      std::string index_vid = SSAGetID(PrintExpr(index), index.dtype());
+      std::string index_vid = PrintExprToSSA(index);
       for (int i = 0; i < value_dtype.lanes(); ++i) {
         this->PrintIndent();
         stream << buffer_vid << "[" << index_vid << "[" << i << "]] = " << value_vid << "[" << i
