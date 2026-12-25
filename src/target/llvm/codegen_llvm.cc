@@ -1962,10 +1962,39 @@ llvm::Value* CodeGenLLVM::VisitExpr_(const CallNode* op) {
 }
 
 llvm::Value* CodeGenLLVM::VisitExpr_(const RampNode* op) {
-  llvm::Value* vec = llvm::UndefValue::get(DTypeToLLVMType(op->dtype));
-  // TODO(ekalda): P4 in https://github.com/apache/tvm/issues/16455
-  ICHECK(!op->dtype.is_scalable_vector());
-  int lanes = op->dtype.lanes();
+  const DataType dtype = op->dtype;
+  if (dtype.is_scalable_vector()) {
+#if TVM_LLVM_VERSION >= 130
+    ICHECK(dtype.is_int() || dtype.is_uint())
+        << "Scalable ramps require an integer dtype, but got " << dtype;
+    ICHECK_GE(dtype.bits(), 8) << "Scalable ramps require at least 8-bit elements, but got "
+                               << dtype;
+
+    // The lane count is only known at run time. Form base + lane_id * stride
+    // in the element type so signed and unsigned ramps keep their bit width.
+#if TVM_LLVM_VERSION >= 200
+    constexpr auto step_id = llvm::Intrinsic::stepvector;
+#else
+    constexpr auto step_id = llvm::Intrinsic::experimental_stepvector;
+#endif
+    llvm::Function* step_fn = GetIntrinsicDecl(step_id, DTypeToLLVMType(dtype), {});
+    ICHECK(step_fn);
+    llvm::Value* indices = builder_->CreateCall(step_fn);
+    llvm::ElementCount lanes = llvm::ElementCount::getScalable(dtype.vscale_factor());
+    auto splat = [&](const PrimExpr& expr) {
+      auto* scalar = CreateCast(expr.dtype(), dtype.with_lanes(1), MakeValue(expr));
+      return builder_->CreateVectorSplat(lanes, scalar);
+    };
+    llvm::Value* base = splat(op->base);
+    llvm::Value* stride = splat(op->stride);
+    return builder_->CreateAdd(base, builder_->CreateMul(indices, stride));
+#else
+    LOG(FATAL) << "Scalable ramps require LLVM 13 or newer";
+#endif
+  }
+
+  llvm::Value* vec = llvm::UndefValue::get(DTypeToLLVMType(dtype));
+  int lanes = dtype.lanes();
   for (int i = 0; i < lanes; ++i) {
     vec = builder_->CreateInsertElement(
         vec, MakeValue(op->base + op->stride * make_const(op->stride.dtype(), i)), ConstInt32(i));
