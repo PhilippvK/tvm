@@ -1,0 +1,230 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Rich views for one opt-in FLEX scheduler session."""
+
+from rich import box
+from rich.console import Console
+from rich.live import Live
+from rich.table import Table as RichTable
+from rich.text import Text
+
+from ..summary import _charge, _total, _us
+from .live import capture
+
+
+def _grid(labels):
+    table = RichTable(box=box.SIMPLE_HEAD, padding=(0, 1), expand=True, collapse_padding=True)
+    for i, label in enumerate(labels):
+        table.add_column(label, ratio=3 if i == 0 else None, overflow="fold")
+    return table
+
+
+def _line(table, cells, style=""):
+    table.add_row(*(Text(str(c)) for c in cells), style=style)
+
+
+def _headline(snapshot):
+    result = snapshot.result
+    n = result.counts
+    choices = sum(r.winner is not None for r in result.regions)
+    label = f"FLEX | serial {_total(result.estimate)} | regions {choices}/{n.regions}"
+    if snapshot.progress:
+        p = snapshot.progress
+        label += f" | submitted {p.submitted}/{p.budget} | ok {p.completed} failed {p.failed}"
+    return label
+
+
+class Table:
+    """Adapt each refresh to the terminal. The saved projections remain complete."""
+
+    def __init__(self, snapshot, focus=None):
+        self.snapshot = snapshot
+        self.focus = focus
+
+    def __rich_console__(self, console, options):
+        snap = self.snapshot
+        result = snap.result
+        width = options.max_width
+        yield Text(_headline(snap), style="bold cyan")
+        controls = [f"{k} {_total(v)}" for k, v in sorted(result.controls.items())]
+        n = result.counts
+        yield Text(
+            " | ".join(controls + [f"variants {n.measured}/{n.eligible}", f"tasks {n.tasks}"])
+        )
+        if snap.progress:
+            p = snap.progress
+            yield Text(
+                f"Search effort (us)  compile {_us(p.compile_us)}   run {_us(p.run_us)}"
+                f"   wall {_us(p.wall_us)}   retries {p.retried}"
+            )
+        else:
+            yield Text(f"Compile {_us(result.compile_us)} us | tuning {_us(result.tuning_us)} us")
+        for charge in result.study.shared:
+            yield Text("Shared " + _charge(charge))
+
+        # In a short live terminal keep changing tasks in view. Final output is unfiltered.
+        focus = self.focus
+        if snap.scheduler:
+            headers = ["MS task", "Wt", "Trials", "B/R err", "Raw us", "Gop/s"]
+            if width >= 100:
+                headers += ["Sources", "State"]
+            native = _grid(headers)
+            for s in snap.scheduler:
+                if focus is not None and focus != s.id:
+                    continue
+                cells = [
+                    f"{s.id} {s.name}",
+                    f"{s.weight:g}",
+                    s.trials,
+                    f"{s.build_errors}/{s.run_errors}",
+                    _us(s.best_us),
+                    _us(s.gops),
+                ]
+                if width >= 100:
+                    cells += [",".join(s.calls), "done" if s.done else "open"]
+                _line(native, cells)
+            yield native
+        headers = ["Region / option", "us", "Trials", "Status"]
+        if width >= 82:
+            headers += ["Priority", "MS id"]
+        if width >= 116:
+            headers += ["Record", "Workers / layout"]
+        variants = {v.id: v for v in result.study.variants}
+        tasks = {t.id: t for t in result.study.tasks}
+        inverse = {v: k for k, v in snap.source.items()}
+        ids = {}
+        for row in snap.scheduler:
+            for task in row.tasks:
+                ids.setdefault(task, []).append(str(row.id))
+        table = _grid(headers)
+        for region, decision in zip(result.study.regions, result.regions):
+            sources = [inverse[c] for c in region.calls]
+            if focus is not None and not set(sources).intersection(snap.scheduler[focus].calls):
+                continue
+            label = f"{region.id} x{region.executions}"
+            if width >= 82:
+                label += "  " + ",".join(sources)
+            status = decision.winner or "incomplete"
+            _line(table, [label, _us(decision.cost_us), "", status], "bold")
+            for row in decision.candidates:
+                v = variants[row.id]
+                style = "green" if row.status == "selected" else ""
+
+                def details(step):
+                    task = tasks[step.task]
+                    layout = task.layout
+                    desc = str(task.execution.threads)
+                    if layout:
+                        desc += f" {layout.data}/{layout.kernel}"
+                    return [
+                        ",".join(ids.get(step.task, ())) or "-",
+                        (step.record or "-")[:14],
+                        desc,
+                    ]
+
+                extras = ["", "", ""]
+                if len(row.steps) == 1:
+                    extras = details(row.steps[0])
+                # A variant price includes all steps and charges once per invocation.
+                cells = [
+                    "  " + v.id,
+                    _us(row.cost_us),
+                    row.steps[0].trials if len(row.steps) == 1 else "",
+                    row.status,
+                    v.priority,
+                ] + extras
+                _line(table, cells[: len(headers)], style)
+                if len(row.steps) > 1:
+                    for step in row.steps:
+                        cells = [
+                            "    " + step.task,
+                            _us(step.cost_us),
+                            step.trials,
+                            f"x{step.count}",
+                            "",
+                        ] + details(step)
+                        _line(table, cells[: len(headers)])
+                for charge in v.charges:
+                    _line(table, ["    " + _charge(charge)])
+        yield table
+        if focus is not None:
+            yield Text("Active context only. Full report in flex-live.txt.", style="dim")
+
+
+class Display:
+    """Install on a dedicated TaskScheduler. Refresh after joins and terminations."""
+
+    def __init__(self, bindings, latest, *, console=None, directory=None):
+        self.bindings = tuple(bindings)
+        self.latest = latest
+        self.console = console or Console()
+        self.directory = directory
+        self.snapshot = None
+        self._live = None
+
+    def attach(self, scheduler):
+        """Install the per-instance statistics hook before starting this scheduler."""
+        from tvm.meta_schedule import _ffi_api
+
+        _ffi_api.TaskSchedulerSetPrintTuningStatisticsFunc(scheduler, self._refresh)
+
+    def _refresh(self, scheduler):
+        from tvm.meta_schedule import _ffi_api
+
+        self.update(_ffi_api.TaskSchedulerTaskStats(scheduler))
+
+    def update(self, stats):
+        """Project one scheduler sample. A pipe gets progress lines and a final table."""
+        snapshot = capture(self.latest(), self.bindings, stats)
+        previous = self.snapshot
+        self.snapshot = snapshot
+        if self.directory is not None:
+            snapshot.save(self.directory)
+        if self._live is None:
+            if previous is None or _headline(snapshot) != _headline(previous):
+                self.console.print(Text(_headline(snapshot)))
+            return
+        focus = None
+        size = (
+            len(snapshot.scheduler)
+            + snapshot.result.counts.regions
+            + snapshot.result.counts.variants
+        )
+        if size + 12 > self.console.height and snapshot.scheduler:
+            focus = next(
+                (
+                    s.id
+                    for s in snapshot.scheduler
+                    if previous is None or s.trials != previous.scheduler[s.id].trials
+                ),
+                max(snapshot.scheduler, key=lambda s: s.trials).id,
+            )
+        self._live.update(Table(snapshot, focus), refresh=True)
+
+    def __enter__(self):
+        if self.console.is_terminal:
+            self._live = Live("", console=self.console, auto_refresh=False, transient=True)
+            self._live.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._live:
+            self._live.stop()
+            self._live = None
+        if self.snapshot and exc_type is None:
+            self.console.print(self.snapshot.table())
