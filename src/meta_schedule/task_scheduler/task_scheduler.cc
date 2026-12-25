@@ -214,12 +214,12 @@ void TaskSchedulerNode::Tune(Array<TuneContext> ctxs, Array<FloatImm> task_weigh
                                               database, cost_model);
     }
     // TODO: PY LOG
-    LOG(INFO) << "ctx->design_spaces_mask.size()=" << ctx->design_spaces_mask.size();
+    VLOG(1) << "ctx->design_spaces_mask.size()=" << ctx->design_spaces_mask.size();
     if (ctx->design_spaces_mask.size() > 0) {
         ICHECK_EQ(design_spaces_mask.size(), 0);
         ctx->search_strategy.value()->MaskDesignSpaces(ctx->design_spaces_mask);
     }
-    LOG(INFO) << "design_spaces_mask.size()=" << design_spaces_mask.size();
+    VLOG(1) << "design_spaces_mask.size()=" << design_spaces_mask.size();
     if (design_spaces_mask.size() > 0) {
         ICHECK_EQ(ctx->design_spaces_mask.size(), 0);
         ctx->search_strategy.value()->MaskDesignSpaces(design_spaces_mask);

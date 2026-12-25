@@ -695,7 +695,7 @@ std::vector<std::pair<Schedule, int>> EvolutionarySearchNode::State::SampleInitP
       num_enabled++;
     }
   }
-  LOG(INFO) << "num_enabled=" << num_enabled;
+  VLOG(1) << "num_enabled=" << num_enabled;
   CHECK(num_enabled > 0) << "ValueError: all design_spaces are masked";
   int fail_count = 0;
   bool auto_num = false;
@@ -816,7 +816,7 @@ std::vector<std::pair<Schedule, int>> EvolutionarySearchNode::State::SampleInitP
       }
     }
     fail_count += !found_new;
-    LOG(INFO) << "added/skipped=" << added << "/" << skipped;
+    VLOG(1) << "added/skipped=" << added << "/" << skipped;
     // LOG(INFO) << "fail_count=" << fail_count;
     // LOG(INFO) << "static_cast<int>(out_schs.size())=" << static_cast<int>(out_schs.size());
     // TVM_PY_LOG(INFO, self->ctx_->logger) << "Sample-Init-Population summary:\n"
@@ -1052,7 +1052,7 @@ std::vector<std::pair<Schedule, int>> EvolutionarySearchNode::State::PickWithEps
 Optional<Array<MeasureCandidate>> EvolutionarySearchNode::State::GenerateMeasureCandidates() {
   // LOG(INFO) << "State::GenerateMeasureCandidates";
   if (st >= max_trials) {
-    LOG(INFO) << "st >= max_trials";
+    VLOG(1) << "st >= max_trials";
     return NullOpt;
   }
   int sample_num = num_trials_per_iter;
