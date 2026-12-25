@@ -232,3 +232,108 @@ def test_unapproved_trace_and_foreign_annotation_are_rejected():
     assert trace_issue([["Annotate", ["b", "code"], ["pragma_import_llvm"], []]])
     assert trace_issue([["TransformLayout", [], [], []]])
     assert trace_issue([["Tensorize", [], [], []]])
+
+
+def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
+    """Fixed timing oracle. Build the actual selected branches and check all three outputs."""
+    from tvm.contrib import graph_executor
+    from tvm.flex.dispatch.tuning import host, local
+
+    # Shorten this test only. The real host example uses the unmodified stock strategy.
+    strategy = ms.search_strategy.EvolutionarySearch
+    monkeypatch.setattr(
+        ms.search_strategy,
+        "EvolutionarySearch",
+        lambda: strategy(population_size=48, init_min_unmeasured=16, genetic_num_iters=1),
+    )
+
+    class Clock:
+        def __init__(self, ex, directory, options):
+            self.owners = {link.task: link.variant for link in ex.links}
+            self.options = options
+
+        def build(self, task, mod):
+            if self.owners[task] == "call3.i8_dot4":
+                raise ValueError("deliberate failed implementation")
+            self.tiled = any(x in mod.script() for x in ("T.parallel", "T.vectorized", "SSRSRS"))
+            return "timing-fixture"
+
+        def measure(self, task, path):
+            name = self.owners[task]
+            cost = {"call3.i8_multi4": 2, "call1.default": 4, "call2.default": 8}.get(name, 20)
+            if name == "call0.scalar" and self.tiled:
+                cost = 1
+            return [cost * 1e-6] * self.options.repeat
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(host, "Worker", Clock)
+    # Freeze diagnostic effort as well as operator latency, including fixed controls.
+    monkeypatch.setattr(host, "elapsed", lambda _: 0.0)
+    full, part, resumed = (tmp_path / d for d in ("full", "part", "resumed"))
+    planner = mixed(budget=42)
+    a = local.tune(planner, full)
+    assert a.progress.submitted == 42 and a.progress.failed == 1
+    assert a.progress.remaining == 0
+    assert len(a.plan.search.rounds) == 2
+    assert all(0 < batch.trained <= 16 for batch in a.plan.search.rounds[1])
+    copy = local.tune(planner, part, stop_after=7)
+    assert copy.progress.submitted == 7
+    b = local.tune(planner, resumed, previous=copy, history=part)
+    assert a.plan == b.plan
+    assert [(t.id, t.status, t.observation) for t in a.ledger.attempts] == [
+        (t.id, t.status, t.observation) for t in b.ledger.attempts
+    ]
+    assert a == b
+    assert b.selection.result.estimate.total_us == pytest.approx(15)
+    assert b.selection.assignments["call0"].variant == "call0.scalar"
+    assert b.selection.assignments["call3"].variant == "call3.i8_multi4"
+    picked = b.selection.assignments["call0"].record
+    by_id = {p.id: p for p in b.plan.candidates}
+    assert by_id[next(t.candidate for t in b.ledger.attempts if t.id == picked)].rule == "llvm"
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("compilation must not ask a cost model")
+
+    monkeypatch.setattr(ms.cost_model, "XGBModel", forbid)
+    base = extract(chain(), target=PACKED)
+    factory = tuning.replay(base, tuning.Report.from_json(b.to_json()), database=resumed)
+    runtime = graph_executor.GraphModule(factory["default"](tvm.cpu()))
+    data = np.random.default_rng(42).integers(-128, 128, (32, 32), dtype=np.int8)
+    runtime.run(x=data)
+    weights = np.arange(1024, dtype="int8").reshape(32, 32)
+    y = data.astype("int32") @ weights.astype("int32").T
+    z = y.astype("int8").T.astype("int32") @ (weights + 1).astype("int32").T
+    for i, expected in enumerate((y, z, y)):
+        np.testing.assert_array_equal(runtime.get_output(i).numpy(), expected)
+
+
+@pytest.mark.parametrize("budget, stop", [(0, None), (6, 0)])
+def test_no_paid_slots_still_reports_controls(tmp_path, monkeypatch, budget, stop):
+    from tvm.flex.dispatch.tuning import host, local, live
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("an empty run started a new population")
+
+    class Controls:
+        def __init__(self, ex, directory, options):
+            pass
+
+        def build(self, task, mod):
+            return "timing-fixture"
+
+        def measure(self, task, path):
+            return [10e-6]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(host, "Worker", Controls)
+    monkeypatch.setattr(ms.cost_model, "XGBModel", forbidden)
+    path = tmp_path / "empty"
+    report = local.tune(mixed(budget=budget), path, stop_after=stop)
+    assert not report.plan.search.rounds
+    assert report.progress.remaining == budget
+    assert report.selection.result.estimate.total_us == pytest.approx(40)
+    assert live.Snapshot.from_json((path / "flex-live.json").read_text()) == live.capture(report)

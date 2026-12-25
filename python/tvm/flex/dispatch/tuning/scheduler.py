@@ -45,7 +45,11 @@ class _Serial(ms.task_scheduler.PyTaskScheduler):
 class _Queue(ms.search_strategy.PySearchStrategy):
     """The planner has already made the random decisions and run postprocessors."""
 
+    def __init__(self, source=None):
+        self.source = source
+
     def _initialize_with_tune_context(self, context):
+        self.mod = context.mod
         self.args = ms.arg_info.ArgInfo.from_prim_func(context.mod["main"])
 
     def pre_tuning(self, max_trials, num_trials_per_iter, design_spaces, database, cost_model):
@@ -55,6 +59,9 @@ class _Queue(ms.search_strategy.PySearchStrategy):
         raise ValueError("the planner already fixed the candidate queue")
 
     def generate_measure_candidates(self):
+        if self.source is not None:
+            sch = _replay(self.mod, self.source())
+            return [ms.search_strategy.MeasureCandidate(sch, self.args, 0)]
         item = next(self.queue, None)
         if item is None:
             return None
@@ -69,24 +76,25 @@ class _Queue(ms.search_strategy.PySearchStrategy):
         self.queue = None
 
     def clone(self):
-        return _Queue()
+        return _Queue(self.source)
+
+
+def _replay(mod, candidate):
+    sch = tvm.tir.Schedule(mod)
+    candidate.trace.apply_to_schedule(sch, remove_postproc=False)
+    if not tvm.ir.structural_equal(sch.mod, candidate.mod):
+        raise ValueError("replayed FLEX proposal differs from its admitted schedule")
+    return sch
 
 
 def _space(candidates):
     def generate(base):
-        schedules = []
-        for candidate in candidates:
-            sch = tvm.tir.Schedule(base.mod)
-            candidate.trace.apply_to_schedule(sch, remove_postproc=False)
-            if not tvm.ir.structural_equal(sch.mod, candidate.mod):
-                raise ValueError("replayed FLEX proposal differs from its admitted schedule")
-            schedules.append(sch)
-        return schedules
+        return [_replay(base.mod, c) for c in candidates] if candidates else [base]
 
     return ms.space_generator.ScheduleFn(generate, sch_rules=[], postprocs=[], mutator_probs={})
 
 
-def _contexts(planner, proposals):
+def _contexts(planner, proposals, source=None):
     groups = defaultdict(list)
     for proposal in proposals:
         groups[proposal.context].append(planner.candidates[proposal.id])
@@ -111,22 +119,55 @@ def _contexts(planner, proposals):
                 task_name=binding.name,
                 rand_state=planner.plan.manifest.seed,
                 num_threads=1,
-                space_generator=_space(candidates),
-                search_strategy=_Queue(),
+                space_generator=_space(candidates if source is None else ()),
+                search_strategy=_Queue(source),
             )
         )
     return contexts, weights, bindings, [ids[p.context] for p in proposals]
 
 
 def tune(
-    planner, proposals, *, work_dir, database, builder, runner, callback, latest, console=None
+    planner,
+    proposals,
+    *,
+    work_dir,
+    database,
+    builder,
+    runner,
+    callback,
+    latest,
+    console=None,
+    adaptive=None,
+    limit=None,
 ):
     """Drive the exact pending prefix, sharing a ledger across all native contexts."""
     from .display import Display
 
-    tasks, weights, bindings, order = _contexts(planner, proposals)
+    # The outer scheduler owns the single paid budget and all worker calls.
+    # An adaptive producer may ask again only after _Serial joins the last task.
+    current = None
+    issued = 0
+
+    def stream():
+        nonlocal current, issued
+        ids = {binding.name: index for index, binding in enumerate(bindings)}
+        for proposal, candidate in adaptive:
+            current = candidate
+            issued += 1
+            yield ids[proposal.context]
+
+    if adaptive is not None and not limit:
+        # A controls-only run has no native session or scheduler statistics.
+        proposals = ()
+    tasks, weights, bindings, order = _contexts(
+        planner, proposals, None if adaptive is None else lambda: current
+    )
+    if adaptive is not None:
+        order = stream()
+    else:
+        limit = issued = len(proposals)
     with Display(bindings, latest, directory=work_dir, console=console) as display:
-        if not tasks:
+        if not tasks or not limit:
             display.update([])
             return
         scheduler = _Serial(order)
@@ -142,7 +183,7 @@ def tune(
             tasks=tasks,
             task_weights=weights,
             work_dir=str(work_dir),
-            max_trials_global=len(proposals),
+            max_trials_global=limit,
             num_trials_per_iter=1,
             builder=builder,
             runner=runner,
@@ -151,7 +192,5 @@ def tune(
             measure_callbacks=[callback],
             task_scheduler=scheduler,
         )
-        if display.snapshot is None or sum(s.trials for s in display.snapshot.scheduler) != len(
-            proposals
-        ):
+        if display.snapshot is None or sum(s.trials for s in display.snapshot.scheduler) != issued:
             raise RuntimeError("native scheduler and submitted trial counts disagree")

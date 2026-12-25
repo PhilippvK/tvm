@@ -56,7 +56,7 @@ def protocol(ex, options):
     _host(ex.target)
     if ex.deployment or any(t.execution.threads != 1 for t in ex.study.tasks):
         raise ValueError("FLEX live local runner requires serial host tasks")
-    return dict(
+    contract = dict(
         boundary="scheduled-call-v1",
         mode="local",
         workers=1,
@@ -67,6 +67,16 @@ def protocol(ex, options):
         rtol=1e-5,
         atol=1e-6,
     )
+    if ex.generation and ex.generation.config.evolutionary:
+        from importlib.metadata import version
+
+        contract["search"] = dict(
+            algorithm="llvm-xgb-v1",
+            xgboost=version("xgboost"),
+            numpy=np.__version__,
+            sampler="mass-descending-v1",
+        )
+    return contract
 
 
 def _arguments(ex, task):
@@ -112,7 +122,9 @@ def _reference(mod, target, config, path, values):
     return arrays[-1].numpy()
 
 
-def _measure(path, case, options):
+def _measure(path, case, options, require_serial=False):
+    if require_serial and tvm.runtime.num_threads() != 1:
+        raise ValueError("set TVM_NUM_THREADS=1 before measuring the LLVM host contract")
     lib = tvm.runtime.load_module(path)
     func = lib["main"]
 
@@ -188,7 +200,8 @@ class Worker:
         return path
 
     def measure(self, task, path):
-        return self._call(_measure, path, self.cases[task], self.options)
+        require_serial = bool(self.ex.generation and self.ex.generation.config.evolutionary)
+        return self._call(_measure, path, self.cases[task], self.options, require_serial)
 
     def close(self):
         self.worker.kill()

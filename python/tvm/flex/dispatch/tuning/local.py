@@ -17,6 +17,8 @@
 
 """Fresh, resumable serial FLEX measurements on the host."""
 
+from contextlib import ExitStack
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,8 +29,10 @@ from tvm import meta_schedule as ms
 
 from .. import compiler as fc
 from ..compiler.history import _read
+from ..selection import select
 from ..validation.journal import atomic
 from . import host, scheduler
+from .report import describe
 
 
 def _control(ex, task, worker, db):
@@ -92,13 +96,65 @@ class _Session:
                 self.external.append(_control(ex, task, self.worker, self.database))
         self.save()
 
+    def _checked_prefix(self):
+        """Reuse only admitted immutable rows verified during this serial session.
+
+        Each successful join has already replayed the new native record and
+        checked its task, trace, scheduled TIR and result. Re-running every
+        previous trace twice per submission would make long restarts quadratic
+        in TVM compilation work. Re-audit the full on-disk database at closure.
+        """
+        selection = self.latest.selection
+        last = self.ledger.attempts[-1] if self.ledger.attempts else None
+        if last and last.observation and last.id not in selection.scheduled:
+            observations = tuple(
+                sorted(selection.observations + (last.observation,), key=lambda o: o.id)
+            )
+            ex = self.planner.extraction
+            result = select(
+                ex.assessment,
+                ex.study,
+                [replace(o.trial, replayed=True) for o in observations],
+                baseline=self.planner.plan.baseline,
+            )
+            scheduled = dict(selection.scheduled)
+            scheduled[last.id] = self.planner._index[last.candidate].digest
+            selection = replace(
+                selection, observations=observations, scheduled=scheduled, result=result
+            )
+        return describe(
+            self.planner.plan, self.ledger, selection, self.planner.pending(self.ledger)
+        )
+
     def save(self):
-        self.latest = self.report()
+        if self.planner.plan.search is not None and self.latest is not None:
+            self.latest = self._checked_prefix()
+        else:
+            self.latest = self.report()
         atomic(self.directory / "flex-summary.txt", (self.latest.render() + "\n").encode())
         atomic(self.directory / "flex-report.json", (self.latest.to_json() + "\n").encode())
 
-    def run(self, stop_after, console):
-        pending = self.planner.pending(self.ledger)[:stop_after]
+    def admitted(self, engine):
+        while len(self.ledger.attempts) < self.planner.plan.budget:
+            plan = self.planner.plan
+            index = len(self.ledger.attempts)
+            if not plan.search.rounds or index == len(plan.candidates):
+                if engine.exhausted:
+                    return
+                self.planner, self.ledger = engine.advance(self.planner, self.ledger)
+                self.save()
+                continue
+            proposal = plan.candidates[index]
+            yield proposal, self.planner.candidates[proposal.id]
+
+    def run(self, stop_after, console, engine=None):
+        if engine is None:
+            pending = self.planner.pending(self.ledger)[:stop_after]
+            limit = len(pending)
+        else:
+            pending = engine.base.plan.candidates
+            remaining = self.planner.plan.budget - len(self.ledger.attempts)
+            limit = remaining if stop_after is None else min(remaining, stop_after)
         scheduler.tune(
             self.planner,
             pending,
@@ -108,6 +164,8 @@ class _Session:
             runner=_Runner(self),
             callback=_Join(self),
             latest=lambda: self.latest,
+            adaptive=self.admitted(engine) if engine is not None else None,
+            limit=limit,
             console=console,
         )
         self.planner.resume(self.latest, database=self.directory)
@@ -183,16 +241,23 @@ class _Join(ms.measure_callback.PyMeasureCallback):
                 run.ledger, str(result.error_msg), run_us=run.run_us, wall_us=wall
             )
         else:
+            # Scope admission to this attempt. Earlier database records have
+            # already been independently checked at insertion or on restart.
+            db = ms.database.MemoryDatabase() if run.planner.plan.search else run.database
             observation = run.planner.observe(
                 run.ledger,
-                run.database,
+                db,
                 run_secs=tuple(map(float, result.run_secs)),
                 correct=True,
                 launch_ok=True,
             )
             run.ledger = run.planner.complete(
-                run.ledger, observation, database=run.database, run_us=run.run_us, wall_us=wall
+                run.ledger, observation, database=db, run_us=run.run_us, wall_us=wall
             )
+            if db is not run.database and run.ledger.attempts[-1].observation:
+                (record,) = db.get_all_tuning_records()
+                run.database.commit_workload(record.workload.mod)
+                run.database.commit_tuning_record(record)
         run.save()
 
 
@@ -222,17 +287,25 @@ def tune(
             raise ValueError("resume requires a measured FLEX live session")
         if json.loads((Path(history) / "flex-session.json").read_text()) != protocol:
             raise ValueError("live measurement protocol changed")
-    planner.resume(previous, database=history)
-    directory.mkdir(parents=True)
-    atomic(
-        directory / "flex-session.json",
-        (json.dumps(protocol, indent=2, sort_keys=True) + "\n").encode(),
-    )
-    with TemporaryDirectory() as work:
+    with ExitStack() as stack:
+        engine = None
+        if planner.plan.search is not None:
+            from .adaptive import Engine
+
+            engine = stack.enter_context(Engine(planner))
+            planner = engine.recover(previous, database=history)
+        else:
+            planner.resume(previous, database=history)
+        directory.mkdir(parents=True)
+        atomic(
+            directory / "flex-session.json",
+            (json.dumps(protocol, indent=2, sort_keys=True) + "\n").encode(),
+        )
+        work = stack.enter_context(TemporaryDirectory())
         worker = host.Worker(planner.extraction, work, options)
         try:
             session = _Session(planner, directory, worker, previous, history)
             session.controls()
-            return session.run(stop_after, console)
+            return session.run(stop_after, console, engine)
         finally:
             worker.close()

@@ -27,7 +27,16 @@ def replay(base, report, *, database=None, expected_manifest=None, mod_name="def
     """Build the complete selection after independent accounting and compiler checks."""
     plan = report.plan
     saved = plan.manifest
-    ex = space.prepare(base, saved.config, seed=saved.seed)
+    if plan.search:
+        from .adaptive import project
+        from .planner import create
+
+        initial = create(
+            base, budget=plan.budget, seed=saved.seed, config=saved.config, baseline=plan.baseline
+        )
+        ex = project(initial, report).extraction
+    else:
+        ex = space.prepare(base, saved.config, seed=saved.seed)
     if saved != ex.generation or plan.study_digest != _digest("budget.study", ex.study):
         raise ValueError("stale source, target or generator policy")
     allocation = Accounting(plan)
