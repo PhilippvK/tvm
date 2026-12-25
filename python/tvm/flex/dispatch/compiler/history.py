@@ -213,12 +213,16 @@ def _issues(ex, task, observation, record, group):
         yield "missing_decision"
     if len(decisions) != len(record.trace[1]) or decisions - samples:
         yield "invalid_decision"
-    # Only the exact private row-tile schedule can open a parallel region.
-    # _resolve verifies the entire replayed TIR against patch_schedule.
-    pooled = "im2col" in task.options and task.execution.threads > 1
+    # Only approved private patches and X60 panel schedules can open a parallel region.
+    panel = ex.tune_panels and task.schedule in ("panel", "identity")
+    if panel and trial.context != task.id:
+        yield "panel_context"
+    pooled = ("im2col" in task.options and task.execution.threads > 1) or (
+        panel and task.schedule == "panel"
+    )
     if "Bind" in trial.trace or ("Parallel" in trial.trace and not pooled):
         yield "nonserial_trace"
-    if bool(task.kernel) != ("Tensorize" in trial.trace):
+    if (bool(task.kernel) and not panel) != ("Tensorize" in trial.trace):
         yield "kernel_contract"
     if "TransformLayout" in trial.trace:
         # This stage owns the constant transformation. A second implicit layout
@@ -267,6 +271,12 @@ def _resolve(ex, observations, database, baseline):
                     expected, problem = expected_program(ex, group, task, record)
                     if problem:
                         problems.append(problem)
+                elif ex.tune_panels and task.schedule == "panel":
+                    from .panel_search import checked_trace
+
+                    _, expected = checked_trace(ex, task, record.trace)
+                elif ex.tune_panels and task.schedule == "identity":
+                    expected = ex.tasks[task.id].dispatched[0]
                 elif not checked_binding(ex, task, record):
                     problems.append("kernel_implementation")
                 if not problems:

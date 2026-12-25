@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Extract serial FLEX alternatives or fixed CPU groups from a private Relay graph."""
+"""Extract serial FLEX alternatives or guarded CPU groups from a private Relay graph."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -35,7 +35,7 @@ from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
 from .materialize import Primitive, conversion_primitive, finish, primitive
-from .choices import groups_for, independent_group
+from .choices import Alternative, groups_for, independent_group
 from .source import SourceMap, prepare
 from .parallel import CPUDeployment, group_plan, placements
 
@@ -77,6 +77,7 @@ class Extraction:
     deployment: Optional[CPUDeployment] = None
     call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
     independent: bool = False
+    tune_panels: bool = False
 
 
 def _tir_digest(mod):
@@ -127,6 +128,25 @@ def _bind(
     execution = None
     if grouped:
         execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
+        if mode in ("panel", "identity"):
+            from ...intrin.x60 import panel_for
+
+            state = assessment.resolution
+            if state.vector_bytes != 32:
+                raise ValueError("X60 panels require VLEN 256")
+            if mode == "identity":
+                execution = group_plan(state, resources, kernel, execution.cpu_ids[:1])
+            else:
+                entry = state.profile.catalog.get(kernel)
+                panel = panel_for(entry)
+                if panel.pack_symbol:
+                    fn = native.dispatched[0]["main"]
+                    k = int(fn.buffer_map[fn.params[0]].shape[1])
+                    span = k * panel.m
+                    limit = resources.scratch_bytes // execution.threads
+                    private = min(8, limit // span) * span
+                    if private < span:
+                        raise ValueError("insufficient panel scratch")
     elif impl.im2col and impl.im2col.workers > 1:
         execution = plan_execution(assessment.resolution, threads=impl.im2col.workers)
     task = Task.bind(
@@ -285,6 +305,7 @@ def extract(
     resources=None,
     deployment=None,
     call_cpu_ids=None,
+    tune_panels=False,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -300,6 +321,9 @@ def extract(
     disable_qnn_legalize controls target legalization of dense and conv2d
     together. QNN canonicalization is mandatory. By default inherit the
     surrounding rounding and legalization flags in a private pass context.
+
+    Set tune_panels=True to expose checked X60 schedules alongside the
+    selected fixed program and a serial identity on its packed operands.
 
     Optional Resources bind every task to the same deployment topology.
     The caller must implement the declared pinning before executing a
@@ -328,6 +352,8 @@ def extract(
         if groups or deployment is not None or conversion_us is not None:
             raise ValueError("per_call needs independent choices and costs at graph selection")
         groups = (independent_group(source, per_call),)
+    if type(tune_panels) is not bool or (tune_panels and deployment is None):
+        raise ValueError("panel search requires a verified CPU deployment")
     call_cpu_ids = placements(call_cpu_ids, source, deployment)
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
@@ -335,6 +361,10 @@ def extract(
         if not isinstance(deployment, CPUDeployment) or executor.name != "graph" or groups:
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
+        if tune_panels and any(
+            deployment.cpu_vector_bytes.get(i) != 32 for i in resources.topology["all"]
+        ):
+            raise ValueError("panel search requires measured VLEN 256 for the pool")
     else:
         _pool(groups, per_call is not None, a.resolution, resources, executor, target, config)
     snap = Snapshot.capture(
@@ -347,9 +377,24 @@ def extract(
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
     if deployment is not None:
-        specs = [
-            (r, tuple(opt for opt in choices if opt.control == "default")) for r, choices in specs
-        ]
+        selected = []
+        for r, choices in specs:
+            (default,) = (opt for opt in choices if opt.control == "default")
+            variants = [default]
+            if tune_panels:
+                (impl,) = default.implementations
+                if impl.kernel is None or a.resolution.profile.catalog.get(
+                    impl.kernel
+                ).implementation.provider not in ("x60_panel_v1", "x60_import_v1"):
+                    raise ValueError("panel search requires a selected X60 panel at every call")
+                variants.extend(
+                    (
+                        Alternative("trivial", default.implementations),
+                        Alternative("panel", default.implementations),
+                    )
+                )
+            selected.append((r, tuple(variants)))
+        specs = selected
     # Even if two different original graphs normalize to identical primitives,
     # their observational assumptions remain bound to the source they came from.
     options_for_task = dict(config)
@@ -403,7 +448,7 @@ def extract(
                     native,
                     p,
                     impl,
-                    opt.mode(impl),
+                    "panel" if tune_panels and not opt.control else opt.mode(impl),
                     abi,
                     numerical,
                     reuse_proof,
@@ -456,6 +501,7 @@ def extract(
         source=source,
         independent=per_call is not None,
         deployment=deployment,
+        tune_panels=tune_panels,
         call_cpu_ids=call_cpu_ids,
         assessment=a,
         study=study,

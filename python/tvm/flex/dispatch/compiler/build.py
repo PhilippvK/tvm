@@ -32,7 +32,7 @@ from .audit import Manifest, Use, audit, ordered_uses
 
 
 class _Materializer:
-    def __init__(self, ex, plan, replayed, *, trivial=False, fixed=None):
+    def __init__(self, ex, plan, replayed, *, trivial=False, fixed=None, candidate=None):
         saved = {}
         if fixed is not None:
             if not isinstance(fixed, Manifest):
@@ -73,6 +73,15 @@ class _Materializer:
                     vid = previous.variant
                 else:
                     vid = assignment.variant if assignment else fallback
+                    if candidate is not None:
+                        matched = [
+                            v.id
+                            for v in variants.values()
+                            if v.region == region.id
+                            and any(s.task == candidate[0].id for s in v.steps)
+                        ]
+                        if matched:
+                            (vid,) = matched
                 if vid is None:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
@@ -83,7 +92,19 @@ class _Materializer:
                 if ex.deployment is not None:
                     if _tir_digest(original) != task.tir:
                         raise ValueError(f"stale input program for {task.id}")
-                    program = fixed_program(ex, task, original, cpu_ids.get(source_names[name]))
+                    ids = cpu_ids.get(source_names[name])
+                    if ex.tune_panels and task.schedule in ("identity", "panel"):
+                        from .panel_search import panel_program
+
+                        if candidate is not None and task == candidate[0]:
+                            program = panel_program(
+                                ex, task, original, ids, scheduled=candidate[2], plan=candidate[1]
+                            )
+                        else:
+                            replay = replayed.get(assignment.record) if assignment else None
+                            program = panel_program(ex, task, original, ids, scheduled=replay)
+                    else:
+                        program = fixed_program(ex, task, original, ids)
                     scheduled = _tir_digest(program)
                 elif trivial:
                     # An identity trace has no transformations. Install the exact
@@ -206,15 +227,19 @@ class _Materializer:
         return relay.transform.InferType()(typed)
 
 
-def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None):
+def _build(ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate=None):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
         grouped and not isinstance(ex.deployment, CPUDeployment)
     ):
         raise ValueError("stale CPU deployment")
-    if ex.deployment is not None and (trivial or plan is not None):
+    if ex.tune_panels:
+        cpus = ex.study.snapshot.resources.topology["all"]
+        if not grouped or any(ex.deployment.cpu_vector_bytes.get(i) != 32 for i in cpus):
+            raise ValueError("missing VLEN evidence for panel deployment")
+    if ex.deployment is not None and not ex.tune_panels and (trivial or plan is not None):
         raise ValueError("grouped CPU lowering currently requires fixed assignments")
-    builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed)
+    builder = _Materializer(ex, plan, replayed, trivial=trivial, fixed=fixed, candidate=candidate)
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
     with transform.PassContext(opt_level=0, config=config):
@@ -265,3 +290,11 @@ def build(extraction, selection, *, database=None, mod_name="default"):
         return _build(selected, plan, replayed, mod_name)
     replayed = checked_programs(extraction, selection, database)
     return _build(extraction, selection, replayed, mod_name)
+
+
+def build_panel_candidate(extraction, task_id, schedule, *, mod_name="default"):
+    """Build a checked candidate before measurement, without inventing a tuning record."""
+    from .panel_search import check_candidate
+
+    task, plan = check_candidate(extraction, task_id, schedule)
+    return _build(extraction, None, {}, mod_name, candidate=(task, plan, schedule.mod))

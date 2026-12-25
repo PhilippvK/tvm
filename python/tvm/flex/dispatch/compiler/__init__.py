@@ -19,7 +19,8 @@
 
 from .extraction import Extraction, Link, extract
 from .history import Observation, Selection, observe, select
-from .build import build, build_default, build_trivial
+from .build import build, build_default, build_trivial, build_panel_candidate
+from .panel_search import PanelSchedule, panel_context
 from .kernel import kernel_trace
 from .choices import Alternative, Group, Implementation
 from .source import SourceMap
