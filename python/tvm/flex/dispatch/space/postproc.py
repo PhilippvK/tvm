@@ -105,6 +105,10 @@ def _finish(sch, choice, recipe, bindings):
             if binding.artifact.key not in imported:
                 sch.annotate(outer, "pragma_" + binding.artifact.pragma, binding.artifact.payload)
                 imported.add(binding.artifact.key)
+    if recipe.rule == "fused_local":
+        from ..compiler.fusion import local_accumulator
+
+        local_accumulator(sch)
     _check_imports(sch, [bindings[b.kernel.id] for b in choice.owners if b.kernel])
 
 

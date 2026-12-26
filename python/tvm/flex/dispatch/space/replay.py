@@ -70,7 +70,7 @@ def _recipe(record):
 
 
 def _factor(recipe, decisions):
-    if recipe.rule == "serial":
+    if recipe.rule in ("serial", "fused_local"):
         if decisions:
             raise ValueError("unexpected sampling")
         return None

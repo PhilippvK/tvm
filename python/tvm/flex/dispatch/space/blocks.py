@@ -77,32 +77,78 @@ def check_kernel(block, kernel, state):
         raise ValueError(f"{kernel.id} buffer scope or alignment changed")
 
 
-def owner(ex, task):
-    """Select only supported live dense and ordinary pointwise contractions."""
-    work = ex.assessment.report.workloads[task.bindings[0].workload]
-    if work.op == "conv2d":
-        facts = conv_geometry(work)
-        if not facts.pointwise or facts.connectivity != "ordinary":
-            return None
-    elif work.op != "dense":
+def _elementwise_owner(mod):
+    """Use only the final, plain spatial output of a split QNN epilogue."""
+    func = mod["main"]
+    output = func.buffer_map[func.params[-1]]
+    blocks = []
+
+    def visit(node):
+        if (
+            isinstance(node, tir.Block)
+            and node.name_hint != "root"
+            and any(r.buffer.same_as(output) for r in node.writes)
+        ):
+            blocks.append(node)
+
+    tir.stmt_functor.post_order_visit(func.body, visit)
+    if len(blocks) != 1:
         return None
+    block = blocks[0]
+    axes = block.iter_vars
+    if (
+        block.init is not None
+        or len(axes) not in (2, 4)
+        or len(axes) != len(output.shape)
+        or any(iv.iter_type != tir.IterVar.DataPar for iv in axes)
+    ):
+        return None
+    row, col = len(axes) - 2, len(axes) - 1
+    return Owner(block.name_hint, int(axes[row].dom.extent), row, col, None)
+
+
+def owner(ex, task):
+    """Find a scalar, packed or QNN block in an otherwise unchanged primitive."""
+    work = ex.assessment.report.workloads[task.bindings[0].workload]
     mod = ex.tasks[task.id].dispatched[0]
     state = ex.assessment.resolution
     kernel = None
     row, col = 0, 1
+    direct = "direct_qnn" in task.options
+    if "im2col" in task.options:
+        return None
+    if work.op not in ("dense", "conv2d", "depthwise_conv2d"):
+        if work.op in ("bias_add", "add", "requantize", "clip", "relu") and any(
+            t.activation or "fusion" in t.options or "direct_qnn" in t.options
+            for t in ex.study.tasks
+        ):
+            return _elementwise_owner(mod)
+        return None
     if task.kernel:
         kernel = state.profile.catalog.get(task.kernel.id)
         if kernel.digest != task.kernel.digest:
             raise ValueError(f"{task.id} kernel digest changed")
         name = "flex_packed_dense"
     elif work.op == "dense":
-        name = "flex_dense"
+        name = "flex_qnn_dense" if direct else "flex_dense"
     else:
         layout = task.layout.output if task.layout else work.attributes["out_layout"]
         if layout not in ("NCHW", "NHWC"):
             return None
         row, col = layout.index("H"), layout.index("C")
-        name = "flex_pointwise_conv2d"
+        facts = conv_geometry(work)
+        if facts.connectivity == "ordinary" and facts.pointwise:
+            suffix = "pointwise_conv2d"
+        elif work.attributes.get("pattern") == "qnn" and any(
+            "direct_qnn" in t.options or "fusion" in t.options or t.activation
+            for t in ex.study.tasks
+        ):
+            suffix = (
+                "conv2d" if facts.connectivity == "ordinary" else facts.connectivity + "_conv2d"
+            )
+        else:
+            return None
+        name = ("flex_qnn_" if direct else "flex_") + suffix
     blocks = []
 
     def visit(node):
@@ -115,7 +161,7 @@ def owner(ex, task):
             raise ValueError(f"expected exactly one {name} owner")
         return None
     block = blocks[0]
-    if name == "flex_dense":
+    if name in ("flex_dense", "flex_qnn_dense"):
         # The last two spatial axes are M and N. Preserve all leading batch axes.
         row, col = len(block.iter_vars) - 3, len(block.iter_vars) - 2
         if row < 0:

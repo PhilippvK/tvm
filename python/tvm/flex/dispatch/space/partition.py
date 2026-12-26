@@ -49,7 +49,7 @@ def differences(extraction, left, right):
     x, y = owner(extraction, a), owner(extraction, b)
     u, v = _contract(a, x), _contract(b, y)
     first, second = u.pop("provider", {}), v.pop("provider", {})
-    reasons = {key for key in u if u[key] != v[key]}
+    reasons = {key for key in u.keys() | v.keys() if u.get(key) != v.get(key)}
     reasons.update(key for key in first.keys() | second.keys() if first.get(key) != second.get(key))
     modules = extraction.tasks
     if not compatible_tir(modules[left].dispatched[0], modules[right].dispatched[0], x, y):
@@ -71,6 +71,9 @@ def _partition(ex, config):
         mod = ex.tasks[task.id].dispatched[0]
         if _tir_digest(mod) != task.tir:
             raise ValueError(f"{task.id} extracted TIR digest changed")
+        if config.finite_rules == ("fused_local",) and "fusion" not in task.options:
+            excluded[task.id] = "unsupported"
+            continue
         block = owner(ex, task)
         if block is None:
             excluded[task.id] = "unsupported"

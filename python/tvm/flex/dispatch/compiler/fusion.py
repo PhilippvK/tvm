@@ -186,6 +186,13 @@ def fused_trace(extraction, task_id):
         raise ValueError(f"{task_id} is not a fused serial task")
     program = extraction.tasks[task_id].dispatched[0]
     sch = tvm.tir.Schedule(program, seed=1, debug_mask="all")
+    local_accumulator(sch)
+    sch.enter_postproc()
+    return sch.trace
+
+
+def local_accumulator(sch):
+    """Keep the one reduction local to the consumer's scalar output loop."""
     blocks = list(sch.get_child_blocks(sch.get_block("root")))
     reductions = [i for i, b in enumerate(blocks) if sch.get(b).init is not None]
     anchors = [blocks[i] for i in reductions if sch.get(blocks[i]).name_hint.startswith("flex_")]
@@ -194,5 +201,3 @@ def fused_trace(extraction, task_id):
     for block in blocks[reductions[-1] + 1 : -1]:
         sch.compute_inline(block)
     sch.compute_at(anchors[0], sch.get_loops(blocks[-1])[-1], preserve_unit_loops=True)
-    sch.enter_postproc()
-    return sch.trace

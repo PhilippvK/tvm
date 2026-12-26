@@ -112,7 +112,7 @@ class Context:
         report = self.process(self.context.generate_design_space())
         missing = []
         for choice in self._policy.choices:
-            for rule in self._policy.config.finite_rules:
+            for rule in self._policy.rules_for(choice):
                 if not any(r.rule == rule for r, _ in self._policy.prefixes(choice)):
                     reason = "per-task schedule limit"
                     if rule == "tiled" and not self._policy.factors(

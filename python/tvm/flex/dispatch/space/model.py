@@ -45,7 +45,10 @@ class Config(_Document):
             _unique(values, key)
             if not values and key != "unroll":
                 raise ValueError(f"{key} must have at least one choice")
-        if set(self.rules) - {"serial", "tiled", "llvm"} or set(self.orders) - {"mn", "nm"}:
+        if set(self.rules) - {"serial", "tiled", "llvm", "fused_local"} or set(self.orders) - {
+            "mn",
+            "nm",
+        }:
             raise ValueError("unknown serial rule or order")
         if not self.finite_rules:
             raise ValueError("LLVM search needs at least one finite rule")

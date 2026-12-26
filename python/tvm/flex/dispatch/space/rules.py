@@ -51,6 +51,7 @@ class Recipe(_Document):
 class Choice:
     task: str
     owners: Tuple[Owner, ...]
+    fused: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,14 +87,18 @@ class Program:
     def prefixes(self, choice):
         return self._items[choice.task]
 
+    def rules_for(self, choice):
+        """Only expose the local epilogue schedule for a validated fused reduction."""
+        return tuple(r for r in self.config.finite_rules if choice.fused or r != "fused_local")
+
     def _prefixes(self, choice):
         """Share a per-task limit fairly across rules. The seed orders exact divisors."""
         rules = []
-        for rule in self.config.finite_rules:
+        for rule in self.rules_for(choice):
             items = []
-            for order in self.config.orders:
+            for order in self.config.orders[:1] if rule == "fused_local" else self.config.orders:
                 recipe = Recipe(self.id, choice.task, rule, order, False)
-                if rule == "serial":
+                if rule in ("serial", "fused_local"):
                     items.append((recipe, None))
                 else:
                     for factor in self.factors(recipe):
@@ -126,14 +131,17 @@ class Program:
             return (recipe, factor) in self.prefixes(choice)
         if not any(spec == recipe for spec, _ in self.prefixes(choice)):
             return False
-        if recipe.rule == "serial":
+        if recipe.rule in ("serial", "fused_local"):
             return factor is None and not recipe.unroll
         return factor in self.factors(recipe)
 
 
 def program(ex, group):
     tasks = {t.id: t for t in ex.study.tasks}
-    choices = tuple(Choice(name, (owner(ex, tasks[name]),)) for name in group.tasks)
+    choices = tuple(
+        Choice(name, (owner(ex, tasks[name]),), "fusion" in tasks[name].options)
+        for name in group.tasks
+    )
     return Program(
         group.id,
         ex.generation.config,
@@ -154,6 +162,8 @@ def prefix(policy, recipe, factor, mod=None):
         if block.kernel and len(policy.choices) > 1:
             rebind(schedule, rv, block.kernel)
         schedule.annotate(rv, TAG, recipe.to_json())
+        if recipe.rule == "fused_local":
+            continue
         loops = schedule.get_loops(rv)
         row = loops[block.row_axis]
         col = loops[block.col_axis]
@@ -177,7 +187,7 @@ def decision(policy, recipe, trace):
     """Validate all row decisions, including mutations, before calling Tensorize."""
     samples = [inst for inst in trace.insts if inst.kind.name == "SamplePerfectTile"]
     owners = policy.choice(recipe.task).owners
-    if recipe.rule == "serial":
+    if recipe.rule in ("serial", "fused_local"):
         if samples:
             raise ValueError("extra tile decision")
         return None
