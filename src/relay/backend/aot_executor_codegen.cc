@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -705,11 +706,11 @@ class AOTExecutorCodegen : public MixedModeVisitor {
         << "Storage map did not contain constant expr " << PrettyPrint(expr);
     StorageInfo& sinfo = storage_device_map_[expr];
     std::stringstream ss;
-    ss << "constant_" << constant_map_.size();
+    ss << "constant_" << constants_by_sid_.size();
 
     tir::Var constant(ss.str(), PointerType(PrimType(DataType(op->data->dtype))));
-    constant_map_[constant] = op;
-    auto sid = sinfo->storage_ids[0];
+    int sid = sinfo->storage_ids[0];
+    constants_by_sid_[sid] = op;
     sids_table_[sid] = constant;
 
     // If the Constant node is an output node we need to copy the content of the parameter to the
@@ -776,10 +777,10 @@ class AOTExecutorCodegen : public MixedModeVisitor {
   // runner function needs to be legalized by the LegalizePackedCalls pass.
   tir::PrimFunc CreateMainFunc(String mod_name, unsigned int relay_params) {
     tir::Stmt body = tir::SeqStmt::Flatten(stmts_);
-    // Allocate the sids
-    std::unordered_map<int, bool> allocated;
-
-    for (auto kv : storage_device_map_) {
+    // The expression map is keyed by object address. Allocate by storage ID so
+    // repeated builds have the same nesting of Allocate and AllocateConst.
+    std::map<int, int> workspace_sizes;
+    for (const auto& kv : storage_device_map_) {
       // Only allocate sids that are needed
       const bool is_input =
           (std::find(input_vars_.begin(), input_vars_.end(), kv.first) != input_vars_.end());
@@ -796,27 +797,22 @@ class AOTExecutorCodegen : public MixedModeVisitor {
           continue;
         }
 
-        // Make sure it hasn't already been allocated, this can happen
-        // with let-bound var/value pairs.
-        if (allocated.find(sid) != allocated.end()) {
-          continue;
+        // A let-bound variable and its value can refer to the same storage.
+        if (!constants_by_sid_.count(sid)) {
+          workspace_sizes.emplace(sid, size);
         }
-
-        allocated[sid] = constant_map_.count(sids_table_[sid]);
-
-        // TODO(giuseros): we should allocate this once outside the PrimFunc
-        // so we don't pay the price of allocation for every inference
-        if (!allocated[sid]) {
-          PointerType ptype = Downcast<PointerType>(sids_table_[sid]->type_annotation);
-          DataType element_type = Downcast<PrimType>(ptype->element_type)->dtype;
-          body = tir::Allocate(sids_table_[sid], element_type, {size}, tir::const_true(), body);
-        }
-        allocated[sid] = true;
       }
     }
 
-    for (auto kv : constant_map_) {
-      auto buffer_var = kv.first;
+    for (const auto& kv : workspace_sizes) {
+      const auto& buffer_var = sids_table_.at(kv.first);
+      PointerType ptype = Downcast<PointerType>(buffer_var->type_annotation);
+      DataType element_type = Downcast<PrimType>(ptype->element_type)->dtype;
+      body = tir::Allocate(buffer_var, element_type, {kv.second}, tir::const_true(), body);
+    }
+
+    for (const auto& kv : constants_by_sid_) {
+      const auto& buffer_var = sids_table_.at(kv.first);
       auto dtype = DataType(kv.second->data->dtype);
 
       int ndim = kv.second->data->ndim;
@@ -1056,8 +1052,8 @@ class AOTExecutorCodegen : public MixedModeVisitor {
   Map<Expr, String> params_by_expr_;
   /*! \brief mapping between parameter names ("p0", "p1", etc..) and storage identifiers*/
   std::unordered_map<std::string, int64_t> param_storage_ids_;
-  std::unordered_map<const tir::Var, const ConstantNode*, ObjectPtrHash, ObjectPtrEqual>
-      constant_map_;
+  // Storage IDs are assigned in Relay traversal order.
+  std::map<int, const ConstantNode*> constants_by_sid_;
 
   /*! \brief plan memory of device result */
   StorageMap storage_device_map_;
