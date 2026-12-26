@@ -31,7 +31,7 @@ from ..model import _Document, VERSION
 from ..result import Result
 from ..summary import format_summary, _us
 from .insights import SearchView, WinningTrial, format_winners
-from .report import Coverage, Progress, Report
+from .report import Coverage, Progress, Report, GraphEstimate
 
 
 @dataclass(frozen=True)
@@ -80,13 +80,14 @@ class Snapshot(_Document):
     errors: Mapping[str, Tuple[str, ...]]
     version: int = VERSION
     search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
+    graph: Optional[GraphEstimate] = field(default=None, metadata={"omit_none": True})
     winning_trials: Optional[Mapping[str, WinningTrial]] = field(
         default=None, metadata={"omit_none": True}
     )
 
     def render(self):
         """Render the canonical region summary plus unaggregated native effort."""
-        lines = [format_summary(self.result)]
+        lines = [format_summary(self.result, graph=self.graph)]
         if self.progress:
             lines.append(
                 "Search | " + " ".join(f"{k}={v}" for k, v in self.progress.to_dict().items())
@@ -183,5 +184,13 @@ def capture(evidence, bindings=(), stats=()):
     search = evidence.search_view if isinstance(evidence, Report) else None
     winners = evidence.winning_trials if isinstance(evidence, Report) else None
     return Snapshot(
-        result, rows, source, progress, coverage, errors, search_view=search, winning_trials=winners
+        result,
+        rows,
+        source,
+        progress,
+        coverage,
+        errors,
+        search_view=search,
+        winning_trials=winners,
+        graph=evidence.graph if isinstance(evidence, Report) else None,
     )

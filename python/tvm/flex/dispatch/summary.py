@@ -33,11 +33,31 @@ def _charge(charge):
     return f"{charge.kind} {charge.id} {label}"
 
 
-def format_summary(result):
+def _implementation(task):
+    """Keep the live table and saved text explicit about the measured QNN route."""
+    parts = []
+    if task.activation:
+        parts.append(task.activation.data)
+    if "direct_qnn" in task.options:
+        parts.append("qnn=direct")
+        parts.append(task.options["direct_qnn"]["correction"])
+    elif "fusion" in task.options:
+        parts.append("qnn=canonical")
+    if "fusion" in task.options:
+        parts.append("fused=" + task.options["fusion"]["kind"])
+    return " ".join(parts)
+
+
+def format_summary(result, *, graph=None):
     """Render region contributions once, then indent the alternatives and their tasks."""
     counts = result.counts
-    lines = [
-        "Serial estimate (us) | best observed " + _total(result.estimate),
+    heading = "Serial estimate (us) | best observed "
+    lines = []
+    if graph is not None:
+        lines.append(graph.render())
+        heading = "Complete extraction columns | best observed "
+    lines += [
+        heading + _total(result.estimate),
         "Controls | "
         + " | ".join(f"{key}={_total(result.controls[key])}" for key in sorted(result.controls)),
         " | ".join(f"{k}={v}" for k, v in counts.to_dict().items()),
@@ -72,6 +92,9 @@ def format_summary(result):
                     suffix += f" excluded nontrivial_trace={','.join(step.nontrivial_traces)}"
                 if layout:
                     suffix += f" {layout.data}/{layout.kernel}/{layout.output} {layout.encoding}"
+                label = _implementation(task)
+                if label:
+                    suffix += " " + label
                 if task.kernel:
                     suffix += f" {task.kernel.id}"
                 lines.append(

@@ -233,10 +233,11 @@ class WinningTrial(_Node):
         return f"#{self.slot} {self.rule if self.phase == 'finite' else self.phase}"
 
 
-def winning_trials(plan, ledger, result):
+def winning_trials(plan, ledger, result, graph=None):
     if not plan.search:
         return None
-    selected = {v.record for v in result.assignments.values() if v.record}
+    picks = graph.calls if graph else result.assignments
+    selected = {v.record for v in picks.values() if v.record}
     proposals = {p.id: p for p in plan.candidates}
     origins = {}
     for number, wave in enumerate(plan.search.rounds, 1):

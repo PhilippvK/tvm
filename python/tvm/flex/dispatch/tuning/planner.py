@@ -27,7 +27,7 @@ from typing import Mapping
 from tvm import meta_schedule as ms
 
 from .. import compiler as fc, space
-from ..compiler.history import _read, _trace_value
+from ..compiler.history import _read, _resolve, _trace_value
 from ..model import _digest
 from .evolution import policy
 from .ledger import Accounting, Plan, Proposal, check_limits
@@ -41,14 +41,18 @@ def _rounds(groups):
 def _tasks(ex, available, baseline):
     # Reuse the same eligibility checks as selection. Keep the task of a shared
     # step if it occurs in at least one complete, searchable alternative.
-    decisions = fc.select(ex, (), baseline=baseline).result.regions
+    decisions = _resolve(ex, (), None, baseline)[0].result.regions
     regions = []
     for region in decisions:
         variants = []
         for row in sorted(region.candidates, key=lambda r: r.id):
             tasks = [s.task for s in row.steps]
-            if row.status == "unmeasured" and all(t in available for t in tasks):
-                variants.append(tasks)
+            if row.status == "unmeasured":
+                if ex.independent:
+                    # Per-call columns may mix even if another step has no generator.
+                    variants.append([t for t in tasks if t in available])
+                elif all(t in available for t in tasks):
+                    variants.append(tasks)
         regions.append(tuple(dict.fromkeys(_rounds(variants))))
     return tuple(dict.fromkeys(_rounds(regions)))
 
@@ -60,8 +64,29 @@ def _priority(seed, candidate):
     return _digest("budget.order", (seed, c.rule, c.order, c.factor, c.unroll))
 
 
-def create(base, *, budget, seed, config=space.Config(), baseline="both"):
-    """Build the same finite task queue at any budget, with one cap across contexts."""
+def create(
+    base,
+    *,
+    budget,
+    seed,
+    config=space.Config(),
+    baseline="both",
+    conversion_us=None,
+    switch_us=None,
+    workspace_bytes=None,
+):
+    """Build the same finite task queue at any budget, with one cap across contexts.
+
+    For per_call extraction the graph prices have the same meaning as in
+    select_graph. Missing prices never authorize a free transition.
+    """
+    from ..compiler.graph import _prices
+
+    prices = None
+    if base.independent:
+        prices = _prices(base, conversion_us, switch_us, workspace_bytes, None)
+    elif any(x is not None for x in (conversion_us, switch_us, workspace_bytes)):
+        raise ValueError("graph prices require per_call extraction")
     check_limits(budget, baseline)
     spaces = space.create(base, config, seed=seed)
     ex = spaces.extraction
@@ -98,6 +123,7 @@ def create(base, *, budget, seed, config=space.Config(), baseline="both"):
         queue,
         summaries,
         search=policy(ex, queue),
+        prices=prices,
     )
     return Planner(plan, spaces, MappingProxyType({c.id: candidates[c.id] for c in queue}))
 
@@ -193,9 +219,7 @@ class Planner(Accounting):
     def complete(self, ledger, observation, *, database, run_us, wall_us=None):
         """Finish a paid attempt, accepting only the admitted trace and native workload."""
         attempt = self._active(ledger, "built")
-        selection = fc.select(
-            self.extraction, [observation], database=database, baseline=self.plan.baseline
-        )
+        selection, _ = _resolve(self.extraction, [observation], database, self.plan.baseline)
         reasons = selection.errors.get(observation.id, ())
         if not reasons:
             rows, _ = _read(database, [observation])
@@ -212,7 +236,7 @@ class Planner(Accounting):
 
     def report(self, ledger=None, *, database=None, observations=()):
         """Join external history and paid evidence once and account for all rejections."""
-        from .report import describe
+        from .report import describe, graph_estimate
 
         ledger = self.start() if ledger is None else ledger
         self.validate(ledger)
@@ -221,11 +245,12 @@ class Planner(Accounting):
         if set(o.id for o in extra).intersection(a.id for a in ledger.attempts):
             raise ValueError("external observations overlap paid attempts")
         evidence = tuple(a.observation for a in completed)
-        selection = fc.select(
-            self.extraction, extra + evidence, database=database, baseline=self.plan.baseline
+        selection, programs = _resolve(
+            self.extraction, extra + evidence, database, self.plan.baseline
         )
         if completed:
             rows, _ = _read(database, evidence)
             if not all(self._matching(a, a.observation, selection, rows) for a in completed):
                 raise ValueError("saved attempt evidence disagrees with native history")
-        return describe(self.plan, ledger, selection, self.pending(ledger))
+        graph, _ = graph_estimate(self.extraction, selection, programs, self.plan.prices)
+        return describe(self.plan, ledger, selection, self.pending(ledger), graph=graph)

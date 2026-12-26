@@ -20,7 +20,7 @@
 from .. import compiler as fc, space
 from ..model import _digest
 from .ledger import Accounting
-from .report import describe
+from .report import describe, graph_estimate
 
 
 def replay(base, report, *, database=None, expected_manifest=None, mod_name="default"):
@@ -32,7 +32,14 @@ def replay(base, report, *, database=None, expected_manifest=None, mod_name="def
         from .planner import create
 
         initial = create(
-            base, budget=plan.budget, seed=saved.seed, config=saved.config, baseline=plan.baseline
+            base,
+            budget=plan.budget,
+            seed=saved.seed,
+            config=saved.config,
+            baseline=plan.baseline,
+            conversion_us=plan.prices.conversions if plan.prices else None,
+            switch_us=plan.prices.switches if plan.prices else None,
+            workspace_bytes=plan.prices.workspace_bytes if plan.prices else None,
         )
         ex = project(initial, report).extraction
     else:
@@ -42,9 +49,22 @@ def replay(base, report, *, database=None, expected_manifest=None, mod_name="def
     allocation = Accounting(plan)
     pending = allocation.pending(report.ledger)
     selection = report.selection
+    graph = None
+    route = None
+    if ex.independent != (plan.prices is not None):
+        raise ValueError("inconsistent graph pricing policy")
+    if ex.independent:
+        from ..compiler.history import _resolve
+
+        verified, programs = _resolve(ex, selection.observations, database, plan.baseline)
+        if verified != selection:
+            raise ValueError("stale graph evidence")
+        graph, route = graph_estimate(ex, verified, programs, plan.prices)
+        if route is None:
+            raise ValueError(graph.headline())
     if (
         selection.result.baseline != plan.baseline
-        or describe(plan, report.ledger, selection, pending) != report
+        or describe(plan, report.ledger, selection, pending, graph=graph) != report
     ):
         raise ValueError("inconsistent saved accounting")
     observations = {o.id: o for o in selection.observations}
@@ -58,7 +78,7 @@ def replay(base, report, *, database=None, expected_manifest=None, mod_name="def
             raise ValueError("inconsistent scheduled candidate")
     # fc.build revalidates the native traces on the exact branch and audits
     # every generated call and argument, including conversion invocations.
-    factory = fc.build(ex, selection, database=database, mod_name=mod_name)
+    factory = fc.build(ex, route or selection, database=database, mod_name=mod_name)
     if expected_manifest is not None and factory.flex_manifest != expected_manifest:
         raise ValueError("compiled executor manifest differs from saved evidence")
     return factory

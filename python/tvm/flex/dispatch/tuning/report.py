@@ -23,6 +23,7 @@ from typing import Mapping, Optional, Tuple
 
 from ..._schema import _Node
 from ..compiler import Selection
+from ..compiler.graph import CallPick
 from ..model import _Document, VERSION
 from ..summary import format_summary
 from .insights import SearchView, explain, format_winners, winning_trials
@@ -62,6 +63,48 @@ class Coverage(_Node):
 
 
 @dataclass(frozen=True)
+class GraphEstimate(_Node):
+    """Selected per-call route without a second copy of the complete tuning history."""
+
+    calls: Mapping[str, CallPick]
+    charges: Mapping[str, float]
+    total_us: Optional[float]
+    peak_bytes: Optional[int]
+    missing: Optional[str]
+
+    def headline(self):
+        if self.missing:
+            return f"Graph incomplete | {self.missing}"
+        count = sum(1 for name, p in self.calls.items() if not p.covered or name == p.covered[0])
+        unit = "operator call" if count == 1 else "operator calls"
+        return f"Graph {self.total_us:g} us | {count} {unit} | peak {self.peak_bytes} bytes"
+
+    def render(self):
+        lines = [self.headline()]
+        for name, pick in self.calls.items():
+            if not pick.covered or name == pick.covered[0]:
+                ids = ",".join(pick.covered or (name,))
+                lines.append(f"  {ids}  {pick.variant}  {pick.task}  {pick.record}")
+        for edge, cost in self.charges.items():
+            lines.append(f"  {edge}  {cost:g} us")
+        return "\n".join(lines)
+
+
+def graph_estimate(ex, selection, programs, prices):
+    """Rank verified trials. Unpriced transitions keep a route incomplete."""
+    from ..compiler.graph import _choose_verified
+    from ..compiler.routing import NoRoute
+
+    if prices is None:
+        return None, None
+    try:
+        graph, _, _ = _choose_verified(ex, selection, programs, prices)
+    except NoRoute as err:
+        return GraphEstimate({}, {}, None, None, str(err)), None
+    return GraphEstimate(graph.calls, graph.charges, graph.total_us, graph.peak_bytes, None), graph
+
+
+@dataclass(frozen=True)
 class Report(_Document):
     """A portable, fully attributed record of one planning or replay operation."""
 
@@ -73,11 +116,12 @@ class Report(_Document):
     selection: Selection
     version: int = VERSION
     search_view: Optional[SearchView] = field(default=None, metadata={"omit_none": True})
+    graph: Optional[GraphEstimate] = field(default=None, metadata={"omit_none": True})
 
     @property
     def winning_trials(self):
         """Paid winners by record ID. Controls and pre-existing history have no slot."""
-        return winning_trials(self.plan, self.ledger, self.selection.result)
+        return winning_trials(self.plan, self.ledger, self.selection.result, self.graph)
 
     @property
     def external(self):
@@ -94,7 +138,7 @@ class Report(_Document):
             f"Generation | contexts={len(self.plan.manifest.contexts)} unique={p.generated} eligible={p.eligible} "
             f"duplicates={p.duplicates} rejected={p.rejected}",
             f"Attempt effort (us) | compile={p.compile_us:g} run={p.run_us:g} wall={wall}",
-            format_summary(self.selection.result),
+            format_summary(self.selection.result, graph=self.graph),
             "Search coverage | task context candidates planned submitted completed observed",
         ]
         for name, c in sorted(self.coverage.items()):
@@ -120,7 +164,7 @@ class Report(_Document):
         return "\n".join(lines)
 
 
-def describe(plan, ledger, selection, pending):
+def describe(plan, ledger, selection, pending, *, graph=None):
     proposals = {c.id: c for c in plan.candidates}
     attempts = ledger.attempts
     latest = {}
@@ -175,4 +219,5 @@ def describe(plan, ledger, selection, pending):
         tuple(p.id for p in pending),
         selection,
         search_view=explain(plan, ledger, selection.result),
+        graph=graph,
     )

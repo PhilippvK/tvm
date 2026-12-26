@@ -128,7 +128,11 @@ class _Session:
         )
 
     def save(self):
-        if self.planner.plan.search is not None and self.latest is not None:
+        if (
+            self.planner.plan.search is not None
+            and self.latest is not None
+            and self.planner.plan.prices is None
+        ):
             self.latest = self._checked_prefix()
         else:
             self.latest = self.report()

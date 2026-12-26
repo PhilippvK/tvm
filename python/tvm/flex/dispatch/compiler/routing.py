@@ -33,6 +33,10 @@ from ..model import Charge, Task
 from .affinity import UNBOUND, Affinity, placement
 
 
+class NoRoute(ValueError):
+    """There is no complete path through the currently measured choices."""
+
+
 class _Infeasible(ValueError):
     """This transition lacks evidence or exceeds the active memory budget."""
 
@@ -320,5 +324,5 @@ def solve(report, options, prices):
                     next_states[key] = candidate
         if not pending:
             why = ", ".join(sorted(excluded)) or "no eligible measured implementation"
-            raise ValueError(f"no route at {name}: {why}")
+            raise NoRoute(f"no route at {name}: {why}")
     return min(pending[len(report.occurrences) + 1].values(), key=lambda p: p.rank)

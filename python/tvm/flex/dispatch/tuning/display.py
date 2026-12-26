@@ -23,7 +23,7 @@ from rich.live import Live
 from rich.table import Table as RichTable
 from rich.text import Text
 
-from ..summary import _charge, _total, _us
+from ..summary import _charge, _total, _us, _implementation
 from .live import capture
 
 
@@ -43,6 +43,8 @@ def _headline(snapshot):
     n = result.counts
     choices = sum(r.winner is not None for r in result.regions)
     label = f"FLEX | serial {_total(result.estimate)} | regions {choices}/{n.regions}"
+    if snapshot.graph:
+        label = "FLEX | " + snapshot.graph.headline()
     if snapshot.progress:
         p = snapshot.progress
         label += f" | submitted {p.submitted}/{p.budget} | ok {p.completed} failed {p.failed}"
@@ -100,6 +102,15 @@ class Table:
         result = snap.result
         width = options.max_width
         yield Text(_headline(snap), style="bold cyan")
+        if snap.graph:
+            for name, pick in snap.graph.calls.items():
+                if not pick.covered or name == pick.covered[0]:
+                    ids = ",".join(pick.covered or (name,))
+                    yield Text(
+                        f"  {ids}  {pick.variant}  {pick.task}  {pick.record[:14]}", style="green"
+                    )
+            for edge, cost in snap.graph.charges.items():
+                yield Text(f"  {edge}  {cost:g} us")
         controls = [f"{k} {_total(v)}" for k, v in sorted(result.controls.items())]
         n = result.counts
         yield Text(
@@ -171,17 +182,23 @@ class Table:
             if width >= 82:
                 label += "  " + ",".join(sources)
             status = decision.winner or "incomplete"
+            if snap.graph:
+                label += " (columns)"
+                status = "best column " + status
             _line(table, [label, _us(decision.cost_us), "", status], "bold")
             for row in decision.candidates:
                 v = variants[row.id]
-                style = "green" if row.status == "selected" else ""
+                style = "green" if row.status == "selected" and not snap.graph else ""
 
                 def details(step):
                     task = tasks[step.task]
                     layout = task.layout
                     desc = str(task.execution.threads)
                     if layout:
-                        desc += f" {layout.data}/{layout.kernel}"
+                        desc += f" {layout.data}/{layout.kernel}/{layout.output}"
+                    choice = _implementation(task)
+                    if choice:
+                        desc += " " + choice
                     return [
                         ",".join(ids.get(step.task, ())) or "-",
                         (step.record or "-")[:14],

@@ -27,6 +27,7 @@ from typing import Optional, Tuple
 
 from ..._schema import _Node
 from ..compiler import Observation
+from ..compiler.routing import Prices
 from ..model import CONTROLS, VERSION, _Document, _digest, _required, _unique
 from ..space import Manifest, Summary
 from .evolution import Search, population_limit
@@ -69,6 +70,7 @@ class Plan(_Document):
     summaries: Tuple[Summary, ...]
     version: int = VERSION
     search: Optional[Search] = field(default=None, metadata={"omit_none": True})
+    prices: Optional[Prices] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         super()._check()

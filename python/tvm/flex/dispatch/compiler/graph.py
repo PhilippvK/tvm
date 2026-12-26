@@ -236,6 +236,11 @@ def _resolve_graph(ex, observations, database, prices):
             raise ValueError("unexpected conversion prices for placed graph")
         prices.affinity.validate(ex, layers(ex.assessment.report, ex.study))
     checked, programs = _resolve(ex, observations, database, "both")
+    return _choose_verified(ex, checked, programs, prices)
+
+
+def _choose_verified(ex, checked, programs, prices):
+    """Reuse the checked trials and schedules in a planner's incremental report."""
     route = solve(
         ex.assessment.report,
         _costed_options(ex, checked, programs, prices.workspace_bytes is not None),

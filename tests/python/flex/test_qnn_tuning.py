@@ -1,0 +1,138 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Exercise bounded native MS generation and one-count reporting for QNN alternatives."""
+
+import io
+
+import numpy as np
+import pytest
+from tvm import meta_schedule as ms
+from tvm.flex.dispatch import space, tuning
+from tvm.flex.dispatch.tuning import live
+
+from compiler_fixtures import fc, get_task
+from planning_fixtures import submit_fake
+from qnn_fixtures import COVER, dense_chain, execute, matrix
+
+
+def test_tuning_counts_one_winner_and_reports_covered_calls():
+    mod, x, ref = dense_chain()
+    base = matrix(mod)
+    config = space.Config(rules=("serial", "fused_local"), orders=("mn",))
+    planner = tuning.create(base, budget=24, config=config, seed=3)
+    ex = planner.extraction
+    assert set(p.task for p in planner.plan.initial) == set(ex.search_tasks)
+    assert len(planner.plan.initial) == 8
+    db = ms.database.MemoryDatabase()
+    winner = get_task(ex, "graph.option3")
+    ledger = planner.start()
+    for p in planner.plan.initial:
+        duration = 2 if p.task == winner.id and p.rule == "fused_local" else 5
+        ledger = submit_fake(planner, ledger, db, cost=duration)
+    report = planner.report(ledger, database=db)
+    result = report.selection.result
+    assert result.estimate.total_us == 2
+    assert report.graph.total_us == 2 and report.graph.peak_bytes == ref.nbytes + 4
+    assert {v.record for v in report.graph.calls.values()} == {
+        a.record for a in result.assignments.values()
+    }
+    assert [
+        r.cost_us for r in result.regions[0].candidates if r.id == "graph.base"
+    ] == pytest.approx([15])
+    assert {a.task for a in result.assignments.values()} == {winner.id}
+    stats = dict(
+        id=0,
+        name="local",
+        trials=2,
+        build_errors=0,
+        run_errors=0,
+        weight=1,
+        best_latency_ms=0.002,
+        flop=7640,
+        done=True,
+    )
+    view = live.capture(report, (live.Binding("local", (winner.id,)),), [stats])
+    assert view.scheduler[0].calls == COVER
+    assert view.scheduler[0].weight == 1
+    assert view.result.counts.trials == 8
+    assert live.Snapshot.from_json(view.to_json()) == view
+    text = view.render()
+    assert "call0,call1,call2 workers=1" in text
+    assert "qnn=direct" in text and "fused=bias_requantize" in text
+    assert "qnn=canonical" in text
+    assert ex.tasks[winner.id].weight == 1
+    graph = fc.select_graph(ex, report.selection.observations, database=db)
+    assert graph.total_us == 2 and graph.calls["call0"].temporary_bytes == 4
+    factory = fc.build(ex, graph, database=db)
+    np.testing.assert_array_equal(execute(factory, x=x)[0], ref)
+
+    saved = tuning.Report.from_json(report.to_json())
+    planner.resume(saved, database=db)
+    reloaded = tuning.replay(base, saved, database=db, expected_manifest=factory.flex_manifest)
+    np.testing.assert_array_equal(execute(reloaded, x=x)[0], ref)
+
+    rich = pytest.importorskip("rich.console")
+    output = io.StringIO()
+    rich.Console(file=output, width=180, color_system=None).print(view.table())
+    assert "direct" in output.getvalue() and "fused" in output.getvalue()
+
+
+def test_partial_evidence_reprices_graph_and_replays_cross_column_winner():
+    from dataclasses import replace
+    from qnn_fixtures import convolution_columns
+    from space_fixtures import observation
+
+    base, x, (ref,) = convolution_columns()
+    edge = "call2.0:NCHW->NHWC"
+    config = space.Config(rules=("serial", "fused_local"), orders=("mn",))
+    opts = dict(seed=3, budget=2, config=config)
+    planner = tuning.create(base, conversion_us={edge: 2}, **opts)
+    ex = planner.extraction
+    db = ms.database.MemoryDatabase()
+    initial = planner.report()
+    assert initial.graph.total_us is None and initial.graph.missing
+    records = []
+    for task, rule, cost in (
+        (get_task(ex, "graph.option2"), "fused_local", 4),
+        (get_task(ex, "graph.base", 3), "serial", 3),
+    ):
+        report = planner.spaces.for_task(task.id).generate()
+        candidate = next(c for c in report.candidates if c.rule == rule)
+        records.append(observation(db, planner.spaces, candidate, cost))
+    blocked = tuning.create(base, **opts).report(database=db, observations=records)
+    assert blocked.graph.total_us is None
+    with pytest.raises(ValueError, match="incomplete"):
+        tuning.replay(base, blocked, database=db)
+    report = planner.report(database=db, observations=records)
+    assert report.selection.result.estimate.total_us is None
+    assert report.graph.total_us == pytest.approx(9) and report.graph.charges == {edge: 2}
+    assert "Graph 9 us" in report.render()
+    assert "Graph 9 us" in live.capture(report).render()
+    assert "Complete extraction columns" in report.render()
+    saved = tuning.Report.from_json(report.to_json())
+    factory = tuning.replay(base, saved, database=db)
+    assert len(factory.flex_manifest.invocations) == 3
+    np.testing.assert_array_equal(execute(factory, x=x)[0], ref)
+    with pytest.raises(ValueError, match="inconsistent|stale"):
+        tuning.replay(base, replace(report, graph=replace(report.graph, total_us=3)), database=db)
+    with pytest.raises(ValueError, match="inconsistent|stale|plan"):
+        tuning.replay(
+            base,
+            replace(report, plan=replace(report.plan, prices=blocked.plan.prices)),
+            database=db,
+        )
