@@ -30,6 +30,7 @@ from ..._schema import _Node
 from ...workload import Edge
 from ..layouts import Conversion
 from ..model import Charge, Task
+from .affinity import UNBOUND, Affinity, placement
 
 
 class _Infeasible(ValueError):
@@ -43,8 +44,11 @@ class Prices(_Node):
     conversions: Mapping[str, float] = field(default_factory=dict)
     switches: Mapping[str, float] = field(default_factory=dict)
     workspace_bytes: Optional[int] = None
+    affinity: Optional[Affinity] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
+        if self.affinity and self.switches != self.affinity.prices:
+            raise ValueError("transition prices disagree with the binding samples")
         if self.workspace_bytes is not None and self.workspace_bytes < 0:
             raise ValueError("negative workspace budget")
         for table in (self.conversions, self.switches):
@@ -52,9 +56,17 @@ class Prices(_Node):
                 raise ValueError("transition prices must be positive microseconds")
 
 
-def placement(plan):
-    ids = ",".join(map(str, plan.cpu_ids)) if plan.cpu_ids is not None else "*"
-    return f"{plan.group}/{plan.threads}/{ids}"
+def _switch(prices, name, previous, current, incoming=None):
+    """Price a specific emitted bind or the final restoration exactly once."""
+    switch = previous + "->" + current
+    label = name + ":" + switch
+    if incoming is not None:
+        if previous != incoming:
+            raise _Infeasible(f"incoming placement {previous} does not match {incoming}")
+        return Charge(label, "switch", None, included=True)
+    if switch not in prices.switches:
+        raise _Infeasible(f"unpriced switch {switch}")
+    return Charge(label, "switch", prices.switches[switch])
 
 
 def _bytes(tensor):
@@ -156,6 +168,7 @@ class Option:
     cost: Fraction
     priority: int
     temporary_bytes: int
+    incoming: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -228,11 +241,17 @@ class Frontier:
             work = self.report.workloads[call.workload_id]
             task = option.task
             current = placement(task.execution)
-            if previous and previous != current:
-                switch = previous + "->" + current
-                if switch not in prices.switches:
-                    raise _Infeasible(f"unpriced switch {switch}")
-                charges.append(Charge(call.id + ":" + switch, "switch", prices.switches[switch]))
+            if prices.affinity:
+                if task.options.get("caller_only"):
+                    if previous is None:
+                        raise _Infeasible("unbound caller")
+                    current = previous
+                else:
+                    charges.append(
+                        _switch(prices, call.id, previous or UNBOUND, current, option.incoming)
+                    )
+            elif previous and previous != current:
+                charges.append(_switch(prices, call.id, previous, current))
             for edge, original, after in _inputs(call, work, task, self.source):
                 charges.append(_boundary(edge, layouts.get(edge, original), after, views, prices))
             edge = Edge(call.id, 0)
@@ -244,6 +263,8 @@ class Frontier:
             scratch = option.temporary_bytes
             previous = current
         else:
+            if prices.affinity and previous:
+                charges.append(_switch(prices, "outputs", previous, UNBOUND))
             for edge in self.report.outputs:
                 if edge in layouts:
                     charges.append(_boundary(edge, layouts[edge], self.source[edge], views, prices))
@@ -251,7 +272,7 @@ class Frontier:
         if prices.workspace_bytes is not None and peak > prices.workspace_bytes:
             raise _Infeasible("workspace exceeded")
         charges = tuple(c for c in charges if c)
-        value += sum(Fraction(str(c.us)) for c in charges)
+        value += sum(Fraction(str(c.us)) for c in charges if not c.included)
         next_state = (
             frozenset((e, fmt) for e, fmt in layouts.items() if self.last[e] > index),
             frozenset(v for v in views if self.last[v.edge] > index),

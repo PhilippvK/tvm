@@ -18,17 +18,19 @@
 """Join independently measured operator choices into one checked graph for replay."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Mapping, Optional
 
 from ..._schema import _Node
+from ...target.execution import ExecutionPlan
 from ..eligibility import check_variant
 from ..layouts import conversions
 from ..model import VERSION, Step, Variant, _Document, _digest
 from ..selection import _select, _step
+from .affinity import Affinity, Transition, placement
 from .history import Selection, _resolve
-from .routing import Option, Prices, layers, placement, solve, temporary_bytes
+from .routing import Option, Prices, layers, solve, temporary_bytes
 from .spatial import SpatialBinding, spatial_binding
 
 
@@ -41,6 +43,7 @@ class CallPick(_Node):
     record: str
     spatial: Optional[SpatialBinding]
     temporary_bytes: int
+    execution: Optional[ExecutionPlan] = field(default=None, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True)
@@ -57,13 +60,18 @@ class GraphSelection(_Document):
     version: int = VERSION
 
     def check_runtime(self):
-        """Check the selected unpinned pool on the launching thread before execution.
+        """Check pool capacity on the launching thread before execution.
 
         The graph's parallel loops use the runtime's current pool. Native
         callers must also verify runtime.NumThreads before launching.
         """
         import tvm
 
+        if self.prices.affinity:
+            needed = max(pick.execution.threads for pick in self.calls.values())
+            actual = tvm.get_global_func("runtime.NumThreads")()
+            if needed > actual:
+                raise ValueError(f"graph expects at least {needed} workers, found {actual}")
         required = {
             pick.spatial.execution.threads
             for pick in self.calls.values()
@@ -86,7 +94,19 @@ def _costs(name, known, values):
     return {key: values for key in known}
 
 
-def _prices(ex, conversion_us, switch_us, workspace_bytes):
+def _prices(ex, conversion_us, switch_us, workspace_bytes, transitions=None):
+    if ex.affinity_timing:
+        if switch_us is not None:
+            raise ValueError("use measured transitions instead of switch_us for a placed graph")
+        if conversion_us is not None:
+            raise ValueError("use operator observations for explicit cast and transpose calls")
+        rows = () if transitions is None else tuple(transitions)
+        if not all(isinstance(row, Transition) for row in rows):
+            raise ValueError("expected Transition observations")
+        affinity = Affinity(ex.affinity_timing, sorted(rows, key=lambda r: r.key))
+        return Prices({}, affinity.prices, workspace_bytes, affinity)
+    if transitions is not None:
+        raise ValueError("measured affinity transitions require a placed graph")
     switches = set()
     previous = set()
     report = ex.assessment.report
@@ -104,6 +124,7 @@ def _prices(ex, conversion_us, switch_us, workspace_bytes):
 def _costed_options(ex, checked, programs, limited):
     """Reuse the normal observation, task and resource rules at single-call granularity."""
     sizes = {}
+    incoming = {o.id: o.incoming for o in checked.observations}
     by_task = defaultdict(list)
     for review in checked.result.trials:
         by_task[review.trial.task].append(review)
@@ -127,8 +148,13 @@ def _costed_options(ex, checked, programs, limited):
             rows = sorted(
                 (r for r in by_task[task.id] if not r.reasons), key=lambda r: (r.cost, r.id)
             )
-            least = None
+            # A cheap inclusive observation from another predecessor cannot
+            # dominate a slower one that applies to the current path.
+            least = {}
             for row in rows:
+                source = incoming[row.id]
+                if source in least and (not limited or least[source] == 0):
+                    continue
                 detail, cost, _ = _step(task, step, [row], identity=task.schedule == "identity")
                 if cost is None:
                     continue
@@ -142,12 +168,14 @@ def _costed_options(ex, checked, programs, limited):
                     program = programs.get(detail.record, ex.tasks[task.id].dispatched[0])
                     sizes[key] = temporary_bytes(ex, task, program)
                 size = sizes[key]
-                if least is None or size < least:
+                if source not in least or size < least[source]:
                     out[call.id].append(
-                        Option(task, variant.id, detail.record, cost, variant.priority, size)
+                        Option(
+                            task, variant.id, detail.record, cost, variant.priority, size, source
+                        )
                     )
-                    least = size
-                if not limited or not least:
+                    least[source] = size
+                if not ex.affinity_timing and (not limited or not least[source]):
                     break
     return out
 
@@ -166,7 +194,14 @@ def _project(ex, route):
         spatial = None
         if work.op in ("conv2d", "depthwise_conv2d"):
             spatial = spatial_binding(ex, opt.variant, name)
-        picks[name] = CallPick(opt.variant, opt.task.id, opt.record, spatial, opt.temporary_bytes)
+        picks[name] = CallPick(
+            opt.variant,
+            opt.task.id,
+            opt.record,
+            spatial,
+            opt.temporary_bytes,
+            opt.task.execution if ex.affinity_timing else None,
+        )
         steps.append(Step(opt.task.id, (occ.id,)))
         primitives[variant_id, occ.id] = ex._primitives[opt.variant, occ.id]
     variant = Variant(variant_id, region.id, region.interface, steps, charges=route.charges)
@@ -180,6 +215,12 @@ def _project(ex, route):
 def _resolve_graph(ex, observations, database, prices):
     if not ex.independent:
         raise ValueError("extract with per_call to request independent graph choices")
+    if (ex.deployment is not None) != (prices.affinity is not None):
+        raise ValueError("stale placement timing contract")
+    if prices.affinity:
+        if prices.conversions:
+            raise ValueError("unexpected conversion prices for placed graph")
+        prices.affinity.validate(ex, layers(ex.assessment.report, ex.study))
     checked, programs = _resolve(ex, observations, database, "both")
     route = solve(
         ex.assessment.report,
@@ -207,7 +248,7 @@ def _resolve_graph(ex, observations, database, prices):
         _digest("choices", ex.study),
         prices,
         picks,
-        {c.id: c.us for c in route.charges},
+        {c.id: c.us for c in route.charges if not c.included},
         float(route.cost),
         route.peak,
         plan,
@@ -223,6 +264,7 @@ def select_graph(
     conversion_us=None,
     switch_us=None,
     workspace_bytes=None,
+    transitions=None,
 ):
     """Choose one measured implementation per original call across the whole graph.
 
@@ -230,10 +272,14 @@ def select_graph(
     names individual conversions or placement transitions. Missing prices forbid
     those transitions. Live workspace includes produced values, cached views
     and simultaneous scratch, excluding external inputs and offline parameters.
+
+    For a deployed chain, supply observe_transition results. Separate operator
+    times require a price for each bind, including entry and same-group binds.
+    Inclusive records must match their predecessor. Both require a final reset.
     """
     if not extraction.independent:
         raise ValueError("extract with per_call to request independent graph choices")
-    prices = _prices(extraction, conversion_us, switch_us, workspace_bytes)
+    prices = _prices(extraction, conversion_us, switch_us, workspace_bytes, transitions)
     return _resolve_graph(extraction, observations, database, prices)[0]
 
 

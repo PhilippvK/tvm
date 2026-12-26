@@ -17,7 +17,7 @@
 
 """Finite implementation choices at fixed, disjoint Relay boundaries."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Optional, Tuple
 
 from ..._schema import _Node
@@ -32,8 +32,23 @@ class Implementation(_Node):
     kernel: Optional[str] = None
     layout: Optional[ConvLayout] = None
     im2col: Optional[Im2Col] = None
+    cpu_ids: Optional[Tuple[int, ...]] = field(default=None, metadata={"omit_none": True})
+
+    @property
+    def compute_key(self):
+        """Two placements may share the same unscheduled input TIR."""
+        return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.cpu_ids is not None:
+            if not self.kernel:
+                raise ValueError("per-implementation placement requires a kernel")
+            if (
+                not self.cpu_ids
+                or min(self.cpu_ids) < 0
+                or len(set(self.cpu_ids)) != len(self.cpu_ids)
+            ):
+                raise ValueError("expected distinct nonnegative CPU IDs")
         if self.kernel is not None:
             _required(self, "kernel")
             if self.im2col is not None:

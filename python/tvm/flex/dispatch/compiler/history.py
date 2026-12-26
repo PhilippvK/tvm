@@ -17,7 +17,7 @@
 
 """Join a versioned evidence manifest to native, read-only MetaSchedule history."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional, Tuple
 
 import tvm
@@ -28,6 +28,7 @@ from ..model import VERSION, Trial, _Document, _digest, _unique
 from ..records import review
 from ..result import Result
 from ..selection import select as _select
+from .affinity import incoming_key
 from .extraction import _tir_digest
 from .kernel import checked_binding
 from .spatial import patch_schedule
@@ -41,6 +42,7 @@ class Observation(_Document):
     trial: Trial
     native: Optional[str]
     version: int = VERSION
+    incoming: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     @property
     def id(self):
@@ -102,11 +104,14 @@ def observe(
     features=None,
     compile_us=0,
     tuning_us=0,
+    incoming=None,
 ):
     """Bind external correctness evidence to a native record or the fixed TOPI baseline.
 
     This operation neither measures nor accepts the record. Selection replays the
     native trace and independently compares its task, argument and target evidence.
+    An inclusive placement observation must name the previous binding task
+    (or UNBOUND at graph entry). Omit incoming for a caller-only conversion.
     """
     task = next((t for t in extraction.study.tasks if t.id == task_id), None)
     if task is None:
@@ -119,8 +124,12 @@ def observe(
         if record is not None or run_secs is None:
             raise ValueError("a fixed control requires run_secs without a history record")
         ref, trace, samples = None, ("FixedTOPI",), tuple(run_secs)
+    incoming = incoming_key(extraction, task, incoming)
     if trial_id is None:
-        trial_id = "obs." + _digest("observation", (task_id, ref, samples))[:24]
+        identity = (task_id, ref, samples)
+        if incoming is not None:
+            identity += (incoming,)
+        trial_id = "obs." + _digest("observation", identity)[:24]
     if context is None:
         context = (
             task.space
@@ -144,7 +153,7 @@ def observe(
         compile_us=compile_us,
         tuning_us=tuning_us,
     )
-    return Observation(trial, ref)
+    return Observation(trial, ref, incoming=incoming)
 
 
 def _read(database, observations):
@@ -180,6 +189,9 @@ def _admitted(ex, task, record):
 
 def _issues(ex, task, observation, record, group):
     trial = observation.trial
+    needs_binding = ex.affinity_timing == "inclusive" and not task.options.get("caller_only")
+    if (observation.incoming is not None) != needs_binding:
+        yield "incoming_placement"
     if not task.use_meta_schedule:
         if observation.native or trial.trace != ("FixedTOPI",):
             yield "unexpected_history"

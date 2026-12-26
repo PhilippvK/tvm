@@ -80,6 +80,8 @@ class Extraction:
     tune_panels: bool = False
     # (physical task, native trace digest) -> expected scheduled program.
     llvm_admissions: Optional[Mapping[Tuple[str, str], str]] = None
+    # Timing contract is also part of each placed task's digest.
+    affinity_timing: Optional[str] = None
 
 
 def _tir_digest(mod):
@@ -138,6 +140,10 @@ def _bind(
         )
     if grouped:
         execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
+        if "affinity_timing" in options:
+            work = assessment.report.workloads[occurrence.workload_id]
+            if work.op in ("cast", "transpose"):
+                options["caller_only"] = True
         if patch and scratch + private * execution.threads > resources.scratch_bytes:
             raise ValueError("insufficient scratch for gathered patches")
         if mode in ("panel", "identity"):
@@ -319,6 +325,7 @@ def extract(
     call_cpu_ids=None,
     tune_panels=False,
     patch_panels=None,
+    affinity_timing=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
 
@@ -352,6 +359,11 @@ def extract(
     (before constant folding) to ordered subsets of their eligible CPUs.
     Omitted calls use the family default. Scalar calls use a single CPU.
     Placement is part of task identity and checked again on replay.
+
+    For a deployed dense chain, use per_call with tune_panels=True and
+    Implementation(kernel, cpu_ids=...). Set affinity_timing to "separate"
+    for operator bodies timed after binding or "inclusive" for observations timed with
+    a specific incoming binding. Both require a measured final pool reset.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
@@ -364,9 +376,24 @@ def extract(
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
     groups = tuple(groups)
     if per_call is not None:
-        if groups or deployment is not None or conversion_us is not None:
+        if groups or conversion_us is not None:
             raise ValueError("per_call needs independent choices and costs at graph selection")
         groups = (independent_group(source, per_call),)
+    placed = deployment is not None and per_call is not None
+    if placed:
+        if not tune_panels or patch_panels:
+            raise ValueError("placed choices require dense panel search")
+        if call_cpu_ids is not None:
+            raise ValueError("use Implementation.cpu_ids instead of call_cpu_ids for per_call")
+        if affinity_timing not in ("separate", "inclusive"):
+            raise ValueError("set affinity_timing to separate or inclusive for a placed graph")
+    elif affinity_timing is not None or any(
+        impl.cpu_ids is not None
+        for group in groups
+        for alternative in group.alternatives
+        for impl in alternative.implementations
+    ):
+        raise ValueError("per-implementation placement requires per_call and a CPU deployment")
     if type(tune_panels) is not bool or (tune_panels and deployment is None):
         raise ValueError("panel search requires a verified CPU deployment")
     from .x60_patch import requests, implementation
@@ -376,7 +403,11 @@ def extract(
     if resources is None:
         resources = Resources(a.resolution.runtime.mode, 1, 0)
     if deployment is not None:
-        if not isinstance(deployment, CPUDeployment) or executor.name != "graph" or groups:
+        if (
+            not isinstance(deployment, CPUDeployment)
+            or executor.name != "graph"
+            or (groups and not placed)
+        ):
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
         if (tune_panels or patches) and any(
@@ -394,7 +425,11 @@ def extract(
     )
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
-    if deployment is not None:
+    if placed:
+        from .affinity import check_chain
+
+        check_chain(a, specs, resources)
+    elif deployment is not None:
         selected = []
         for r, choices in specs:
             (default,) = (opt for opt in choices if opt.control == "default")
@@ -421,6 +456,8 @@ def extract(
     # Even if two different original graphs normalize to identical primitives,
     # their observational assumptions remain bound to the source they came from.
     options_for_task = dict(config)
+    if placed:
+        options_for_task["affinity_timing"] = affinity_timing
     if source.folded:
         options_for_task["original_source"] = source.digest
     calls = {
@@ -436,7 +473,7 @@ def extract(
         for region, options in specs:
             for opt in options:
                 for name, impl in zip(region.calls, opt.implementations):
-                    key = (name, impl.to_json())
+                    key = (name, impl.compute_key)
                     if key not in bodies:
                         bodies[key] = primitive(
                             calls[name],
@@ -464,20 +501,23 @@ def extract(
             vid = f"{region.id}.{opt.id}"
             steps = []
             for name, impl in zip(region.calls, opt.implementations):
-                p, native = components[name, impl.to_json()]
+                p, native = components[name, impl.compute_key]
+                mode = opt.mode(impl)
+                if tune_panels and not opt.control:
+                    mode = "panel" if impl.kernel else "fixed"
                 t = _bind(
                     a,
                     occurrences[name],
                     native,
                     p,
                     impl,
-                    "panel" if tune_panels and not opt.control else opt.mode(impl),
+                    mode,
                     abi,
                     numerical,
                     reuse_proof,
                     options_for_task,
                     resources,
-                    call_cpu_ids.get(names[name]),
+                    impl.cpu_ids or call_cpu_ids.get(names[name]),
                     patches.get(names[name]),
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
@@ -504,7 +544,7 @@ def extract(
                 # The cutoff belongs to the complete alternative, including tiny components.
                 flops = sum(estimate_tir_flops(programs[s.task].dispatched[0]) for s in steps)
                 if include_simple_tasks or flops >= 100:
-                    search.update(s.task for s in steps)
+                    search.update(s.task for s in steps if tasks[s.task].use_meta_schedule)
     if isinstance(conversion_us, Mapping) and set(conversion_us) - edges.keys():
         raise ValueError("cost for an unknown conversion")
     study = Study(snap, [r for r, _ in specs], tuple(tasks.values()), variants)
@@ -524,6 +564,7 @@ def extract(
     return Extraction(
         source=source,
         independent=per_call is not None,
+        affinity_timing=affinity_timing,
         deployment=deployment,
         tune_panels=tune_panels,
         call_cpu_ids=call_cpu_ids,
