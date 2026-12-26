@@ -122,7 +122,15 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
             anchor = name == step.calls[0] or "fusion" not in task.options
             if anchor and task.packing and calls[name].weight is None:
                 yield "packing"
-            if task.kernel is not None:
+            if "crt" in task.options:
+                from .compiler.crt import validate
+
+                try:
+                    work = assessment.report.workloads[calls[name].workload_id]
+                    validate(assessment.resolution, available, task, work)
+                except (TypeError, ValueError, KeyError) as err:
+                    yield f"crt: {err}"
+            elif task.kernel is not None:
                 if task.layout:
                     from ..target.legality import _layer
 

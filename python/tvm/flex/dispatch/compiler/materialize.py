@@ -159,6 +159,10 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
             call, occurrence, assessment, graph, constants, impl.layout, target, runtime, config
         )
     work = assessment.report.workloads[occurrence.workload_id]
+    if impl.crt is not None:
+        from .crt import make
+
+        return make(call, occurrence, work, constants, impl.crt, assessment.resolution)
     if impl.im2col is not None:
         from .im2col import make
 

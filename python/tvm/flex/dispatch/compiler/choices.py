@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 
 from ..._schema import _Node
 from .spatial import Im2Col, PatchPanel
+from .crt import CRTContraction
 from ..model import CONTROLS, ActivationLayout, ConvLayout, Region, _calls, _required, _unique
 
 
@@ -37,13 +38,29 @@ class Implementation(_Node):
     qnn: Optional[str] = field(default=None, metadata={"omit_none": True})
     fuse: Optional[str] = field(default=None, metadata={"omit_none": True})
     patch: Optional[PatchPanel] = field(default=None, metadata={"omit_none": True})
+    crt: Optional[CRTContraction] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
         """Two placements may share the same unscheduled input TIR."""
+        if self.crt:
+            return replace(self, crt=replace(self.crt, launch=0)).to_json()
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.crt and any(
+            (
+                self.kernel,
+                self.layout,
+                self.im2col,
+                self.cpu_ids,
+                self.activation,
+                self.qnn,
+                self.fuse,
+                self.patch,
+            )
+        ):
+            raise ValueError("use the CRT descriptor for the whole implementation")
         if self.patch and any(
             (self.kernel, self.layout, self.im2col, self.activation, self.qnn, self.fuse)
         ):
@@ -102,7 +119,7 @@ class Alternative(_Node):
         return self.id if self.id in CONTROLS else None
 
     def mode(self, impl):
-        if self.control == "default":
+        if impl.crt or self.control == "default":
             return "fixed"
         if self.control == "trivial":
             return "identity"

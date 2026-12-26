@@ -30,6 +30,7 @@ from ..model import VERSION, Step, Variant, _Document, _digest
 from ..selection import _select, _step
 from .affinity import Affinity, Transition, placement
 from .history import Selection, _resolve
+from .crt import CRTContraction
 from .routing import Option, Prices, layers, solve, temporary_bytes
 from .spatial import SpatialBinding, spatial_binding
 
@@ -45,6 +46,7 @@ class CallPick(_Node):
     temporary_bytes: int
     execution: Optional[ExecutionPlan] = field(default=None, metadata={"omit_none": True})
     covered: Optional[Tuple[str, ...]] = field(default=None, metadata={"omit_none": True})
+    crt: Optional[CRTContraction] = field(default=None, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True)
@@ -166,7 +168,9 @@ def _costed_options(ex, checked, programs, limited):
                 if cost is None:
                     continue
                 key = (
-                    checked.scheduled.get(detail.record, task.tir),
+                    task.digest
+                    if "crt" in task.options
+                    else checked.scheduled.get(detail.record, task.tir),
                     task.execution.threads,
                     task.scratch_bytes,
                     task.private_bytes,
@@ -219,8 +223,9 @@ def _project(ex, route):
                 opt.record,
                 spatial,
                 opt.temporary_bytes if cid == anchor else 0,
-                opt.task.execution if ex.affinity_timing else None,
+                opt.task.execution if ex.affinity_timing or "crt" in opt.task.options else None,
                 covered,
+                CRTContraction(**opt.task.options["crt"]) if "crt" in opt.task.options else None,
             )
         steps.append(Step(opt.task.id, opt.calls))
         primitives[variant_id, anchor] = ex._primitives[opt.variant, anchor]

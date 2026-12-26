@@ -164,6 +164,13 @@ def _bind(
         options["im2col"] = impl.im2col.to_dict()
         scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
     execution = None
+    if impl.crt:
+        from .crt import bind
+
+        work = assessment.report.workloads[occurrence.workload_id]
+        execution, private = bind(assessment.resolution, resources, work, impl.crt)
+        kernel = impl.crt.kernel
+        options["crt"] = impl.crt.to_dict()
     if patch:
         from .x60_patch import scratch as panel_scratch, _entry
 
@@ -247,6 +254,14 @@ def _pool(groups, independent, state, resources, executor, target, config):
         for impl in alternative.implementations
         if impl.im2col and impl.im2col.workers > 1
     }
+    if any(
+        impl.crt for group in groups for opt in group.alternatives for impl in opt.implementations
+    ):
+        from .crt import check_pool
+
+        if workers:
+            raise ValueError("CRT contractions cannot use a native thread pool")
+        return check_pool(state, resources, executor, target, config, independent)
     if not workers:
         if state.threads != 1:
             raise ValueError(
@@ -383,6 +398,8 @@ def extract(
     IDs to independent implementations in addition to the direct baseline.
     Use select_graph for this mode, providing boundary costs at selection.
     For parallel local patches use the full unpinned native thread pool.
+    For C/AOT and an explicit CRT pool use Implementation(crt=CRTContraction(...))
+    with per_call. Launch counts 0, 1 and 2 mean caller, one task and a pinned pair.
     Call GraphSelection.check_runtime on the executing thread before launch.
     Conversion prices for fixed groups may be a fixed
     duration in microseconds or a mapping by Conversion.id. Unpriced work
@@ -438,6 +455,13 @@ def extract(
     if spatial and not placed:
         raise ValueError("spatial patch choices require per_call and a CPU deployment")
     if placed:
+        if any(
+            impl.crt
+            for group in groups
+            for opt in group.alternatives
+            for impl in opt.implementations
+        ):
+            raise ValueError("CRT contractions cannot use CPUDeployment")
         if spatial == tune_panels or patch_panels is not None:
             raise ValueError("choose either dense panel search or fixed per_call patch panels")
         if call_cpu_ids is not None:
@@ -517,6 +541,10 @@ def extract(
         specs = selected
     # Even if two different original graphs normalize to identical primitives,
     # their observational assumptions remain bound to the source they came from.
+    if config.get("tir.aot_require_parallel_num_tasks"):
+        from .crt import stack_threshold
+
+        config["tir.max_stack_alloca"] = stack_threshold(a.report, specs, resources)
     options_for_task = dict(config)
     if placed:
         options_for_task["affinity_timing"] = affinity_timing

@@ -68,6 +68,7 @@ class _Materializer:
         source_names = {live: name for name, live in ex.source.preserved.items()}
         cpu_ids = placements(ex.call_cpu_ids, ex.source, ex.deployment)
         self.programs = {}
+        self.tasks = tasks
         abi = _abi(ex.target, ex.executor, ex.runtime)
         if any(t.abi != abi for t in tasks.values()):
             raise ValueError("stale executor, target or runtime ABI")
@@ -161,6 +162,11 @@ class _Materializer:
                             program = panel_program(ex, task, original, ids, scheduled=replay)
                     else:
                         program = fixed_program(ex, task, original, ids)
+                    scheduled = _tir_digest(program)
+                elif "crt" in task.options:
+                    from .crt_lower import lower
+
+                    program = lower(ex, task, original)
                     scheduled = _tir_digest(program)
                 elif choice:
                     program = replayed[choice.id]
@@ -274,6 +280,10 @@ class _Materializer:
                 continue
             work = report.workloads[call.workload_id]
             function, args, layout, region, use = self.bindings[call.id]
+            if "crt" in self.tasks[use.task].options:
+                from .crt_lower import check_operands
+
+                check_operands(ex, self.tasks[use.task], call, graph.arrays, args)
             activation = isinstance(layout, ActivationLayout)
             data_index = layout.index if activation else 0
             inputs = []

@@ -102,6 +102,10 @@ def temporary_bytes(ex, task, program):
     # is the search capacity. Count the actual activation packing allocation
     # in the replacement TIR that will be emitted for this particular record.
     placed = ex.affinity_timing and task.kernel and task.schedule in ("fixed", "panel")
+    if "crt" in task.options:
+        from .crt_lower import lower
+
+        program = lower(ex, task, ex.tasks[task.id].dispatched[0])
     if placed:
         from .panel_search import panel_program
         from .parallel import fixed_program

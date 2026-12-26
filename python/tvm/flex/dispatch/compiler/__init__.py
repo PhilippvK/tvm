@@ -24,6 +24,7 @@ from .panel_search import PanelSchedule, panel_context
 from .kernel import kernel_trace
 from .fusion import fused_trace
 from .choices import Alternative, Group, Implementation
+from .crt import CRTContraction, build_crt_candidate
 from .source import SourceMap
 from .audit import Invocation, Manifest, PatchEpilogue
 from .parallel import CPUDeployment, run_grouped

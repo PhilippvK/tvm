@@ -160,7 +160,9 @@ def spatial_binding(ex, variant, call):
         conv_geometry(work),
         source,
         task.layout or source,
-        spec.mode if spec else "kernel" if task.kernel else "direct",
+        task.options["crt"]["method"]
+        if "crt" in task.options
+        else (spec.mode if spec else "kernel" if task.kernel else "direct"),
         spec,
         zero[0] if zero and len(zero) == 1 else None,
         shape,
