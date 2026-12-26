@@ -138,6 +138,8 @@ def _costed_options(ex, checked, programs, limited):
     for call, _, choices in layers(ex.assessment.report, ex.study):
         out[call.id] = []
         for variant, step, task in choices:
+            if variant.control and checked.result.baseline not in ("both", variant.control):
+                continue
             item = replace(variant, steps=(step,))
             if any(
                 check_variant(
@@ -227,7 +229,7 @@ def _project(ex, route):
     return replace(ex, study=study, _primitives=MappingProxyType(primitives)), picks
 
 
-def _resolve_graph(ex, observations, database, prices):
+def _resolve_graph(ex, observations, database, prices, baseline):
     if not ex.independent:
         raise ValueError("extract with per_call to request independent graph choices")
     if (ex.deployment is not None) != (prices.affinity is not None):
@@ -236,7 +238,7 @@ def _resolve_graph(ex, observations, database, prices):
         if prices.conversions:
             raise ValueError("unexpected conversion prices for placed graph")
         prices.affinity.validate(ex, layers(ex.assessment.report, ex.study))
-    checked, programs = _resolve(ex, observations, database, "both")
+    checked, programs = _resolve(ex, observations, database, baseline)
     return _choose_verified(ex, checked, programs, prices)
 
 
@@ -253,6 +255,7 @@ def _choose_verified(ex, checked, programs, prices):
         ex.assessment,
         selected.study,
         [r.trial for r in checked.result.trials],
+        baseline=checked.result.baseline,
         route_records=records,
     )
     if result.estimate.total_us != float(route.cost):
@@ -283,8 +286,12 @@ def select_graph(
     switch_us=None,
     workspace_bytes=None,
     transitions=None,
+    baseline="both",
 ):
     """Choose one measured implementation per original call across the whole graph.
+
+    The baseline enables the default, trivial, or both controls even when
+    observations for all controls are available.
 
     A scalar price applies to every eligible boundary of that kind. A mapping
     names individual conversions or placement transitions. Missing prices forbid
@@ -299,14 +306,14 @@ def select_graph(
     if not extraction.independent:
         raise ValueError("extract with per_call to request independent graph choices")
     prices = _prices(extraction, conversion_us, switch_us, workspace_bytes, transitions)
-    return _resolve_graph(extraction, observations, database, prices)[0]
+    return _resolve_graph(extraction, observations, database, prices, baseline)[0]
 
 
 def replay_graph(ex, selection, database):
     if selection.design != _digest("choices", ex.study) or selection.plan.source != ex.source:
         raise ValueError("stale graph design, source or target")
     current, selected, programs = _resolve_graph(
-        ex, selection.plan.observations, database, selection.prices
+        ex, selection.plan.observations, database, selection.prices, selection.plan.result.baseline
     )
     if current != selection:
         raise ValueError("cannot reproduce saved graph choices")

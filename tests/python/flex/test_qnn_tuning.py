@@ -274,3 +274,37 @@ def test_switch_costs_use_physical_fused_boundaries_only():
     assert {charge.id: charge.us for charge in option.charges} == dict.fromkeys(graph.charges)
     with pytest.raises(ValueError, match="unpriced switch"):
         fc.select_graph(base, records, database=db)
+
+
+@pytest.mark.parametrize("baseline", ["default", "trivial"])
+def test_graph_replay_excludes_disabled_control_history(baseline):
+    from compiler_fixtures import native
+    from space_fixtures import observation
+
+    mod, x, ref = dense_chain()
+    base = matrix(mod)
+    config = space.Config(rules=("serial", "fused_local"), orders=("mn",))
+    planner = tuning.create(base, budget=20, config=config, seed=3, baseline=baseline)
+    ex = planner.extraction
+    db = ms.database.MemoryDatabase()
+    task = get_task(ex, "graph.option3")
+    candidates = planner.spaces.for_task(task.id).generate().candidates
+    fused = next(c for c in candidates if c.rule == "fused_local")
+    records = [observation(db, planner.spaces, fused, 7)]
+    # Loading a database with cheaper but disabled controls must not enable them.
+    for i in range(3):
+        fixed = get_task(ex, "graph.default", i)
+        trivial = get_task(ex, "graph.trivial", i)
+        samples = [4e-6 if baseline == "default" else 1e-6] * 2
+        records.append(fc.observe(ex, fixed.id, run_secs=samples, correct=True, launch_ok=True))
+        records.append(native(db, ex, trivial, 4 if baseline == "trivial" else 1))
+    report = planner.report(database=db, observations=records)
+    assert report.selection.result.estimate.total_us == 7
+    assert report.graph.total_us == 7
+    assert report.graph.calls["call0"].covered == COVER
+    choice = fc.select_graph(ex, records, database=db, baseline=baseline)
+    assert choice.total_us == 7 and choice.plan.result.baseline == baseline
+    assert fc.select_graph(ex, records, database=db).total_us == 3
+    factory = fc.build(ex, choice, database=db)
+    rebuilt = tuning.replay(base, report, database=db, expected_manifest=factory.flex_manifest)
+    np.testing.assert_array_equal(execute(rebuilt, x=x)[0], ref)
