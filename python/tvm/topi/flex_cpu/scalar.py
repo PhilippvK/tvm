@@ -19,6 +19,7 @@
 
 from tvm import te, tir
 from ..utils import get_const_int
+from .qnn import center
 
 
 def schedule(outs):
@@ -26,7 +27,7 @@ def schedule(outs):
     return te.create_schedule([out.op for out in outs])
 
 
-def dense(data, weight, out_dtype):
+def dense(data, weight, out_dtype, *, zero_points=None):
     """Last-axis contraction of data with a row-major [N, K] matrix."""
     if len(data.shape) < 2 or len(weight.shape) != 2:
         raise ValueError("flex_cpu dense requires data of rank >= 2 and a matrix")
@@ -36,9 +37,13 @@ def dense(data, weight, out_dtype):
     def compute(*index):
         a = data[index[:-1] + (k,)]
         b = weight[index[-1], k]
+        if zero_points is not None:
+            a = center(a, zero_points[0], 0)
+            b = center(b, zero_points[1], index[-1])
         return te.sum(a.astype(out_dtype) * b.astype(out_dtype), axis=k)
 
-    return te.compute(shape, compute, name="flex_dense", tag="flex_cpu.dense")
+    name = "dense" if zero_points is None else "qnn_dense"
+    return te.compute(shape, compute, name="flex_" + name, tag="flex_cpu." + name)
 
 
 def conv2d_variant(data, weight, data_layout, kernel_layout, out_layout, groups):

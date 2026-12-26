@@ -123,6 +123,8 @@ def _bind(
     kernel = patch.kernel if patch else impl.kernel
     grouped = isinstance(assessment.resolution, GroupResolution)
     options = dict(config, physical_workload=expr.physical) if impl.layout else dict(config)
+    if expr.direct:
+        options["direct_qnn"] = expr.direct
     scratch = private = 0
     if impl.im2col is not None:
         from .spatial import check_initializer
@@ -193,6 +195,7 @@ def _bind(
         private_bytes=private,
         layout=impl.layout,
         activation=impl.activation,
+        canonicalize=expr.direct is None,
     )
     return replace(task, id=f"{kernel or 'scalar'}.{mode}.{task.digest[:16]}")
 
@@ -270,7 +273,11 @@ def _infer_one(item):
     """Infer a self-contained primitive independently of its siblings."""
     fn = item.function
     # A Sequential at opt_level=0 would silently skip the two QNN passes.
-    if isinstance(fn.body, relay.Call) and str(fn.body.op.name).startswith("qnn."):
+    if (
+        not item.direct
+        and isinstance(fn.body, relay.Call)
+        and str(fn.body.op.name).startswith("qnn.")
+    ):
         mod = tvm.IRModule({"main": fn})
         for transform in (
             relay.transform.InferType(),
@@ -343,7 +350,8 @@ def extract(
     duration in microseconds or a mapping by Conversion.id. Unpriced work
     is unmeasured. The returned search filter never drops a required step.
     disable_qnn_legalize controls target legalization of dense and conv2d
-    together. QNN canonicalization is mandatory. By default inherit the
+    together. Canonicalize unless the individual contraction requests
+    Implementation(qnn="direct"). By default inherit the
     surrounding rounding and legalization flags in a private pass context.
 
     Set tune_panels=True to expose checked X60 schedules alongside the

@@ -37,6 +37,7 @@ class Primitive:
     arguments: Tuple[object, ...]
     packing: Optional[str]
     physical: Optional[str]
+    direct: Optional[dict] = None
 
 
 def _parameter(index, expr):
@@ -56,6 +57,18 @@ class _LiftConstants(relay.ExprMutator):
         super().__init__()
         self.parameters = list(parameters)
         self.arguments = list(arguments)
+
+    def visit_call(self, call):
+        if getattr(call.op, "name", "") in ("qnn.dense", "qnn.conv2d"):
+            # Preserve scalar zero-point literals for a genuine raw signed dot.
+            args = [
+                a
+                if i in (2, 3) and isinstance(a, relay.Constant) and not a.data.shape
+                else self.visit(a)
+                for i, a in enumerate(call.args)
+            ]
+            return relay.Call(call.op, args, call.attrs, call.type_args, call.span)
+        return super().visit_call(call)
 
     def visit_constant(self, const):
         # Also lift scalars. A zero-dimensional TE compute would otherwise
@@ -151,6 +164,7 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
         return make(call, occurrence, work, constants, impl.im2col)
     state = assessment.resolution
     packing = None
+    direct = None
     if kernel_id is None:
         # Keep QNN scales and zero points in the body until canonicalization.
         # Data and weights stay explicit so a constant can be packed or shared.
@@ -170,7 +184,12 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
         attrs = call.attrs
         if impl.activation:
             attrs = _remap_activation(call, impl.activation, params, args)
-        body = relay.Call(call.op, params + metadata, attrs, call.type_args, call.span)
+        if impl.qnn:
+            from .qnn import reduction
+
+            body, direct = reduction(call, work, params, metadata)
+        else:
+            body = relay.Call(call.op, params + metadata, attrs, call.type_args, call.span)
     else:
         layer = next(layer for layer in assessment.layers if layer.occurrence_id == occurrence.id)
         candidate = next((c for c in layer.candidates if c.kernel_id == kernel_id), None)
@@ -194,7 +213,7 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
         params = [data, weight]
         body = packed_call(data, view, state, candidate, kernel, work, call.span)
     fn = relay.Function(params, body)
-    return Primitive(fn, tuple(args), packing, work.id)
+    return Primitive(fn, tuple(args), packing, work.id, direct)
 
 
 def conversion_primitive(report, conversion):

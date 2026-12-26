@@ -111,3 +111,45 @@ def layouts(mod, target, requests, **kwargs):
         work = report.workloads[call.workload_id]
         per_call[call.id] = [fc.Implementation(layout=d.conv_layout(work, *spec))]
     return extract(mod, target=target, per_call=per_call, pass_config=DOUBLE, **kwargs)
+
+
+def dense(
+    *,
+    zero=-5,
+    weight_zero=0,
+    vector=False,
+    shared=False,
+    k=7,
+    n=5,
+    m=3,
+    dynamic=False,
+    dtype="int8",
+    scale=0.25,
+):
+    """Odd matrix, scalar or per-column metadata and repeated operands."""
+    x = (np.arange(m * k) * 131 % 256 - 128).reshape(m, k).astype(dtype)
+    w = (np.arange(n * k) * 47 % 256 - 128).reshape(n, k).astype(dtype)
+    x_var = relay.var("x", shape=x.shape, dtype=dtype)
+    feed = {"x": x}
+    if dynamic:
+        weights = relay.var("w", shape=w.shape, dtype=dtype)
+        feed["w"] = w
+    else:
+        weights = relay.const(w)
+    ws = np.array([scale / (i + 1) for i in range(n)], dtype="float32") if vector else float(scale)
+    wz = np.broadcast_to(weight_zero, (n,)).astype("int32").copy() if vector else int(weight_zero)
+    sx = relay.const(scale)
+    zx = relay.const(zero)
+    y = relay.qnn.op.dense(
+        x_var,
+        weights,
+        zx,
+        zx if shared else relay.const(wz),
+        sx,
+        sx if shared else relay.const(ws),
+        units=n,
+        out_dtype="int32",
+    )
+    offsets = np.broadcast_to(zero if shared else wz, (n,)).astype("int64")
+    ref = (x.astype("int64") - zero) @ (w.astype("int64") - offsets[:, None]).T
+    return tvm.IRModule.from_expr(y), feed, ref

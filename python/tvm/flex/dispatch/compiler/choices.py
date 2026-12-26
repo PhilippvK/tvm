@@ -34,6 +34,7 @@ class Implementation(_Node):
     im2col: Optional[Im2Col] = None
     cpu_ids: Optional[Tuple[int, ...]] = field(default=None, metadata={"omit_none": True})
     activation: Optional[ActivationLayout] = field(default=None, metadata={"omit_none": True})
+    qnn: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
@@ -41,6 +42,10 @@ class Implementation(_Node):
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.qnn is not None and (
+            self.qnn != "direct" or self.kernel or self.im2col or self.activation
+        ):
+            raise ValueError("direct QNN requires an independent scalar contraction")
         if self.activation and (self.kernel or self.layout or self.im2col):
             raise ValueError("an activation layout is only valid on a scalar intermediate")
         if self.cpu_ids is not None:

@@ -82,6 +82,23 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
         )
         if bindings != task.bindings:
             yield "binding"
+        if "direct_qnn" in task.options or not task.canonicalize:
+            from .compiler.qnn import contract
+
+            anchor = calls[step.calls[0]]
+            work = assessment.report.workloads[anchor.workload_id]
+            try:
+                view = physical_workload(work, task.layout)
+                expected = contract(view, anchor.weight is not None)
+                if (
+                    task.canonicalize
+                    or task.kernel
+                    or task.activation
+                    or task.options.get("direct_qnn") != expected
+                ):
+                    yield "direct_qnn"
+            except ValueError:
+                yield "direct_qnn"
         yield from _execution(assessment.resolution, available, task)
         for name in step.calls:
             layer = layers[name]
