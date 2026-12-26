@@ -18,6 +18,7 @@
 """Host-only placement, measurement contracts and joint X60 dispatch."""
 
 from dataclasses import replace
+from itertools import product
 
 import numpy as np
 import pytest
@@ -375,3 +376,91 @@ def test_one_candidate_keeps_other_sites_fixed(tmp_path):
         assert prims[name][2] == task.execution.cpu_ids
         assert prims[other][0].variant == "graph.default"
         assert all(r.record is None for r, _, _ in prims.values())
+
+
+def test_three_dense_costs_against_enumeration(tmp_path):
+    """Check all 27 routes independently under directed and missing prices."""
+    n = 32
+    x = relay.var("x", shape=(n, n), dtype="int8")
+    w = np.arange(n * n, dtype=np.int8).reshape(n, n)
+    first = relay.nn.dense(x, relay.const(w), out_dtype="int32")
+    mid = relay.nn.dense(relay.cast(first, "int8"), relay.const(w + 1), out_dtype="int32")
+    last = relay.nn.dense(relay.cast(mid, "int8"), relay.const(w + 2), out_dtype="int32")
+    sites = ("call0", "call2", "call4")
+    mod = tvm.IRModule.from_expr(relay.Tuple([first, last, first]))
+    ex = extract(tmp_path, mod=mod, options=dict.fromkeys(sites, CONTRACTS))
+    db = ms.database.MemoryDatabase()
+    candidates = [choices(ex, name) for name in sites]
+    bodies = ((3, 5, 6), (7, 2, 6), (5, 9, 1))
+    obs = []
+    for layer, prices in zip(candidates, bodies):
+        obs.extend(panel_record(db, ex, layer[k], cost) for k, cost in zip(CONTRACTS, prices))
+    # Equal weightless casts share a physical task. Time it once, charge both uses.
+    (cast,) = choices(ex, "call1", "fixed").values()
+    assert choices(ex, "call1", "fixed") == choices(ex, "call3", "fixed")
+    obs.append(fc.observe(ex, cast.id, correct=True, launch_ok=True, run_secs=[1e-6]))
+    rng = np.random.default_rng(1808)
+    states = range(3)
+    for i in range(6):
+        entry, exit_cost = rng.integers(1, 7, size=(2, 3)).tolist()
+        pairs = {key: int(rng.integers(1, 16)) for key in product(states, repeat=2)}
+        if i:
+            del pairs[(i // 3, i % 3)]
+        data = [transition(ex, None, candidates[0][k], v) for k, v in zip(CONTRACTS, entry)]
+        data += [transition(ex, candidates[2][k], None, v) for k, v in zip(CONTRACTS, exit_cost)]
+        data += [
+            transition(ex, candidates[0][CONTRACTS[u]], candidates[1][CONTRACTS[v]], cost)
+            for (u, v), cost in pairs.items()
+        ]
+        scores = {
+            (a, b, c): 2
+            + entry[a]
+            + bodies[0][a]
+            + pairs[a, b]
+            + bodies[1][b]
+            + pairs[b, c]
+            + bodies[2][c]
+            + exit_cost[c]
+            for a, b, c in product(states, repeat=3)
+            if (a, b) in pairs and (b, c) in pairs
+        }
+        graph = fc.select_graph(ex, obs, database=db, transitions=data)
+
+        def selected(name):
+            plan = graph.calls[name].execution
+            return CONTRACTS.index((plan.family, plan.cpu_ids))
+
+        chosen = tuple(map(selected, sites))
+        assert graph.total_us == pytest.approx(min(scores.values()))
+        assert scores[chosen] == min(scores.values())
+        assert len(graph.charges) == 4
+        assert graph.calls["call1"].record == graph.calls["call3"].record == obs[-1].id
+
+
+def test_binding_evidence_cannot_cross_the_experiment(tmp_path):
+    ex, db = extract(tmp_path), ms.database.MemoryDatabase()
+    a, b, obs, rows = measured_pair(ex, db)
+    with pytest.raises(ValueError, match="stale"):
+        fc.select_graph(
+            extract(tmp_path, protocol="protocol-v2"), obs, database=db, transitions=rows
+        )
+    with pytest.raises(ValueError, match="stale"):
+        fc.select_graph(replace(ex, affinity_timing="inclusive"), obs, database=db, transitions=[])
+    graph = fc.select_graph(ex, obs, database=db, transitions=rows)
+    with pytest.raises(ValueError, match="reproduce"):
+        fc.build(ex, replace(graph, total_us=graph.total_us + 1), database=db)
+    wrong = replace(rows[0], before="another pool")
+    with pytest.raises(ValueError, match="unknown placement"):
+        fc.select_graph(ex, obs, database=db, transitions=[wrong, *rows[1:]])
+    # The reverse direction is measured. That says nothing about the forward edge.
+    with pytest.raises(ValueError, match="unpriced"):
+        fc.select_graph(
+            ex,
+            [*obs[:2], obs[3], obs[7]],
+            database=db,
+            transitions=[
+                transition(ex, None, a[RV8]),
+                transition(ex, a[IME], b[RV8]),
+                transition(ex, b[IME], None),
+            ],
+        )

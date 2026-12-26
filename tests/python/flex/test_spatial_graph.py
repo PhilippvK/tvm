@@ -202,3 +202,17 @@ def test_workspace_can_prefer_a_smaller_schedule_for_the_same_task():
     assert len(tight.plan.result.trials) == len(obs)
     for selected in (tight, normal):
         np.testing.assert_array_equal(run(fc.build(ex, selected, database=db), feed), ref)
+
+
+def test_incompatible_layout_without_a_measured_conversion():
+    """Neither an unpriced layout change nor charging both consumers is legal."""
+    ex, db, feed, expected = graph_case()
+    choices = ("graph.base", "graph.option1", "graph.option1", "graph.base", "graph.base")
+    obs = [native(db, ex, get_task(ex, variant, i), 1) for i, variant in enumerate(choices)]
+    with pytest.raises(ValueError, match="call1.*unpriced view"):
+        fc.select_graph(ex, obs, database=db)
+    conversion = {"call0.0:NCHW->NHWC": 4}
+    chosen = fc.select_graph(ex, obs, database=db, conversion_us=conversion)
+    assert chosen.total_us == 9
+    assert chosen.charges == conversion
+    np.testing.assert_array_equal(run(fc.build(ex, chosen, database=db), feed), expected)
