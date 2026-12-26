@@ -62,6 +62,32 @@ def _sum_lines(kernel):
         yield f"return {acc};" if kernel.abi.passing == "value" else f"acc[{j}] = {acc};"
 
 
+def _int8_dot_lines(kernel):
+    """Use the same bounded reduction for portable dots and unaligned PIE operands."""
+    k = kernel.instruction.op.k
+    yield "int32_t dot;"
+    if kernel.implementation.provider == "pie_dot_i8_v1":
+        from .pie import aligned_dot
+
+        yield from aligned_dot()
+    yield "{"
+    yield "  dot = 0;"
+    if kernel.options.explicit_unroll:
+        for index in range(k):
+            yield f"  dot += (int32_t)a[{index}] * (int32_t)b[{index}];"
+    else:
+        yield from _hints(kernel.options)
+        yield f"  for (int i = 0; i < {k}; ++i) {{"
+        yield "    dot += (int32_t)a[i] * (int32_t)b[i];"
+        yield "  }"
+    yield "}"
+    # A complete dot fits in int32. Preserve the low 32 bits of the update
+    # even if a caller supplies an initial accumulator near an integer limit.
+    yield "uint32_t bits = (uint32_t)acc + (uint32_t)dot;"
+    yield "__builtin_memcpy(&acc, &bits, sizeof(acc));"
+    yield "return acc;"
+
+
 def _smlad_lines():
     # The low and high halfwords are explicitly sign extended. No aligned
     # word loads, implementation-defined right shifts or aliasing tricks.
@@ -150,6 +176,8 @@ def source_code(kernel, symbol, *, external=False):
         body = _ime1_lines()
     elif provider == "rvv_multi_i8_v1":
         body = _rvv_multi_lines()
+    elif provider in ("dot_i8_loop_v1", "pie_dot_i8_v1"):
+        body = _int8_dot_lines(kernel)
     elif provider == "arm_smlad_v1":
         body = _smlad_lines()
     else:
