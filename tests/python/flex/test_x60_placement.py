@@ -240,6 +240,9 @@ def test_unpriced_switch_entry_and_reset(tmp_path):
         replace(graph.prices, switches={k: 0.01 for k in graph.prices.switches})
     assert graph.total_us == pytest.approx(13)
     assert fc.Transition.from_json(rows[0].to_json()) == rows[0]
+    assert rows[0].affinity_ok
+    with pytest.raises(ValueError, match="affinity"):
+        replace(rows[0], affinity_ok=False)
     assert set(graph.charges) == {
         "call0:unbound->all/8/0,1,2,3,4,5,6,7",
         "call3:all/8/0,1,2,3,4,5,6,7->ime/4/0,1,2,3",

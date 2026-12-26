@@ -66,11 +66,14 @@ class Transition(_Document):
     before: str
     after: str
     run_secs: Tuple[float, ...]
+    affinity_ok: bool
     version: int = VERSION
 
     def _check(self):
         super()._check()
         _required(self, "id", "design", "before", "after")
+        if not self.affinity_ok:
+            raise ValueError("verified worker affinity required")
         if self.before == self.after == UNBOUND:
             raise ValueError("no worker group to reset")
         if not self.run_secs or len(tuple(valid_durations_us(self.run_secs, "s"))) != len(
@@ -96,8 +99,6 @@ def observe_transition(extraction, before, after, *, run_secs, affinity_ok, tria
     """
     if not extraction.affinity_timing:
         raise ValueError("expected a placed graph")
-    if affinity_ok is not True:
-        raise ValueError("verified worker affinity required")
     if extraction.affinity_timing == "inclusive" and after is not None:
         raise ValueError("inclusive observations already account for binding")
     src = _endpoint(extraction, before)
@@ -106,7 +107,7 @@ def observe_transition(extraction, before, after, *, run_secs, affinity_ok, tria
     samples = tuple(run_secs)
     if trial_id is None:
         trial_id = "bind." + _digest("transition", (design, src, dst, samples))[:24]
-    return Transition(trial_id, design, src, dst, samples)
+    return Transition(trial_id, design, src, dst, samples, affinity_ok)
 
 
 @dataclass(frozen=True)
