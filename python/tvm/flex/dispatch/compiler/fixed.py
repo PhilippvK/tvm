@@ -1,0 +1,75 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Build a fixed path prior to timing without manufacturing observations."""
+
+from dataclasses import replace
+from typing import Mapping
+
+
+def build_candidate(ex, tasks, name, mod_name):
+    """Check all calls and edges again before installing any fixed implementation."""
+    from types import MappingProxyType
+    from ..eligibility import check_variant
+    from ..layouts import conversions
+    from ..model import Charge, Variant
+    from .build import build_default
+    from .routing import layers
+
+    if not isinstance(tasks, Mapping) or set(tasks) != set(ex.source.preserved):
+        raise ValueError("supply exactly one fixed task for each preserved call")
+    ex.study.validate(ex.assessment)
+    (region,) = ex.study.regions
+    report = ex.assessment.report
+    steps, bodies = [], {}
+    source = {v: k for k, v in ex.source.preserved.items()}
+    for call, _, options in layers(report, ex.study):
+        key = tasks[source[call.id]]
+        found = [
+            (v, s)
+            for v, s, t in options
+            if t.id == key and t.schedule == "fixed" and not t.use_meta_schedule
+        ]
+        if len(found) != 1:
+            raise ValueError(f"unknown fixed task {key} at {source[call.id]}")
+        opt, step = found[0]
+        if opt.blocked or step.calls != (call.id,):
+            raise ValueError(f"ineligible task {key}")
+        steps.append(step)
+        bodies[name, call.id] = ex._primitives[opt.id, call.id]
+    proposal = Variant(name, region.id, region.interface, steps)
+    issues = tuple(
+        check_variant(
+            ex.assessment,
+            ex.study.snapshot.resources,
+            region,
+            proposal,
+            {t.id: t for t in ex.study.tasks},
+            {c.id: c for c in report.occurrences},
+            {l.occurrence_id: l for l in ex.assessment.layers},
+        )
+    )
+    if issues:
+        raise ValueError("invalid fixed candidate: " + ", ".join(issues))
+    edges = conversions(ex.assessment, region, proposal, ex.study.tasks)
+    proposal = replace(proposal, charges=tuple(Charge(e.id, "conversion", None) for e in edges))
+    study = replace(
+        ex.study, regions=(replace(region, fallback=proposal.id),), variants=(proposal,)
+    )
+    return build_default(
+        replace(ex, study=study, _primitives=MappingProxyType(bodies)), mod_name=mod_name
+    )
