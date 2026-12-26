@@ -176,6 +176,10 @@ def source_code(kernel, symbol, *, external=False):
         body = _ime1_lines()
     elif provider == "rvv_multi_i8_v1":
         body = _rvv_multi_lines()
+    elif provider == "pie_dot_i8_loop_v1":
+        from .pie import loop_dot
+
+        body = loop_dot(kernel)
     elif provider in ("dot_i8_loop_v1", "pie_dot_i8_v1"):
         body = _int8_dot_lines(kernel)
     elif provider == "arm_smlad_v1":

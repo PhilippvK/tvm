@@ -190,6 +190,24 @@ class Requirements(Record):
 
 
 @dataclass(frozen=True)
+class PIELoop(Record):
+    """Elements per explicit loop body and the caller's opt-in HW loop budget."""
+
+    mode: str
+    body: int
+    limit: Optional[int] = None
+
+    def _check(self):
+        if self.body not in (32, 64, 128, 256, 512):
+            raise ValueError("PIE body must contain 32, 64, 128, 256 or 512 elements")
+        if self.mode == "sw":
+            if self.limit is not None:
+                raise ValueError("software loops have no HW iteration limit")
+        elif self.mode != "hw" or self.limit is None or not 1 <= self.limit <= 4095:
+            raise ValueError("hardware loops require an explicit iteration limit of 1..4095")
+
+
+@dataclass(frozen=True)
 class Codegen(Record):
     """Requested C source generation and Clang loop hints. Zero leaves a hint unspecified."""
 
@@ -200,6 +218,7 @@ class Codegen(Record):
     explicit_unroll: bool = False
     # Number of output row panels sharing one packed weight panel.
     row_group: Optional[int] = field(default=None, metadata={"omit_none": True})
+    pie: Optional[PIELoop] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.row_group is not None and self.row_group < 1:
