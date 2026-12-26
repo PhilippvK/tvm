@@ -65,9 +65,12 @@ def _priority(seed, candidate):
 
 
 def price_columns(base, prices):
-    """Price the same physical conversion identically in a column and a mixed path."""
-    if prices is None or not prices.conversions:
+    """Use the same physical conversion and placement costs in columns and mixed paths."""
+    from ..compiler.routing import column_switches
+
+    if prices is None or prices.affinity:
         return base
+    tasks = {task.id: task for task in base.study.tasks}
     variants = []
     for variant in base.study.variants:
         charges = tuple(
@@ -75,7 +78,9 @@ def price_columns(base, prices):
             if c.kind == "conversion" and c.id in prices.conversions
             else c
             for c in variant.charges
+            if c.kind != "switch"
         )
+        charges += tuple(column_switches(variant.steps, tasks, prices))
         variants.append(replace(variant, charges=charges))
     return replace(base, study=replace(base.study, variants=variants))
 

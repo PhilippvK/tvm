@@ -109,12 +109,13 @@ def _prices(ex, conversion_us, switch_us, workspace_bytes, transitions=None):
     if transitions is not None:
         raise ValueError("measured affinity transitions require a placed graph")
     switches = set()
-    previous = set()
+    incoming = defaultdict(set)
     report = ex.assessment.report
-    for _, _, opts in layers(report, ex.study):
-        now = {placement(t.execution) for _, _, t in opts}
-        switches.update(a + "->" + b for a in previous for b in now if a != b)
-        previous = now
+    for i, (_, _, opts) in enumerate(layers(report, ex.study)):
+        for _, step, task in opts:
+            current = placement(task.execution)
+            switches.update(a + "->" + current for a in incoming[i] if a != current)
+            incoming[i + len(step.calls)].add(current)
     return Prices(
         _costs("conversion", set(ex.edge_tasks), conversion_us),
         _costs("switch", switches, switch_us),

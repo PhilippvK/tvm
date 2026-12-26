@@ -60,7 +60,17 @@ class Prices(_Node):
                 raise ValueError("transition prices must be positive microseconds")
 
 
-def _switch(prices, name, previous, current, incoming=None):
+def column_switches(steps, tasks, prices):
+    """Retain missing transition evidence in comparisons of complete columns."""
+    previous = None
+    for step in steps:
+        current = placement(tasks[step.task].execution)
+        if previous is not None and previous != current:
+            yield _switch(prices, step.calls[0], previous, current, require_price=False)
+        previous = current
+
+
+def _switch(prices, name, previous, current, incoming=None, *, require_price=True):
     """Price a specific emitted bind or the final restoration exactly once."""
     switch = previous + "->" + current
     label = name + ":" + switch
@@ -68,9 +78,9 @@ def _switch(prices, name, previous, current, incoming=None):
         if previous != incoming:
             raise _Infeasible(f"incoming placement {previous} does not match {incoming}")
         return Charge(label, "switch", None, included=True)
-    if switch not in prices.switches:
+    if require_price and switch not in prices.switches:
         raise _Infeasible(f"unpriced switch {switch}")
-    return Charge(label, "switch", prices.switches[switch])
+    return Charge(label, "switch", prices.switches.get(switch))
 
 
 def _bytes(tensor):

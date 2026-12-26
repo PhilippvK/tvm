@@ -216,3 +216,61 @@ def test_constant_inputs_follow_physical_axes_and_dynamic_weights():
     assert all(v is not None for v in values[1:])
     with pytest.raises(ValueError, match="foreign"):
         ex.constant_inputs(base.links[0])
+
+
+def test_switch_costs_use_physical_fused_boundaries_only():
+    import tvm
+    from tvm import relay
+    from tvm.flex import dispatch as d
+    from compiler_fixtures import extract, native
+    from qnn_fixtures import chain, DOUBLE, FUSE, host
+
+    mod, _, _ = chain(source="NCHW", expose=True)
+    quantized = mod["main"].body.fields[1]
+    c = relay.const
+    conv = relay.qnn.op.conv2d(
+        quantized,
+        c(np.ones((8, 6, 3, 3), "int8")),
+        c(-3),
+        c(0),
+        c(1.0),
+        c(0.25),
+        kernel_size=(3, 3),
+        channels=8,
+        padding=(1, 1),
+        out_dtype="int32",
+    )
+    choices = {
+        "call0": [fc.Implementation(qnn="direct", fuse=FUSE)],
+        "call3": [
+            fc.Implementation(im2col=fc.Im2Col("local", 4, k_block=16, n_block=3, workers=2))
+        ],
+    }
+    base = extract(
+        tvm.IRModule.from_expr(relay.nn.relu(conv)),
+        target=host() + " -num-cores=2",
+        pass_config=DOUBLE,
+        per_call=choices,
+        resources=d.Resources("cpp", 2, 1024),
+    )
+    charges = {"all/1/*->all/2/*": 2, "all/2/*->all/1/*": 3}
+    db = ms.database.MemoryDatabase()
+    producer, consumer, relu = (get_task(base, "graph.option1", i) for i in range(3))
+    records = [
+        native(db, base, producer, 4, trace=fc.fused_trace(base, producer.id)),
+        native(db, base, consumer, 3, trace=fc.im2col_trace(base, consumer.id)),
+        native(db, base, relu, 1),
+    ]
+    graph = fc.select_graph(base, records, database=db, switch_us=charges)
+    assert graph.total_us == 13
+    assert graph.charges == {"call3:all/1/*->all/2/*": 2, "call4:all/2/*->all/1/*": 3}
+    assert graph.calls["call1"].covered == COVER
+    config = space.Config(rules=("serial", "fused_local"), orders=("mn",))
+    planner = tuning.create(base, budget=20, seed=3, switch_us=charges, config=config)
+    proposed = next(v for v in planner.extraction.study.variants if v.id == "graph.option1")
+    assert {charge.id: charge.us for charge in proposed.charges} == graph.charges
+    unpaid = tuning.create(base, budget=20, seed=3, config=config)
+    option = next(v for v in unpaid.extraction.study.variants if v.id == "graph.option1")
+    assert {charge.id: charge.us for charge in option.charges} == dict.fromkeys(graph.charges)
+    with pytest.raises(ValueError, match="unpriced switch"):
+        fc.select_graph(base, records, database=db)
