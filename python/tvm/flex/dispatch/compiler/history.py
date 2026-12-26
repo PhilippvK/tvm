@@ -18,6 +18,7 @@
 """Join a versioned evidence manifest to native, read-only MetaSchedule history."""
 
 from dataclasses import dataclass, field, replace
+from os import PathLike
 from typing import Mapping, Optional, Tuple
 
 import tvm
@@ -169,14 +170,18 @@ def _read(database, observations):
                 rows[ref] = Record(record.workload, record.as_json(), ref)
                 records[ref] = record
     else:
-        if "://" in str(database):
-            raise ValueError("expected a local database path")
-        # Opening JSONDatabase eagerly runs every schedule in the file. Read
-        # data first and resolve only the specific tile needed by a matched row.
-        for row in read_records(database):
-            ref = _reference(row)
-            if ref in needed:
-                rows[ref] = row
+        # Histories can remain separate by physical contract and seed. Never
+        # open a writable JSONDatabase or merge by top-1 workload performance.
+        sources = database if isinstance(database, (tuple, list)) else (database,)
+        if not sources or any(
+            not isinstance(path, (str, PathLike)) or "://" in str(path) for path in sources
+        ):
+            raise ValueError("expected local database paths")
+        for path in sources:
+            for row in read_records(path):
+                ref = _reference(row)
+                if ref in needed:
+                    rows[ref] = row
     return rows, records
 
 
@@ -344,8 +349,8 @@ def _resolve(ex, observations, database, baseline):
 def select(extraction, observations, *, database=None, baseline="both"):
     """Audit the original records before ranking their complete, legal alternatives.
 
-    Pass an existing native Database or the local directory of a JSON database.
-    Prefer the directory on restart so unrelated traces do not require registration.
+    Pass an existing native Database, a local JSON history path or a list of
+    local paths. Paths avoid loading unrelated traces on restart.
     """
     if extraction.independent:
         raise ValueError("per_call alternatives require select_graph")

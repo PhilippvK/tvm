@@ -464,3 +464,27 @@ def test_binding_evidence_cannot_cross_the_experiment(tmp_path):
                 transition(ex, b[IME], None),
             ],
         )
+
+
+def test_split_histories_are_read_only(tmp_path):
+    ex = extract(tmp_path)
+    a, b = choices(ex, "call0")[RV8], choices(ex, "call3")[IME]
+    obs = conversions(ex)
+    paths = []
+    for family, task in (("rvv8", a), ("ime4", b)):
+        path = tmp_path / family / "seed23"
+        path.mkdir(parents=True)
+        paths.append(path)
+        db = ms.database.JSONDatabase(work_dir=str(path))
+        obs.append(panel_record(db, ex, task, 1))
+    original = {f: f.read_bytes() for path in paths for f in path.iterdir()}
+    data = [transition(ex, None, a), transition(ex, a, b), transition(ex, b, None)]
+    graph = fc.select_graph(ex, obs, database=paths, transitions=data)
+    assert graph.total_us == pytest.approx(13)
+    rebuilt = fc.build(ex, graph, database=tuple(reversed(paths)))
+    assert checked_prims(rebuilt)["call0"][0].record == obs[2].id
+    assert {f: f.read_bytes() for path in paths for f in path.iterdir()} == original
+    with pytest.raises(ValueError, match="no route|reproduce"):
+        fc.build(ex, graph, database=paths[:1])
+    with pytest.raises(ValueError, match="local"):
+        fc.build(ex, graph, database=[paths[0], "s3://example.invalid/path"])

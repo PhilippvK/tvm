@@ -276,6 +276,7 @@ def select_graph(
     For a deployed chain, supply observe_transition results. Separate operator
     times require a price for each bind, including entry and same-group binds.
     Inclusive records must match their predecessor. Both require a final reset.
+    database may be a list of local history paths, e.g. one per placement and seed.
     """
     if not extraction.independent:
         raise ValueError("extract with per_call to request independent graph choices")
