@@ -128,6 +128,76 @@ class Conversion(_Node):
         return f"{self.edge.source}.{self.edge.port}:{self.before}->{self.after}"
 
 
+def activation_input(report, call, work, source):
+    """Prove a single layout-carrying operand, including a constant on either side of add.
+
+    Do not infer a semantic axis from an extent. E.g. H and C may be equal.
+    A residual, a spatial broadcast or an unknown operator ends propagation.
+    """
+    op = call.operator
+    index = 0
+    if op == "add":
+        dynamic = [
+            i for i, edge in enumerate(call.arguments) if edge.source not in report.constants
+        ]
+        if len(dynamic) != 1:
+            return None
+        index = dynamic[0]
+    elif op not in ("nn.bias_add", "qnn.requantize", "clip", "nn.relu"):
+        return None
+    original = source.get(call.arguments[index])
+    data = work.inputs[index]
+    if (
+        original not in ("NHWC", "NCHW")
+        or len(data.shape) != 4
+        or len(work.outputs) != 1
+        or work.outputs[0].shape != data.shape
+    ):
+        return None
+    axis = original.index("C")
+    if op == "nn.bias_add" and work.attributes["axis"] % 4 != axis:
+        return None
+    if op == "qnn.requantize" and any(q.axis not in (None, axis) for q in work.quantization):
+        return None
+    if op == "add":
+        shape = work.inputs[1 - index].shape
+        padded = (1,) * (4 - len(shape)) + shape
+        if len(padded) != 4 or any(
+            n != 1 and (i != axis or n != data.shape[axis]) for i, n in enumerate(padded)
+        ):
+            return None
+    return index
+
+
+def logical_layouts(report):
+    """Infer original layouts once in topological order, independently of any chosen plan."""
+    source = {}
+    for call in report.occurrences:
+        work = report.workloads[call.workload_id]
+        index = activation_input(report, call, work, source)
+        for port, out in enumerate(work.outputs):
+            original = "".join(out.axes)
+            if index is not None:
+                original = source[call.arguments[index]]
+            source[Edge(call.id, port)] = original
+    return source
+
+
+def activation_inputs(call, work, task, source):
+    """Return layout requirements shared by edge enumeration and graph pricing."""
+    for i, (edge, tensor) in enumerate(zip(call.arguments, work.inputs)):
+        if task and task.layout and i == 1:
+            continue
+        original = "".join(tensor.axes) or source.get(edge, "")
+        requested = original
+        if task and task.layout and i == 0:
+            requested = task.layout.data
+        if task and task.activation and i == task.activation.index:
+            requested = task.activation.data
+        if requested:
+            yield edge, original, requested
+
+
 def conversions(assessment, region, variant, tasks):
     """Return all required views exactly once, including restoration at external outputs.
 
@@ -139,21 +209,21 @@ def conversions(assessment, region, variant, tasks):
     assigned = {}
     for step in variant.steps:
         task = by_id[step.task]
-        if task.layout is not None:
+        if task.layout is not None or task.activation is not None:
             if len(step.calls) != 1:
-                raise ValueError("layout requires a single source convolution per step")
+                raise ValueError("layout requires a single source operator per step")
             assigned[step.calls[0]] = task
     if not assigned:
         return ()
-    # Edge -> (source format, actual format). A non-convolution consumer expects
-    # its original input representation, even if its own axes are unnamed.
+    # An unassigned consumer expects the original view, even on unnamed axes.
+    source = logical_layouts(report)
     formats = {}
     required = {}
 
     def consume(edge, original, requested):
         # A layout-neutral producer such as add has unnamed axes. A
         # convolution consumer supplies its original, typed interpretation.
-        before = formats.get(edge, (original, original))[1] or original
+        before = formats.get(edge) or original
         if before != requested:
             if not before or not requested:
                 raise ValueError("unknown activation layout")
@@ -167,6 +237,10 @@ def conversions(assessment, region, variant, tasks):
         work = report.workloads[call.workload_id]
         task = assigned.get(call.id)
         spec = task.layout if task else None
+        if task and task.activation:
+            index = activation_input(report, call, work, source)
+            if index != task.activation.index or source[Edge(call.id, 0)] != task.activation.source:
+                raise ValueError("invalid activation layout for this source")
         if spec is not None:
             view = physical_workload(work, spec)
             attrs = work.attributes
@@ -176,15 +250,15 @@ def conversions(assessment, region, variant, tasks):
                 )
             if task.kernel and view != work and task.options.get("physical_workload") != view.id:
                 raise ValueError("kernel needs evidence for the transformed layout")
-        for index, (edge, tensor) in enumerate(zip(call.arguments, work.inputs)):
-            if spec is not None and index == 1:
-                continue
-            original = "".join(tensor.axes) or formats.get(edge, ("", ""))[0]
-            consume(edge, original, spec.data if spec is not None and index == 0 else original)
-        for i, tensor in enumerate(work.outputs):
-            original = "".join(tensor.axes)
-            formats[Edge(call.id, i)] = (original, spec.output if spec is not None else original)
+        for args in activation_inputs(call, work, task, source):
+            consume(*args)
+        if task and task.activation:
+            spec = task.activation
+        for i in range(len(work.outputs)):
+            edge = Edge(call.id, i)
+            original = source[edge]
+            formats[edge] = spec.output if spec is not None else original
     for port in region.interface.outputs:
-        original = "".join(port.tensor.axes)
+        original = "".join(port.tensor.axes) or source.get(port.edge, "")
         consume(port.edge, original, original)
     return tuple(required[k] for k in sorted(required))

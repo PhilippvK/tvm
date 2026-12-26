@@ -276,6 +276,23 @@ class ConvLayout(_Node):
 
 
 @dataclass(frozen=True)
+class ActivationLayout(_Node):
+    """Physical view of an unblocked, channel-preserving operator."""
+
+    source: str
+    data: str
+    index: int = 0
+
+    @property
+    def output(self):
+        return self.data
+
+    def _check(self):
+        if {self.source, self.data} != {"NCHW", "NHWC"} or self.index not in (0, 1):
+            raise ValueError("invalid activation layout")
+
+
+@dataclass(frozen=True)
 class Task(_Node):
     """One reusable measurement contract. The local ID is only a reference."""
 
@@ -301,6 +318,7 @@ class Task(_Node):
     private_bytes: int = 0
     launch_included: bool = True
     launch_us: Optional[float] = None
+    activation: Optional[ActivationLayout] = field(default=None, metadata={"omit_none": True})
 
     @classmethod
     def bind(
@@ -348,6 +366,8 @@ class Task(_Node):
 
     def _check(self):
         _required(self, "id", "tir", "compute", "schedule", "abi", "space", "numerical")
+        if self.activation and (self.kernel or self.layout or self.packing):
+            raise ValueError("activation layout conflicts with a convolution or kernel contract")
         if not self.bindings:
             raise ValueError("task needs source bindings")
         if self.equality not in ("structural", "ignore-ndarray", "anchor-block"):

@@ -35,7 +35,7 @@ from ...target.legality import Assessment, _checked_graph
 from ..layouts import conversions
 from ..model import Charge, Resources, Snapshot, Step, Study, Task, Variant, _digest
 from .materialize import Primitive, conversion_primitive, finish, primitive
-from .choices import Alternative, groups_for, independent_group
+from .choices import Alternative, groups_for, independent_group, propagate
 from .source import SourceMap, prepare
 from .parallel import CPUDeployment, group_plan, placements
 
@@ -192,6 +192,7 @@ def _bind(
         scratch_bytes=scratch,
         private_bytes=private,
         layout=impl.layout,
+        activation=impl.activation,
     )
     return replace(task, id=f"{kernel or 'scalar'}.{mode}.{task.digest[:16]}")
 
@@ -471,6 +472,7 @@ def extract(
     occurrences = {c.id: c for c in a.report.occurrences}
     if set(calls) != set(occurrences):
         raise ValueError("planned lowering needs a unique tensor output for each source call")
+    specs = propagate(a.report, specs)
     bodies, constants = {}, {}
     with tvm.transform.PassContext(opt_level=0, config=config):
         for region, options in specs:

@@ -24,7 +24,7 @@ import tvm
 from tvm import relay
 
 from ...target.legality import _checked_graph
-from ..layouts import physical_workload
+from ..layouts import logical_layouts, physical_workload
 
 from ...intrin.lowering import packed_call, packed_weight, weight_view
 
@@ -111,6 +111,30 @@ def _physical(call, occurrence, assessment, graph, constants, layout, target, ru
     return typed["main"].body, checked.report.occurrences[0], checked, physical, converted
 
 
+def _remap_activation(call, spec, params, args):
+    """Apply the proven axis permutation to data, metadata and offline broadcast bias."""
+    index = spec.index
+    ty = params[index].type_annotation
+    shape = [ty.shape[spec.source.index(c)] for c in spec.data]
+    params[index] = relay.var(f"p{index}", shape=shape, dtype=ty.dtype)
+    op = str(call.op.name)
+    if op in ("nn.bias_add", "qnn.requantize"):
+        attrs = {str(k): call.attrs[k] for k in call.attrs.keys()}
+        # Scalar requantization is independent of axis, including its default -1.
+        attrs["axis"] = spec.data.index("C")
+        return tvm.ir.make_node(str(call.attrs.type_key), **attrs)
+    if op == "add":
+        other = 1 - index
+        value = call.args[other]
+        if not isinstance(value, relay.Constant):
+            raise ValueError("broadcast add needs a constant operand")
+        target = [1] * 4
+        target[spec.data.index("C")] = -1
+        args[other] = relay.const(value.data.numpy().reshape(target))
+        params[other] = _parameter(other, args[other])
+    return call.attrs
+
+
 def primitive(call, occurrence, assessment, graph, constants, impl, target, runtime, config):
     """Lift constant arguments out of the function so measurement reuse is explicit."""
     name = occurrence.id
@@ -143,7 +167,10 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
             args[1] = converted
             packing = "transpose"
         params = [_parameter(i, arg) for i, arg in enumerate(data)]
-        body = relay.Call(call.op, params + metadata, call.attrs, call.type_args, call.span)
+        attrs = call.attrs
+        if impl.activation:
+            attrs = _remap_activation(call, impl.activation, params, args)
+        body = relay.Call(call.op, params + metadata, attrs, call.type_args, call.span)
     else:
         layer = next(layer for layer in assessment.layers if layer.occurrence_id == occurrence.id)
         candidate = next((c for c in layer.candidates if c.kernel_id == kernel_id), None)
@@ -184,9 +211,10 @@ def conversion_primitive(report, conversion):
             tensor = work.inputs[0]
         else:
             continue
-        if not tensor.axes:
+        axes = tensor.axes or logical_layouts(report).get(conversion.edge)
+        if not axes:
             continue
-        shape = tuple(tensor.shape[tensor.axes.index(axis)] for axis in conversion.before)
+        shape = tuple(tensor.shape[axes.index(axis)] for axis in conversion.before)
         p = relay.var("data", shape=shape, dtype=tensor.dtype)
         view = relay.layout_transform(p, conversion.before, conversion.after)
         fn = relay.Function([p], view)

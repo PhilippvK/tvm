@@ -22,7 +22,7 @@ from typing import Optional, Tuple
 
 from ..._schema import _Node
 from .spatial import Im2Col
-from ..model import CONTROLS, ConvLayout, Region, _calls, _required, _unique
+from ..model import CONTROLS, ActivationLayout, ConvLayout, Region, _calls, _required, _unique
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class Implementation(_Node):
     layout: Optional[ConvLayout] = None
     im2col: Optional[Im2Col] = None
     cpu_ids: Optional[Tuple[int, ...]] = field(default=None, metadata={"omit_none": True})
+    activation: Optional[ActivationLayout] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
@@ -40,6 +41,8 @@ class Implementation(_Node):
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.activation and (self.kernel or self.layout or self.im2col):
+            raise ValueError("an activation layout is only valid on a scalar intermediate")
         if self.cpu_ids is not None:
             if not self.kernel:
                 raise ValueError("per-implementation placement requires a kernel")
@@ -141,6 +144,43 @@ def groups_for(assessment, groups, numerical, desired_layout, names):
                                 f"global layout {desired_layout} conflicts with {name} in {opt.id}"
                             )
         yield r, choices
+
+
+def propagate(report, specs):
+    """Offer the producer's view on every proven intermediate in the same alternative.
+
+    Graph selection may still mix in any original implementation and pay for a view.
+    """
+    from ..layouts import activation_input, logical_layouts
+    from ...workload import Edge
+
+    source = logical_layouts(report)
+    calls = {c.id: c for c in report.occurrences}
+
+    def extend(region, option):
+        if not any(i.layout or i.activation for i in option.implementations):
+            return option
+        actual = {}
+        result = []
+        for name, impl in zip(region.calls, option.implementations):
+            call = calls[name]
+            work = report.workloads[call.workload_id]
+            index = activation_input(report, call, work, source)
+            edge = Edge(name, 0)
+            if impl.activation:
+                if index != impl.activation.index or source[edge] != impl.activation.source:
+                    raise ValueError(f"{name} cannot carry this activation layout")
+            elif index is not None and impl == Implementation():
+                before = actual.get(call.arguments[index])
+                if before in ("NHWC", "NCHW") and before != source[edge]:
+                    impl = replace(impl, activation=ActivationLayout(source[edge], before, index))
+            spec = impl.layout or impl.activation
+            if spec:
+                actual[edge] = spec.output
+            result.append(impl)
+        return replace(option, implementations=tuple(result))
+
+    return [(r, tuple(extend(r, opt) for opt in choices)) for r, choices in specs]
 
 
 def independent_group(source, options):

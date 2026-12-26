@@ -22,7 +22,7 @@ from tvm import autotvm, relay, target, transform
 from ...target.execution import GroupResolution
 from ...target.legality import prepare_lowering
 from ...workload import Edge
-from ..model import _digest
+from ..model import ActivationLayout, _digest
 from ..layouts import Conversion
 from .extraction import _abi, _tir_digest
 from .history import checked_programs
@@ -152,7 +152,13 @@ class _Materializer:
                     previous.task != task.id or (not previous.epilogue and previous.code != code)
                 ):
                     raise ValueError("stale fixed task or code")
-                self.bindings[name] = (function, p.arguments, task.layout, region.id, use)
+                self.bindings[name] = (
+                    function,
+                    p.arguments,
+                    task.layout or task.activation,
+                    region.id,
+                    use,
+                )
                 self.required.update(
                     edge.id for edge in variants[vid].charges if edge.kind == "conversion"
                 )
@@ -212,6 +218,8 @@ class _Materializer:
                 continue
             work = report.workloads[call.workload_id]
             function, args, layout, region, use = self.bindings[call.id]
+            activation = isinstance(layout, ActivationLayout)
+            data_index = layout.index if activation else 0
             inputs = []
             for index in args:
                 if not isinstance(index, int):
@@ -219,8 +227,10 @@ class _Materializer:
                     continue
                 edge = call.arguments[index]
                 value = values[edge]
-                if (index == 0 and layout) or edge in formats:
+                if (index == data_index and layout) or edge in formats:
                     original = "".join(work.inputs[index].axes)
+                    if activation and index == data_index:
+                        original = layout.source
                     if edge in formats:
                         source, before, producer = formats[edge]
                         if region != producer:
@@ -229,14 +239,15 @@ class _Materializer:
                         original = original or source
                     else:
                         before = original
-                    after = layout.data if index == 0 and layout else original
+                    after = layout.data if index == data_index and layout else original
                     value = self._convert(edge, value, before, after)
                 inputs.append(value)
             output = Edge(absorbed[-1] if use.epilogue else call.id, 0)
             values[output] = relay.Call(function, inputs)
             self.uses[values[output]] = use
             if layout:
-                formats[output] = (work.attributes["out_layout"], layout.output, region)
+                source = layout.source if activation else work.attributes["out_layout"]
+                formats[output] = (source, layout.output, region)
 
         def restore(edge):
             if isinstance(edge, tuple):

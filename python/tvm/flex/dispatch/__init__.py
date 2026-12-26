@@ -21,6 +21,7 @@ from .model import (
     VERSION,
     Binding,
     Charge,
+    ActivationLayout,
     ConvLayout,
     Features,
     Interface,

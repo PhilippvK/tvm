@@ -28,7 +28,7 @@ from tvm import DataType
 
 from ..._schema import _Node
 from ...workload import Edge
-from ..layouts import Conversion
+from ..layouts import Conversion, activation_inputs, logical_layouts
 from ..model import Charge, Task
 from .affinity import UNBOUND, Affinity, placement
 
@@ -125,17 +125,6 @@ def temporary_bytes(ex, task, program):
     return max(declared, total)
 
 
-def _inputs(call, work, task, source):
-    for i, (edge, tensor) in enumerate(zip(call.arguments, work.inputs)):
-        # Only the activation may change layout. Filters are handled offline.
-        if task.layout and i == 1:
-            continue
-        original = "".join(tensor.axes) or source.get(edge, "")
-        requested = task.layout.data if i == 0 and task.layout else original
-        if requested:
-            yield edge, original, requested
-
-
 def layers(report, study):
     """Keep distinct physical measurement contracts per call in proposal order."""
     tasks = {task.id: task for task in study.tasks}
@@ -151,7 +140,7 @@ def layers(report, study):
 
 def possible_views(report, study):
     """Include pairs that only arise after mixing independent extraction columns."""
-    source = {}
+    source = logical_layouts(report)
     producers = defaultdict(set)
     views = {}
 
@@ -164,12 +153,12 @@ def possible_views(report, study):
 
     for call, work, opts in layers(report, study):
         for _, _, task in opts:
-            for args in _inputs(call, work, task, source):
+            for args in activation_inputs(call, work, task, source):
                 add(*args)
             for i, out in enumerate(work.outputs):
                 edge = Edge(call.id, i)
-                source[edge] = "".join(out.axes)
-                producers[edge].add(task.layout.output if task.layout else source[edge])
+                spec = task.layout or task.activation
+                producers[edge].add(spec.output if spec else source[edge])
     for edge in report.outputs:
         if edge in source:
             add(edge, source[edge], source[edge])
@@ -220,7 +209,7 @@ class Frontier:
     def __init__(self, report):
         self.report = report
         self.last = {}
-        self.source = {}
+        self.source = logical_layouts(report)
         self.size = {}
         born = {}
         for i, call in enumerate(report.occurrences):
@@ -230,7 +219,6 @@ class Frontier:
                 self.last[edge] = i
             for port, out in enumerate(work.outputs):
                 edge = Edge(call.id, port)
-                self.source[edge] = "".join(out.axes)
                 self.size[edge] = _bytes(out)
                 born[edge] = i
         n = len(report.occurrences)
@@ -268,11 +256,12 @@ class Frontier:
                     )
             elif previous and previous != current:
                 charges.append(_switch(prices, call.id, previous, current))
-            for edge, original, after in _inputs(call, work, task, self.source):
+            for edge, original, after in activation_inputs(call, work, task, self.source):
                 charges.append(_boundary(edge, layouts.get(edge, original), after, views, prices))
             edge = Edge(call.id, 0)
-            if task.layout and self.source[edge] != task.layout.output:
-                layouts[edge] = task.layout.output
+            spec = task.layout or task.activation
+            if spec and self.source[edge] != spec.output:
+                layouts[edge] = spec.output
             steps = steps + (option,)
             value += option.cost
             priority += option.priority
