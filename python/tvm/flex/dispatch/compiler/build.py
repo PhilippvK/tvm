@@ -51,6 +51,8 @@ class _Materializer:
         tasks = {t.id: t for t in ex.study.tasks}
         variants = {v.id: v for v in ex.study.variants}
         self.bindings = {}
+        self.absorbed = set()
+        self.tails = {}
         self.uses = {}
         self.expected = ()
         source_names = {live: name for name, live in ex.source.preserved.items()}
@@ -71,6 +73,8 @@ class _Materializer:
                     raise ValueError(f"{region.id} requires one eligible trivial control")
                 fallback = controls[0]
             for name in region.calls:
+                if name in self.absorbed:
+                    continue
                 assignment = plan.result.assignments[name] if plan else None
                 previous = saved.get(source_names[name])
                 if previous is not None:
@@ -94,6 +98,21 @@ class _Materializer:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
                 task = tasks[step.task]
+                covered = None
+                if len(step.calls) > 1:
+                    if step.calls[0] != name or not plan or "fusion" not in task.options:
+                        raise ValueError("unsupported composite invocation")
+                    for member in step.calls[1:]:
+                        other = plan.result.assignments[member]
+                        if (other.variant, other.task, other.record) != (
+                            vid,
+                            task.id,
+                            assignment.record,
+                        ):
+                            raise ValueError("inconsistent fused assignment")
+                    self.absorbed.update(step.calls[1:])
+                    self.tails[name] = step.calls[-1]
+                    covered = tuple(source_names[c] for c in step.calls)
                 scheduled = None
                 original = ex.tasks[task.id].dispatched[0]
                 program = None
@@ -137,6 +156,12 @@ class _Materializer:
                 elif scheduled:
                     self.programs[code].append(original if trivial else replayed[assignment.record])
                 p = ex._primitives[vid, name]
+                if (
+                    p.direct != task.options.get("direct_qnn")
+                    or p.fusion != task.options.get("fusion")
+                    or task.canonicalize != (p.direct is None)
+                ):
+                    raise ValueError("stale QNN implementation policy")
                 function = p.function.with_attr("flex.code", code)
                 if scheduled:
                     function = function.with_attr("flex.replay", 1)
@@ -146,6 +171,7 @@ class _Materializer:
                     task.id,
                     assignment.record if assignment else None,
                     code,
+                    covered=covered,
                 )
                 # A composite code digest is checked after joining its exclusive source calls.
                 if previous is not None and (
@@ -214,7 +240,7 @@ class _Materializer:
             absorbed = fuse(ex, report, self.patch_epilogue, values, self.bindings, self.programs)
         formats = {}
         for call in report.occurrences:
-            if call.id in absorbed:
+            if call.id in absorbed or call.id in self.absorbed:
                 continue
             work = report.workloads[call.workload_id]
             function, args, layout, region, use = self.bindings[call.id]
@@ -242,7 +268,7 @@ class _Materializer:
                     after = layout.data if index == data_index and layout else original
                     value = self._convert(edge, value, before, after)
                 inputs.append(value)
-            output = Edge(absorbed[-1] if use.epilogue else call.id, 0)
+            output = Edge(absorbed[-1] if use.epilogue else self.tails.get(call.id, call.id), 0)
             values[output] = relay.Call(function, inputs)
             self.uses[values[output]] = use
             if layout:

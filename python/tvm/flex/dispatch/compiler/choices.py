@@ -35,6 +35,7 @@ class Implementation(_Node):
     cpu_ids: Optional[Tuple[int, ...]] = field(default=None, metadata={"omit_none": True})
     activation: Optional[ActivationLayout] = field(default=None, metadata={"omit_none": True})
     qnn: Optional[str] = field(default=None, metadata={"omit_none": True})
+    fuse: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
@@ -42,6 +43,10 @@ class Implementation(_Node):
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.fuse is not None and (
+            self.fuse != "bias_requantize" or self.kernel or self.im2col or self.activation
+        ):
+            raise ValueError("fusion requires a scalar QNN anchor and bias_requantize")
         if self.qnn is not None and (
             self.qnn != "direct" or self.kernel or self.im2col or self.activation
         ):
@@ -65,7 +70,7 @@ class Implementation(_Node):
 
 @dataclass(frozen=True)
 class Alternative(_Node):
-    """One implementation per source call, in the group's source order."""
+    """Implementations in source order. A fused anchor may stand for its whole chain."""
 
     id: str
     implementations: Tuple[Implementation, ...]
@@ -73,6 +78,19 @@ class Alternative(_Node):
 
     def _check(self):
         _required(self, "id")
+
+    def expanded(self, count):
+        """Accept both explicit per-call columns and one entry per physical step."""
+        if len(self.implementations) == count:
+            return self
+        result = []
+        for impl in self.implementations:
+            result.append(impl)
+            if impl.fuse:
+                result.extend((Implementation(), Implementation()))
+        if len(result) != count:
+            raise ValueError(f"{self.id} needs one implementation per source or fused step")
+        return replace(self, implementations=tuple(result))
 
     @property
     def control(self):
@@ -101,7 +119,8 @@ class Group(_Node):
         _calls(self.calls)
         _unique((opt.id for opt in self.alternatives), "alternative")
         for opt in self.alternatives:
-            if opt.control or len(opt.implementations) != len(self.calls):
+            opt.expanded(len(self.calls))
+            if opt.control:
                 raise ValueError(
                     f"{opt.id} needs a non-control name and one implementation per source"
                 )
@@ -137,7 +156,7 @@ def groups_for(assessment, groups, numerical, desired_layout, names):
             raise ValueError(f"{r.id} requires calls in source order")
         default = Alternative("default", tuple(Implementation(layers[n].selected) for n in r.calls))
         trivial = Alternative("trivial", tuple(Implementation() for n in r.calls))
-        choices = (default, trivial, *group.alternatives)
+        choices = (default, trivial, *(opt.expanded(len(r.calls)) for opt in group.alternatives))
         if desired_layout is not None:
             for opt in choices:
                 for name, impl in zip(r.calls, opt.implementations):

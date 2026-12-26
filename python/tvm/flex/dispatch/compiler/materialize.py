@@ -38,6 +38,7 @@ class Primitive:
     packing: Optional[str]
     physical: Optional[str]
     direct: Optional[dict] = None
+    fusion: Optional[dict] = None
 
 
 def _parameter(index, expr):

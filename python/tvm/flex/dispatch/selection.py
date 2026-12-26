@@ -184,7 +184,7 @@ def _assignments(study, decisions, calls, layers, tasks):
         variant, task, record = selected.get(name, (None, None, None))
         weight = call.weight.constant_id if call.weight else None
         key = None
-        if task and tasks[task].packing:
+        if task and tasks[task].packing and weight is not None:
             contract = tasks[task]
             shifts = ()
             if contract.kernel:

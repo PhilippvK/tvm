@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from math import prod
 from itertools import accumulate
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 from tvm import DataType
 
@@ -131,7 +131,7 @@ def layers(report, study):
     uses = defaultdict(dict)
     for variant in sorted(study.variants, key=lambda v: (bool(v.control), -v.priority, v.id)):
         for step in variant.steps:
-            (call,) = step.calls
+            call = step.calls[0]
             uses[call].setdefault(step.task, (variant, step, tasks[step.task]))
     return [
         (c, report.workloads[c.workload_id], tuple(uses[c.id].values())) for c in report.occurrences
@@ -152,11 +152,11 @@ def possible_views(report, study):
                 views[edge_view.id] = edge_view
 
     for call, work, opts in layers(report, study):
-        for _, _, task in opts:
+        for _, step, task in opts:
             for args in activation_inputs(call, work, task, source):
                 add(*args)
-            for i, out in enumerate(work.outputs):
-                edge = Edge(call.id, i)
+            for i in range(len(work.outputs)):
+                edge = Edge(step.calls[-1], i)
                 spec = task.layout or task.activation
                 producers[edge].add(spec.output if spec else source[edge])
     for edge in report.outputs:
@@ -173,6 +173,7 @@ class Option:
     cost: Fraction
     priority: int
     temporary_bytes: int
+    calls: Tuple[str, ...]
     incoming: Optional[str] = None
 
 
@@ -240,6 +241,8 @@ class Frontier:
         value = path.cost
         priority = path.priority
         scratch = 0
+        live = self.live[index]
+        end = index
         if option:
             call = self.report.occurrences[index]
             work = self.report.workloads[call.workload_id]
@@ -258,7 +261,12 @@ class Frontier:
                 charges.append(_switch(prices, call.id, previous, current))
             for edge, original, after in activation_inputs(call, work, task, self.source):
                 charges.append(_boundary(edge, layouts.get(edge, original), after, views, prices))
-            edge = Edge(call.id, 0)
+            end = index + len(option.calls) - 1
+            edge = Edge(option.calls[-1], 0)
+            if end != index:
+                # The only nonconstant inputs are those of the anchor.
+                # Internal accumulators are charged by the actual lowered program.
+                live += self.size[edge] - self.size[Edge(call.id, 0)]
             spec = task.layout or task.activation
             if spec and self.source[edge] != spec.output:
                 layouts[edge] = spec.output
@@ -273,14 +281,14 @@ class Frontier:
             for edge in self.report.outputs:
                 if edge in layouts:
                     charges.append(_boundary(edge, layouts[edge], self.source[edge], views, prices))
-        peak = max(path.peak, self.live[index] + scratch + sum(self.size[v.edge] for v in views))
+        peak = max(path.peak, live + scratch + sum(self.size[v.edge] for v in views))
         if prices.workspace_bytes is not None and peak > prices.workspace_bytes:
             raise _Infeasible("workspace exceeded")
         charges = tuple(c for c in charges if c)
         value += sum(Fraction(str(c.us)) for c in charges if not c.included)
         next_state = (
-            frozenset((e, fmt) for e, fmt in layouts.items() if self.last[e] > index),
-            frozenset(v for v in views if self.last[v.edge] > index),
+            frozenset((e, fmt) for e, fmt in layouts.items() if self.last[e] > end),
+            frozenset(v for v in views if self.last[v.edge] > end),
             previous,
         )
         return next_state, Route(steps, path.charges + charges, value, peak, priority)
@@ -289,11 +297,15 @@ class Frontier:
 def solve(report, options, prices):
     """Eliminate only histories with equivalent future costs and weaker ranks."""
     frontier = Frontier(report)
-    states = {(frozenset(), frozenset(), None): Route()}
+    # The next decision is after the entire covered interval. A split
+    # competitor can visit the intermediate nodes while the fused route skips them.
+    pending = {0: {(frozenset(), frozenset(), None): Route()}}
     for index, call in enumerate((*report.occurrences, None)):
+        states = pending.pop(index, {})
+        if not states:
+            continue
         name = call.id if call else "outputs"
         choices = options[name] if call else [None]
-        next_states = {}
         excluded = set()
         for state, path in states.items():
             for choice in choices:
@@ -302,10 +314,11 @@ def solve(report, options, prices):
                 except _Infeasible as exc:
                     excluded.add(str(exc))
                     continue
+                dest = index + (len(choice.calls) if choice else 1)
+                next_states = pending.setdefault(dest, {})
                 if key not in next_states or candidate.rank < next_states[key].rank:
                     next_states[key] = candidate
-        if not next_states:
+        if not pending:
             why = ", ".join(sorted(excluded)) or "no eligible measured implementation"
             raise ValueError(f"no route at {name}: {why}")
-        states = next_states
-    return min(states.values(), key=lambda p: p.rank)
+    return min(pending[len(report.occurrences) + 1].values(), key=lambda p: p.rank)

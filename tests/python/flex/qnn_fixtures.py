@@ -153,3 +153,66 @@ def dense(
     offsets = np.broadcast_to(zero if shared else wz, (n,)).astype("int64")
     ref = (x.astype("int64") - zero) @ (w.astype("int64") - offsets[:, None]).T
     return tvm.IRModule.from_expr(y), feed, ref
+
+
+def requantize_reference(values, scales, zero=-5):
+    """Integer reference for real multipliers in (0,1), using TFLite's two rounds."""
+    mantissa, exponent = np.frexp(np.asarray(scales, dtype="float64"))
+    multiplier = np.floor(mantissa * (1 << 31) + 0.5).astype("int64")
+    shift = -exponent.astype("int64")
+    assert np.all((shift >= 0) & (shift <= 31))
+    high = (values.astype("int64") * multiplier + (1 << 30)) >> 31
+    magnitude = (np.abs(high) + (1 << shift) // 2) >> shift
+    return np.clip(np.sign(high) * magnitude + zero, -128, 127).astype("int8")
+
+
+def dense_chain(
+    *,
+    expose=None,
+    reverse=False,
+    dynamic_bias=False,
+    shared=False,
+    one_scale=False,
+    bias_value=None,
+    scales=None,
+    rounding="None",
+):
+    """Ties on both signs, saturation, asymmetric input and a per-channel quarter boundary."""
+    c, q = relay.const, relay.qnn.op
+    x = np.arange(-128, 128, dtype="int8")
+    x = np.stack((x, np.full_like(x, -3), np.full_like(x, -3)), axis=1)
+    w = np.array(
+        [[1, 0, 0], [1, 1, 1], [-1, 1, -1], [2, 2, 1], [127, -128, 0], [-128, 127, 0], [1, 7, 5]],
+        "int8",
+    )
+    b = np.array([0, 1, -2, 7, 8, -33, 1], "int32")
+    if bias_value is not None:
+        b.fill(bias_value)
+    if scales is None:
+        scales = (
+            np.float32(0.25)
+            if one_scale
+            else np.array(
+                [0.25, 0.125, 0.375, 0.0625, 0.5, 0.3125, 0.2499999850988388], dtype="float32"
+            )
+        )
+    scales = np.asarray(scales, dtype="float32")
+    acc = (x.astype("int64") + 3) @ w.astype("int64").T
+    ref = requantize_reference(acc + b, scales)
+    data = relay.var("x", shape=x.shape, dtype="int8")
+    zero, one, scale = c(0), c(1.0), c(scales)
+    y = q.dense(data, c(w), c(-3), zero, one, scale, units=len(b), out_dtype="int32")
+    bias = relay.var("bias", shape=b.shape, dtype="int32") if dynamic_bias else c(b)
+    v = bias + y if reverse else relay.nn.bias_add(y, bias, axis=-1)
+    z = q.requantize(
+        v,
+        scale if shared else c(scales),
+        zero if shared else c(0),
+        one if shared else c(1.0),
+        c(-5),
+        axis=-1,
+        out_dtype="int8",
+        rounding=rounding,
+    )
+    expr = relay.Tuple([z, y if expose == "input" else v]) if expose else z
+    return tvm.IRModule.from_expr(expr), x, ref

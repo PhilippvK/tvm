@@ -206,12 +206,15 @@ def conversions(assessment, region, variant, tasks):
     """
     report = assessment.report
     by_id = {t.id: t for t in tasks}
-    assigned = {}
+    assigned, tails, absorbed = {}, {}, set()
     for step in variant.steps:
         task = by_id[step.task]
+        if "fusion" in task.options:
+            tails[step.calls[0]] = step.calls[-1]
+            absorbed.update(step.calls[1:])
         if task.layout is not None or task.activation is not None:
-            if len(step.calls) != 1:
-                raise ValueError("layout requires a single source operator per step")
+            if len(step.calls) != 1 and step.calls[0] not in tails:
+                raise ValueError("layout requires one proven source or fused reduction")
             assigned[step.calls[0]] = task
     if not assigned:
         return ()
@@ -232,7 +235,7 @@ def conversions(assessment, region, variant, tasks):
 
     members = set(region.calls)
     for call in report.occurrences:
-        if call.id not in members:
+        if call.id not in members or call.id in absorbed:
             continue
         work = report.workloads[call.workload_id]
         task = assigned.get(call.id)
@@ -255,7 +258,7 @@ def conversions(assessment, region, variant, tasks):
         if task and task.activation:
             spec = task.activation
         for i in range(len(work.outputs)):
-            edge = Edge(call.id, i)
+            edge = Edge(tails.get(call.id, call.id), i)
             original = source[edge]
             formats[edge] = spec.output if spec is not None else original
     for port in region.interface.outputs:

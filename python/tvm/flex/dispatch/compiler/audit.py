@@ -53,9 +53,12 @@ class Use(NamedTuple):
     record: Optional[str]
     code: str
     epilogue: Optional[PatchEpilogue] = None
+    covered: Optional[Tuple[str, ...]] = None
 
     @property
     def output(self):
+        if self.covered:
+            return Edge(self.covered[-1])
         return Edge(self.epilogue.requantize if self.epilogue else self.call or self.task)
 
 
@@ -71,6 +74,7 @@ class Invocation(_Node):
     symbol: str
     inputs: Tuple[Edge, ...]
     epilogue: Optional[PatchEpilogue] = field(default=None, metadata={"omit_none": True})
+    covered: Optional[Tuple[str, ...]] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         _required(self, "task", "code", "symbol")
@@ -78,6 +82,14 @@ class Invocation(_Node):
             raise ValueError("incomplete source invocation")
         if self.epilogue and (self.call is None or self.record is not None):
             raise ValueError("an epilogue requires a fixed source invocation")
+        if self.covered is not None and (
+            len(self.covered) != 3
+            or len(set(self.covered)) != 3
+            or self.call != self.covered[0]
+            or self.epilogue
+            or self.record is None
+        ):
+            raise ValueError("invalid measured epilogue coverage")
         if self.call is None and self.record is not None:
             raise ValueError("a fixed conversion cannot have a record")
 
@@ -96,6 +108,8 @@ class Manifest(_Document):
         super()._check()
         live = [item.call for item in self.invocations if item.call is not None]
         for item in self.invocations:
+            if item.covered:
+                live.extend(item.covered[1:])
             if item.epilogue:
                 live.extend((item.epilogue.bias, item.epilogue.requantize))
         if sorted(live) != sorted(self.source.preserved):

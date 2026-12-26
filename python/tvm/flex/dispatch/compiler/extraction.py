@@ -119,10 +119,13 @@ def _bind(
     resources,
     cpu_ids,
     patch=None,
+    members=None,
 ):
     kernel = patch.kernel if patch else impl.kernel
     grouped = isinstance(assessment.resolution, GroupResolution)
     options = dict(config, physical_workload=expr.physical) if impl.layout else dict(config)
+    if expr.fusion:
+        options["fusion"] = expr.fusion
     if expr.direct:
         options["direct_qnn"] = expr.direct
     scratch = private = 0
@@ -175,7 +178,7 @@ def _bind(
     task = Task.bind(
         assessment,
         "pending",
-        (occurrence.id,),
+        members or (occurrence.id,),
         tir=_tir_digest(native.dispatched[0]),
         compute=str(native.task_name),
         schedule=mode,
@@ -302,15 +305,20 @@ def _infer(primitives):
     return [_infer_one(item) for item in primitives]
 
 
-def _lower(bodies, target, config):
+def _lower(bodies, target, config, joins=None):
     if not bodies:
         return {}
     with target, tvm.transform.PassContext(opt_level=0, config=dict(config)):
-        typed = _infer(bodies.values())
-    extracted = _extract_flex_primitives([p.function for p in typed], target, config)
+        typed = dict(zip(bodies, _infer(bodies.values())))
+        if joins:
+            from .fusion import compose
+
+            for key, (pieces, calls, info) in joins.items():
+                typed[key] = compose([typed[p] for p in pieces], calls, info)
+    extracted = _extract_flex_primitives([p.function for p in typed.values()], target, config)
     if len(extracted) != len(typed):
         raise ValueError("incomplete FLEX extraction")
-    return dict(zip(bodies, zip(typed, extracted)))
+    return dict(zip(typed, zip(typed.values(), extracted)))
 
 
 def extract(
@@ -481,12 +489,18 @@ def extract(
     if set(calls) != set(occurrences):
         raise ValueError("planned lowering needs a unique tensor output for each source call")
     specs = propagate(a.report, specs)
-    bodies, constants = {}, {}
+    from .fusion import segments
+
+    bodies, constants, joins, columns = {}, {}, {}, {}
     with tvm.transform.PassContext(opt_level=0, config=config):
         for region, options in specs:
             for opt in options:
+                pieces = {}
                 for name, impl in zip(region.calls, opt.implementations):
+                    if impl.fuse:
+                        impl = replace(impl, fuse=None)
                     key = (name, impl.compute_key)
+                    pieces[name] = key
                     if key not in bodies:
                         bodies[key] = primitive(
                             calls[name],
@@ -499,7 +513,17 @@ def extract(
                             runtime,
                             config,
                         )
-        components = _lower(bodies, target, config)
+                column = tuple(segments(a.report, region, opt, occurrences, calls))
+                columns[region.id, opt.id] = column
+                for members, impl, info in column:
+                    if info:
+                        key = (members[0], impl.compute_key)
+                        joins[key] = (
+                            tuple(pieces[n] for n in members),
+                            tuple(calls[n] for n in members),
+                            info,
+                        )
+        components = _lower(bodies, target, config, joins)
     abi = _abi(target, executor, runtime)
     variants = []
     tasks = {}
@@ -513,7 +537,8 @@ def extract(
         for opt in options:
             vid = f"{region.id}.{opt.id}"
             steps = []
-            for name, impl in zip(region.calls, opt.implementations):
+            for members, impl, _ in columns[region.id, opt.id]:
+                name = members[0]
                 p, native = components[name, impl.compute_key]
                 mode = opt.mode(impl)
                 if tune_panels and not opt.control:
@@ -532,15 +557,16 @@ def extract(
                     resources,
                     impl.cpu_ids or call_cpu_ids.get(names[name]),
                     patches.get(names[name]),
+                    members=members,
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
                 ):
                     raise ValueError(f"task collision for {t.id}")
-                steps.append(Step(t.id, (name,)))
+                steps.append(Step(t.id, members))
                 primitives[vid, name] = p
                 sites[t.id].add(name)
-                links.append(Link(region.id, vid, (names[name],), t.id, 1))
+                links.append(Link(region.id, vid, tuple(names[n] for n in members), t.id, 1))
             variant = Variant(vid, region.id, region.interface, steps, opt.priority, opt.control)
             required = conversions(a, region, variant, tasks.values())
             charges = []

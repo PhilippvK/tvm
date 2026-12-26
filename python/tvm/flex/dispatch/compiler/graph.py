@@ -20,7 +20,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 from ..._schema import _Node
 from ...target.execution import ExecutionPlan
@@ -44,6 +44,7 @@ class CallPick(_Node):
     spatial: Optional[SpatialBinding]
     temporary_bytes: int
     execution: Optional[ExecutionPlan] = field(default=None, metadata={"omit_none": True})
+    covered: Optional[Tuple[str, ...]] = field(default=None, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ def _prices(ex, conversion_us, switch_us, workspace_bytes, transitions=None):
 
 
 def _costed_options(ex, checked, programs, limited):
-    """Reuse the normal observation, task and resource rules at single-call granularity."""
+    """Reuse the normal observation, task and resource rules at invocation granularity."""
     sizes = {}
     incoming = {o.id: o.incoming for o in checked.observations}
     by_task = defaultdict(list)
@@ -171,7 +172,14 @@ def _costed_options(ex, checked, programs, limited):
                 if source not in least or size < least[source]:
                     out[call.id].append(
                         Option(
-                            task, variant.id, detail.record, cost, variant.priority, size, source
+                            task,
+                            variant.id,
+                            detail.record,
+                            cost,
+                            variant.priority,
+                            size,
+                            step.calls,
+                            source,
                         )
                     )
                     least[source] = size
@@ -188,22 +196,28 @@ def _project(ex, route):
     primitives = {}
     steps = []
     original = {live: k for k, live in ex.source.preserved.items()}
-    for occ, opt in zip(ex.assessment.report.occurrences, route.steps):
-        name = original[occ.id]
-        work = ex.assessment.report.workloads[occ.workload_id]
-        spatial = None
-        if work.op in ("conv2d", "depthwise_conv2d"):
-            spatial = spatial_binding(ex, opt.variant, name)
-        picks[name] = CallPick(
-            opt.variant,
-            opt.task.id,
-            opt.record,
-            spatial,
-            opt.temporary_bytes,
-            opt.task.execution if ex.affinity_timing else None,
-        )
-        steps.append(Step(opt.task.id, (occ.id,)))
-        primitives[variant_id, occ.id] = ex._primitives[opt.variant, occ.id]
+    report = ex.assessment.report
+    calls = {c.id: c for c in report.occurrences}
+    for opt in route.steps:
+        anchor = opt.calls[0]
+        covered = tuple(original[c] for c in opt.calls) if len(opt.calls) > 1 else None
+        for cid in opt.calls:
+            name = original[cid]
+            work = report.workloads[calls[cid].workload_id]
+            spatial = None
+            if work.op in ("conv2d", "depthwise_conv2d"):
+                spatial = spatial_binding(ex, opt.variant, name)
+            picks[name] = CallPick(
+                opt.variant,
+                opt.task.id,
+                opt.record,
+                spatial,
+                opt.temporary_bytes if cid == anchor else 0,
+                opt.task.execution if ex.affinity_timing else None,
+                covered,
+            )
+        steps.append(Step(opt.task.id, opt.calls))
+        primitives[variant_id, anchor] = ex._primitives[opt.variant, anchor]
     variant = Variant(variant_id, region.id, region.interface, steps, charges=route.charges)
     views = {e.id for e in conversions(ex.assessment, region, variant, ex.study.tasks)}
     if views != {c.id for c in route.charges if c.kind == "conversion"}:
@@ -228,9 +242,7 @@ def _resolve_graph(ex, observations, database, prices):
         prices,
     )
     selected, picks = _project(ex, route)
-    records = {
-        (call.id,): opt.record for call, opt in zip(ex.assessment.report.occurrences, route.steps)
-    }
+    records = {opt.calls: opt.record for opt in route.steps}
     result = _select(
         ex.assessment,
         selected.study,

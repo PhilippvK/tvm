@@ -99,11 +99,28 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                     yield "direct_qnn"
             except ValueError:
                 yield "direct_qnn"
+        if "fusion" in task.options:
+            from .compiler.fusion import policy
+
+            try:
+                expected = policy(assessment.report, [calls[n] for n in step.calls], task.layout)
+                if (
+                    task.options["fusion"] != expected
+                    or task.kernel
+                    or task.activation
+                    or step.count != 1
+                    or bool(task.options.get("tir.tflite_double_rounding"))
+                    != expected["double_rounding"]
+                ):
+                    yield "fusion"
+            except ValueError:
+                yield "fusion"
         yield from _execution(assessment.resolution, available, task)
         for name in step.calls:
             layer = layers[name]
             yield from layer.scalar_errors
-            if task.packing and calls[name].weight is None:
+            anchor = name == step.calls[0] or "fusion" not in task.options
+            if anchor and task.packing and calls[name].weight is None:
                 yield "packing"
             if task.kernel is not None:
                 if task.layout:
@@ -133,7 +150,7 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                         yield f"panel: {err}"
                 else:
                     yield from _kernel(assessment.resolution, task, layer)
-            if task.layout is not None:
+            if anchor and task.layout is not None:
                 yield from layer.rewrite_blockers
 
 
