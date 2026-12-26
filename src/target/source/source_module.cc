@@ -940,7 +940,7 @@ runtime::Module CreateAotMetadataModule(runtime::metadata::Metadata aot_metadata
               << "extern \"C\"\n"
               << "#endif\n";
 
-  lookup_func << "TVM_DLL int32_t " << get_c_metadata_func_name
+  lookup_func << "TVM_DLL int " << get_c_metadata_func_name
               << "(TVMValue* arg_values, int* arg_tcodes, int "
                  "num_args, TVMValue* ret_values, int* ret_tcodes, void* resource_handle) {"
               << std::endl;
@@ -1002,7 +1002,7 @@ runtime::Module CreateCSourceCppMetadataModule(runtime::metadata::Metadata metad
               << "extern \"C\"\n"
               << "#endif\n";
 
-  lookup_func << "TVM_DLL int32_t " << ::tvm::runtime::symbol::tvm_get_c_metadata
+  lookup_func << "TVM_DLL int " << ::tvm::runtime::symbol::tvm_get_c_metadata
               << "(TVMValue* arg_values, int* arg_tcodes, int "
                  "num_args, TVMValue* ret_values, int* ret_tcodes, void* resource_handle) {"
               << std::endl;

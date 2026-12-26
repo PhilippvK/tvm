@@ -446,33 +446,37 @@ def test_packed_crt_abi_and_argument_counts(tmp_path):
     assert src.count("] = kTVMDLTensorHandle;") == 2
     assert "type_code[1] : kTVMDLTensorHandle" in src
     assert "type_code[2]" not in src
+    assert src.count("TVM_DLL int tvmgen_default_get_c_metadata(") == 2
     cc = shutil.which("riscv32-esp-elf-gcc")
     if not cc:
         return
     crt = Path(tvm.micro.get_standalone_crt_dir())
-    with tarfile.open(tmp_path / "model.tar") as model:
-        for path in model.getnames():
-            if "codegen/host/src/" not in path or not path.endswith(".c"):
-                continue
-            data = model.extractfile(path).read().decode()
-            if "TVMBackendParallelLaunch(" in data:
-                for inv in app.flex_manifest.invocations:
-                    data += f'\n_Static_assert(__builtin_types_compatible_p(__typeof__(&{inv.symbol}),TVMBackendPackedCFunc),"packed ABI");\n'
-            subprocess.run(
-                [
-                    cc,
-                    "-std=gnu11",
-                    "-march=rv32imafc_zicsr_zifencei_zaamo_zalrsc_xespv2p1",
-                    "-mabi=ilp32f",
-                    "-Werror=incompatible-pointer-types",
-                    "-fsyntax-only",
-                    "-I",
-                    crt / "include",
-                    "-x",
-                    "c",
-                    "-",
-                ],
-                input=data,
-                text=True,
-                check=True,
-            )
+    # Put registry prototypes, metadata getter, driver and kernels in the same
+    # diagnostic translation unit. Checking each .c alone misses disagreements.
+    names = {inv.symbol for inv in app.flex_manifest.invocations}
+    names.update(
+        ("tvmgen_default_get_c_metadata", "tvmgen_default___tvm_main__", "tvmgen_default_run")
+    )
+    for name in sorted(names):
+        src += (
+            f"\n_Static_assert(__builtin_types_compatible_p(__typeof__(&{name}), "
+            'TVMBackendPackedCFunc), "packed ABI");\n'
+        )
+    subprocess.run(
+        [
+            cc,
+            "-std=gnu11",
+            "-march=rv32imafc_zicsr_zifencei_zaamo_zalrsc_xespv2p1",
+            "-mabi=ilp32f",
+            "-Werror=incompatible-pointer-types",
+            "-fsyntax-only",
+            "-I",
+            crt / "include",
+            "-x",
+            "c",
+            "-",
+        ],
+        input=src,
+        text=True,
+        check=True,
+    )
