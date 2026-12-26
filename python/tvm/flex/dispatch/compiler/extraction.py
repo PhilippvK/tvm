@@ -73,6 +73,7 @@ class Extraction:
     config: Mapping[str, object]
     _typed: tvm.IRModule
     _primitives: Mapping[Tuple[str, str], Primitive]
+    _constants: Mapping[str, relay.Constant]
     generation: Optional["Manifest"] = None
     deployment: Optional[CPUDeployment] = None
     call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
@@ -82,6 +83,33 @@ class Extraction:
     llvm_admissions: Optional[Mapping[Tuple[str, str], str]] = None
     # Timing contract is also part of each placed task's digest.
     affinity_timing: Optional[str] = None
+
+    def constant_inputs(self, link):
+        """Return physical NumPy operands for this call site, or None for runtime inputs.
+
+        A primitive refers to original arguments by index. Resolve those references
+        before generating host inputs so an offline correction sees its own filter.
+        """
+        if link not in self.links:
+            raise ValueError("foreign extraction link")
+        live = self.source.preserved[link.calls[0]]
+        call = next(c for c in self.assessment.report.occurrences if c.id == live)
+        task = next(t for t in self.study.tasks if t.id == link.task)
+        args = []
+        for arg in self._primitives[link.variant, live].arguments:
+            if isinstance(arg, relay.Constant):
+                args.append(arg.data.numpy())
+                continue
+            const = self._constants.get(call.arguments[arg].source)
+            value = const.data.numpy() if const is not None else None
+            if value is not None and arg == 0 and task.layout:
+                original = self.assessment.report.workloads[call.workload_id].attributes[
+                    "data_layout"
+                ]
+                order = tuple(original.index(c) for c in task.layout.data)
+                value = value.transpose(order).copy()
+            args.append(value)
+        return tuple(args)
 
 
 def _tir_digest(mod):
@@ -619,5 +647,12 @@ def extract(
         config=MappingProxyType(config),
         _typed=original,
         _primitives=MappingProxyType(primitives),
+        _constants=MappingProxyType(
+            {
+                edge.source: expr
+                for expr, edge in graph.refs.items()
+                if isinstance(expr, relay.Constant)
+            }
+        ),
         _views=MappingProxyType({key: v[0].function for key, v in lowered_edges.items()}),
     )

@@ -136,3 +136,72 @@ def test_partial_evidence_reprices_graph_and_replays_cross_column_winner():
             replace(report, plan=replace(report.plan, prices=blocked.plan.prices)),
             database=db,
         )
+
+
+def test_host_inputs_use_bound_weights_for_offline_correction():
+    from tvm.flex.dispatch.tuning import host as runner
+    from qnn_fixtures import dense, host
+
+    mod, _, _ = dense()
+    ex = fc.extract(
+        mod,
+        host(),
+        numerical="exact",
+        toolchain="llvm",
+        protocol="check",
+        per_call={"call0": [fc.Implementation(qnn="direct")]},
+    )
+    expected = mod["main"].body.args[1].data.numpy()
+    for name in ("graph.base", "graph.option1"):
+        task = get_task(ex, name)
+        arrays = runner._arguments(ex, task.id)
+        np.testing.assert_array_equal(arrays[1], expected)
+        if name == "graph.option1":
+            np.testing.assert_array_equal(arrays[-2], 5 * expected.sum(axis=1, dtype="int64"))
+    assert runner.protocol(ex, runner.Options())["input_generation"] == "source-constants-v1"
+
+    source, _, _ = dense_chain()
+    ex = matrix(source)
+    args = runner._arguments(ex, get_task(ex, "graph.base", 1).id)
+    np.testing.assert_array_equal(args[1], source["main"].body.args[0].args[1].data.numpy())
+
+
+def test_constant_inputs_follow_physical_axes_and_dynamic_weights():
+    import tvm
+    from tvm import relay
+    from tvm.flex import dispatch as d
+    from compiler_fixtures import extract
+    from qnn_fixtures import host, convolution_columns
+
+    data = np.arange(60, dtype="int8").reshape(1, 3, 4, 5)
+    w = relay.var("w", shape=(7, 3, 1, 1), dtype="int8")
+    conv = relay.qnn.op.conv2d(
+        relay.const(data),
+        w,
+        relay.const(4),
+        relay.const(-2),
+        relay.const(0.25),
+        relay.const(0.5),
+        channels=7,
+        kernel_size=(1, 1),
+        out_dtype="int32",
+    )
+    mod = tvm.IRModule.from_expr(conv)
+    base = extract(mod, target=host())
+    work = next(iter(base.assessment.report.workloads.values()))
+    spec = d.conv_layout(work, "NHWC", "OIHW", "NCHW")
+    ex = extract(
+        mod, target=host(), per_call={"call0": [fc.Implementation(layout=spec, qnn="direct")]}
+    )
+    link = next(l for l in ex.links if l.variant == "graph.option1")
+    x, weight, *_ = ex.constant_inputs(link)
+    np.testing.assert_array_equal(x, data.transpose(0, 2, 3, 1))
+    assert weight is None
+
+    ex, _, _ = convolution_columns()
+    link = next(l for l in ex.links if l.variant == "graph.option2" and l.calls == COVER)
+    values = ex.constant_inputs(link)
+    assert values[0] is None and values[1].shape == (6, 1, 1, 4)
+    assert all(v is not None for v in values[1:])
+    with pytest.raises(ValueError, match="foreign"):
+        ex.constant_inputs(base.links[0])

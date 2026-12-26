@@ -24,7 +24,6 @@ from time import perf_counter_ns
 
 import numpy as np
 import tvm
-from tvm import relay
 from tvm.contrib.popen_pool import PopenWorker
 
 from ...intrin.harness import _Guarded, _host
@@ -63,6 +62,7 @@ def protocol(ex, options):
         compiler=_host_config(ex),
         timer=options.to_dict(),
         oracle="unscheduled-task-v1",
+        input_generation="source-constants-v1",
         seed=71,
         rtol=1e-5,
         atol=1e-6,
@@ -81,23 +81,22 @@ def protocol(ex, options):
 
 def _arguments(ex, task):
     link = next(link for link in ex.links if link.task == task)
-    live = ex.source.preserved[link.calls[0]]
-    primitive = ex._primitives[link.variant, live]
+    constants = ex.constant_inputs(link)
     prim = ex.tasks[task].dispatched[0]["main"]
-    if len(primitive.arguments) + 1 != len(prim.params):
+    if len(constants) + 1 != len(prim.params):
         raise ValueError("expected one output following the task inputs")
     rng = np.random.default_rng(71)
     args = []
-    for param, expr in zip(prim.params, (*primitive.arguments, None)):
+    for i, param in enumerate(prim.params):
         buf = prim.buffer_map[param]
         shape = tuple(int(i) for i in buf.shape)
         dtype = str(buf.dtype)
-        if isinstance(expr, relay.Constant):
-            value = expr.data.numpy()
+        if i == len(constants):
+            value = np.zeros(shape, dtype=dtype)
+        elif constants[i] is not None:
+            value = constants[i]
             if value.shape != shape or value.dtype.name != dtype:
                 raise ValueError("constant differs from physical argument")
-        elif expr is None:
-            value = np.zeros(shape, dtype=dtype)
         elif dtype == "float32":
             value = rng.uniform(-1, 1, size=shape).astype(dtype)
         elif dtype in ("int8", "uint8", "int32"):
