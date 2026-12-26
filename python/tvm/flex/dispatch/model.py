@@ -183,13 +183,19 @@ class Region(_Node):
                         if (
                             previous.shape != tensor.shape
                             or previous.dtype != tensor.dtype
-                            or previous.logical_dtype != tensor.logical_dtype
                             or (previous.axes and tensor.axes and previous.axes != tensor.axes)
                         ):
                             raise ValueError(
                                 f"inconsistent input views of {edge.source}.{edge.port}"
                             )
-                        if previous.axes:
+                        if previous.logical_dtype != tensor.logical_dtype:
+                            # A raw consumer (e.g. cast) and a quantized consumer
+                            # share storage. Keep the common physical port here.
+                            # Each workload still owns its interpretation and scales.
+                            tensor = Tensor(
+                                tensor.shape, tensor.dtype, previous.axes or tensor.axes
+                            )
+                        elif previous.axes:
                             continue
                     inputs[edge] = Port(edge, tensor)
             for i, tensor in enumerate(work.outputs):
