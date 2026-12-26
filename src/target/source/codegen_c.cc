@@ -28,6 +28,7 @@
 
 #include <cctype>
 #include <iomanip>
+#include <limits>
 
 #include "../../arith/pattern_match.h"
 #include "codegen_params.h"
@@ -40,6 +41,7 @@ using namespace tir;
 // Preserve parallel loops only when the runtime explicitly supports launches.
 // This also applies to direct TIR builds, without the Relay AOT executor.
 TVM_REGISTER_PASS_CONFIG_OPTION("tir.aot_preserve_parallel_for", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tir.aot_require_parallel_num_tasks", Bool);
 
 void CodeGenC::Init(bool output_ssa) { print_ssa_form_ = output_ssa; }
 
@@ -1112,8 +1114,20 @@ void CodeGenC::VisitStmt_(const AssertStmtNode* op) {
 }
 
 void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
-  // TODO: make optional feature?
-  // LOG(INFO) << "EmitRestrictedParallelLaunch";
+  // An unannotated launch keeps the CRT default (all available workers).
+  // An explicit choice is part of the measured schedule. Never silently
+  // substitute a smaller team, even when the adapter caps the request.
+  int num_tasks = 0;
+  if (auto requested = op->annotations.Get("tir.parallel_num_tasks")) {
+    const auto* count = requested.value().as<IntImmNode>();
+    CHECK(count && count->dtype.is_int() && count->value > 0 &&
+          count->value <= std::numeric_limits<int>::max())
+        << "tir.parallel_num_tasks must be a positive int";
+    num_tasks = static_cast<int>(count->value);
+    if (const auto* extent = op->extent.as<IntImmNode>()) {
+      CHECK_GE(extent->value, num_tasks) << "tir.parallel_num_tasks exceeds the loop extent";
+    }
+  }
   ICHECK(is_zero(op->min));
   CHECK(can_return_launch_status_)
       << "Function " << current_function_name_
@@ -1171,6 +1185,11 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
   stream << "static int32_t " << lambda_name
          << "(int32_t task_id, TVMParallelGroupEnv* penv, void* cdata) {\n";
   int lambda_scope = BeginScope();
+  if (num_tasks) {
+    PrintIndent();
+    stream << "if (!penv || penv->num_task != " << num_tasks
+           << " || task_id < 0 || task_id >= penv->num_task) return -1;\n";
+  }
 
   PrintIndent();
   stream << closure_type << "* closure = (" << closure_type << "*)cdata;\n";
@@ -1199,22 +1218,42 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
   PrintIndent();
   PrintType(loop_dtype, stream);
   stream << " " << loop_var << "_extent = " << extent << ";\n";
-  PrintIndent();
-  PrintType(loop_dtype, stream);
-  stream << " " << loop_var << "_step = (" << loop_var
-         << "_extent + num_task - 1) / num_task;\n";
-  PrintIndent();
-  PrintType(loop_dtype, stream);
-  stream << " " << loop_var << "_begin = task_id * " << loop_var << "_step;\n";
-  PrintIndent();
-  PrintType(loop_dtype, stream);
-  stream << " " << loop_var << "_end = (task_id + 1) * " << loop_var << "_step;\n";
-  PrintIndent();
-  stream << "if (" << loop_var << "_begin > " << loop_var << "_extent) { " << loop_var
-         << "_begin = " << loop_var << "_extent; }\n";
-  PrintIndent();
-  stream << "if (" << loop_var << "_end > " << loop_var << "_extent) { " << loop_var
-         << "_end = " << loop_var << "_extent; }\n";
+  if (num_tasks) {
+    // All tasks receive at least one iteration. Distribute the remainder
+    // without computing (extent + num_task - 1), which could overflow.
+    PrintIndent();
+    stream << "if (" << loop_var << "_extent < num_task) return -1;\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_step = " << loop_var << "_extent / num_task;\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_extra = " << loop_var << "_extent % num_task;\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_begin = task_id * " << loop_var << "_step + (task_id < "
+           << loop_var << "_extra ? task_id : " << loop_var << "_extra);\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_end = " << loop_var << "_begin + " << loop_var
+           << "_step + (task_id < " << loop_var << "_extra);\n";
+  } else {
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_step = (" << loop_var << "_extent + num_task - 1) / num_task;\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_begin = task_id * " << loop_var << "_step;\n";
+    PrintIndent();
+    PrintType(loop_dtype, stream);
+    stream << " " << loop_var << "_end = (task_id + 1) * " << loop_var << "_step;\n";
+    PrintIndent();
+    stream << "if (" << loop_var << "_begin > " << loop_var << "_extent) { " << loop_var
+           << "_begin = " << loop_var << "_extent; }\n";
+    PrintIndent();
+    stream << "if (" << loop_var << "_end > " << loop_var << "_extent) { " << loop_var
+           << "_end = " << loop_var << "_extent; }\n";
+  }
 
   PrintIndent();
   stream << "for (";
@@ -1249,7 +1288,7 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
 
   PrintIndent();
   stream << "if (TVMBackendParallelLaunch(" << lambda_name << ", &" << closure_name
-         << ", 0) != 0) return -1;\n";
+         << ", " << num_tasks << ") != 0) return -1;\n";
 }
 
 // void CodeGenC::VisitStmt_(const ForNode* op) {
@@ -1275,6 +1314,10 @@ void CodeGenC::VisitStmt_(const ForNode* op) {
     constexpr const char* kAotPreserveParallelForOption = "tir.aot_preserve_parallel_for";
     bool opt_preserve_parallel_for =
         pass_ctx->GetConfig<Bool>(kAotPreserveParallelForOption, Bool(false)).value();
+    if (pass_ctx->GetConfig<Bool>("tir.aot_require_parallel_num_tasks", Bool(false)).value()) {
+      CHECK(opt_preserve_parallel_for && op->annotations.count("tir.parallel_num_tasks"))
+          << "Every CRT parallel loop needs an explicit tir.parallel_num_tasks";
+    }
     if (opt_preserve_parallel_for) {
       EmitRestrictedParallelLaunch(op);
     } else {
