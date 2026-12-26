@@ -235,3 +235,27 @@ def test_graph_replay_rejects_changed_coverage_and_policy():
         fc.build(ex, replace(result, calls=calls), database=db)
     with pytest.raises(ValueError, match="stale|reproduce|route"):
         fc.build(matrix(mod, config={}), result, database=db)
+
+
+def test_per_channel_unit_multiplier_still_shifts_and_scalar_identity_does_not():
+    # Relay skips the fixed-point product for equal scalar scales only.
+    # An equal-valued vector still left-shifts its INT32 input by one bit.
+    bias = 1_200_000_000
+    vector = dense_chain(bias_value=bias, scales=np.ones(7, "float32"))[0]
+    with pytest.raises(ValueError, match="overflow"):
+        matrix(vector)
+    mod, x, ref = dense_chain(bias_value=bias, scales=np.float32(1))
+    ex = matrix(mod)
+    db = ms.database.MemoryDatabase()
+    rec = native(db, ex, get_task(ex, "graph.option3"), 1)
+    plan = fc.select_graph(ex, [rec], database=db)
+    np.testing.assert_array_equal(execute(fc.build(ex, plan, database=db), x=x)[0], ref)
+
+
+def test_offset_after_requantization_checked_before_saturation():
+    # The worst allowed accumulator is -3 * (127 + 3) * 128.
+    # Adding bias fits exactly. Adding the output zero point -5 may overflow.
+    bias = -(2 ** 31) + 3 * 130 * 128
+    mod = dense_chain(bias_value=bias, scales=np.float32(1))[0]
+    with pytest.raises(ValueError, match="overflow"):
+        matrix(mod)

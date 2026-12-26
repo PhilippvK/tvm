@@ -108,15 +108,28 @@ def policy(report, sequence, layout):
 
 
 def _check_bound(report, sequence, bias):
-    """Conservatively check the addition and any left shift before the high product."""
+    """Bound the bias, pre-multiply shift and final zero-point addition."""
     anchor, _, out = (report.workloads[c.workload_id] for c in sequence)
     qa, qo = out.quantization
-    scale = max(qa.scale) / qo.scale[0]
-    shift = max(0, frexp(scale)[1]) if scale != 1.0 or min(qa.scale) != max(qa.scale) else 0
+    # Relay skips the fixed-point product for identical rank-zero constants.
+    # An equal-valued per-channel vector still uses a left shift for ratio 1.
+    shift = 0
+    if out.inputs[1].shape or out.inputs[3].shape or qa.scale != qo.scale:
+        mantissa, exponent = frexp(max(qa.scale) / qo.scale[0])
+        if int(mantissa * (1 << 31) + 0.5) == 1 << 31:
+            exponent += 1
+        shift = max(0, exponent)
     bounds = anchor.accumulator
     low = bounds.lower + int(bias.min())
     high = bounds.upper + int(bias.max())
-    if shift > 30 or low << shift < -(2 ** 31) or high << shift > 2 ** 31 - 1:
+    # The positive Q31 high product and any right shift can only reduce
+    # magnitude. Reserve room for the zero point before the final clip.
+    zero = qo.zero_point[0]
+    if (
+        shift > 30
+        or (low << shift) + min(0, zero) < -(2 ** 31)
+        or (high << shift) + max(0, zero) > 2 ** 31 - 1
+    ):
         raise ValueError("fused bias or requantization may overflow int32")
 
 

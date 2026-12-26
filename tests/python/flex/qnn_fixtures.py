@@ -156,12 +156,14 @@ def dense(
 
 
 def requantize_reference(values, scales, zero=-5):
-    """Integer reference for real multipliers in (0,1), using TFLite's two rounds."""
+    """Wide integer reference including left shifts, using TFLite's two rounds."""
     mantissa, exponent = np.frexp(np.asarray(scales, dtype="float64"))
     multiplier = np.floor(mantissa * (1 << 31) + 0.5).astype("int64")
-    shift = -exponent.astype("int64")
-    assert np.all((shift >= 0) & (shift <= 31))
-    high = (values.astype("int64") * multiplier + (1 << 30)) >> 31
+    exponent = exponent.astype("int64")
+    shift = np.maximum(0, -exponent)
+    assert np.all((exponent <= 30) & (shift <= 31))
+    shifted = values.astype("int64") << np.maximum(0, exponent)
+    high = (shifted * multiplier + (1 << 30)) >> 31
     magnitude = (np.abs(high) + (1 << shift) // 2) >> shift
     return np.clip(np.sign(high) * magnitude + zero, -128, 127).astype("int8")
 
