@@ -216,3 +216,37 @@ def dense_chain(
     )
     expr = relay.Tuple([z, y if expose == "input" else v]) if expose else z
     return tvm.IRModule.from_expr(expr), x, ref
+
+
+FUSE = "bias_requantize"
+COVER = ("call0", "call1", "call2")
+
+
+def matrix(mod, kind="llvm", *, config=DOUBLE, **kwargs):
+    choices = [
+        fc.Implementation(qnn="direct"),
+        fc.Implementation(fuse=FUSE),
+        fc.Implementation(qnn="direct", fuse=FUSE),
+    ]
+    return extract(
+        mod, target=host(kind), per_call={"call0": choices}, pass_config=config, **kwargs
+    )
+
+
+def convolution_columns(kind="llvm", **kwargs):
+    mod, x, refs = chain(**kwargs)
+    report = extract(mod, target=host(kind), pass_config=DOUBLE).assessment.report
+    first = report.workloads[report.occurrences[0].workload_id]
+    last = report.workloads[report.occurrences[3].workload_id]
+    out = d.conv_layout(first, "NHWC", "OHWI", "NCHW")
+    inp = d.conv_layout(last, "NCHW", "OIHW", "NHWC")
+    choices = {
+        "call0": [
+            fc.Implementation(layout=out),
+            fc.Implementation(layout=out, qnn="direct", fuse=FUSE),
+            fc.Implementation(layout=out, fuse=FUSE),
+            fc.Implementation(qnn="direct", fuse=FUSE),
+        ],
+        "call3": [fc.Implementation(layout=inp), fc.Implementation(layout=inp, qnn="direct")],
+    }
+    return extract(mod, target=host(kind), per_call=choices, pass_config=DOUBLE), x, refs

@@ -172,3 +172,27 @@ def compose(pieces, calls, info):
     typed = relay.transform.InferType()(tvm.IRModule({"main": fn}))
     typed = relay.transform.InferType()(relay.transform.SimplifyExpr()(typed))
     return replace(base, function=typed["main"], arguments=tuple(args), fusion=info)
+
+
+def fused_trace(extraction, task_id):
+    """Offer a scalar reduction at the final store instead of a full INT32 activation.
+
+    Only inline the pointwise tail. Preserve the native fixed-point ops, reduction
+    order, any separate weight sums and the late TFLite rounding transformation.
+    This is an optional schedule. The unscheduled compute remains the input to MS.
+    """
+    task = next((t for t in extraction.study.tasks if t.id == task_id), None)
+    if task is None or "fusion" not in task.options or task.schedule != "serial":
+        raise ValueError(f"{task_id} is not a fused serial task")
+    program = extraction.tasks[task_id].dispatched[0]
+    sch = tvm.tir.Schedule(program, seed=1, debug_mask="all")
+    blocks = list(sch.get_child_blocks(sch.get_block("root")))
+    reductions = [i for i, b in enumerate(blocks) if sch.get(b).init is not None]
+    anchors = [blocks[i] for i in reductions if sch.get(blocks[i]).name_hint.startswith("flex_")]
+    if len(anchors) != 1 or reductions[-1] >= len(blocks) - 1:
+        raise ValueError("expected one fused FLEX reduction with a pointwise tail")
+    for block in blocks[reductions[-1] + 1 : -1]:
+        sch.compute_inline(block)
+    sch.compute_at(anchors[0], sch.get_loops(blocks[-1])[-1], preserve_unit_loops=True)
+    sch.enter_postproc()
+    return sch.trace
