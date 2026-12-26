@@ -124,6 +124,17 @@ def test_partial_evidence_reprices_graph_and_replays_cross_column_winner():
     assert "Graph 9 us" in report.render()
     assert "Graph 9 us" in live.capture(report).render()
     assert "Complete extraction columns" in report.render()
+    # Add a whole-column competitor with the same physical conversion. It
+    # should now have a finite price, without displacing the mixed winner.
+    competitor = get_task(ex, "graph.option3")
+    candidates = planner.spaces.for_task(competitor.id).generate().candidates
+    candidate = next(c for c in candidates if c.rule == "fused_local")
+    extra = observation(db, planner.spaces, candidate, 7)
+    priced = planner.report(database=db, observations=records + [extra])
+    assert priced.selection.result.estimate.total_us == pytest.approx(12)
+    assert priced.graph.total_us == pytest.approx(9)
+    assert "conversion " + edge + " x1 at 2 us" in priced.render()
+    tuning.replay(base, priced, database=db)
     saved = tuning.Report.from_json(report.to_json())
     factory = tuning.replay(base, saved, database=db)
     assert len(factory.flex_manifest.invocations) == 3

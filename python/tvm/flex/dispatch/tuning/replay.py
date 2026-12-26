@@ -43,7 +43,9 @@ def replay(base, report, *, database=None, expected_manifest=None, mod_name="def
         )
         ex = project(initial, report).extraction
     else:
-        ex = space.prepare(base, saved.config, seed=saved.seed)
+        from .planner import price_columns
+
+        ex = space.prepare(price_columns(base, plan.prices), saved.config, seed=saved.seed)
     if saved != ex.generation or plan.study_digest != _digest("budget.study", ex.study):
         raise ValueError("stale source, target or generator policy")
     allocation = Accounting(plan)

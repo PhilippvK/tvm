@@ -18,7 +18,7 @@
 """Plan a serial search without launching a builder, runner or search strategy."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import zip_longest
 import math
 from types import MappingProxyType
@@ -64,6 +64,22 @@ def _priority(seed, candidate):
     return _digest("budget.order", (seed, c.rule, c.order, c.factor, c.unroll))
 
 
+def price_columns(base, prices):
+    """Price the same physical conversion identically in a column and a mixed path."""
+    if prices is None or not prices.conversions:
+        return base
+    variants = []
+    for variant in base.study.variants:
+        charges = tuple(
+            replace(c, us=prices.conversions[c.id])
+            if c.kind == "conversion" and c.id in prices.conversions
+            else c
+            for c in variant.charges
+        )
+        variants.append(replace(variant, charges=charges))
+    return replace(base, study=replace(base.study, variants=variants))
+
+
 def create(
     base,
     *,
@@ -88,7 +104,7 @@ def create(
     elif any(x is not None for x in (conversion_us, switch_us, workspace_bytes)):
         raise ValueError("graph prices require per_call extraction")
     check_limits(budget, baseline)
-    spaces = space.create(base, config, seed=seed)
+    spaces = space.create(price_columns(base, prices), config, seed=seed)
     ex = spaces.extraction
     summaries = []
     candidates = {}
