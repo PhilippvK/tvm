@@ -197,3 +197,150 @@ def test_qnn_raw_shape_and_type_guards():
         parameters([i8, i8, za, za, sa, sa], sa, 3, 7)
     with pytest.raises(ValueError, match="epilogue"):
         parameters([i8, i8, za, za, sa, sa, za], za, 3, 7)
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+@pytest.mark.parametrize(
+    "groups,split,point,dynamic,zero",
+    [
+        (1, False, False, False, -5),
+        (1, False, True, False, 0),
+        (2, False, False, False, 17),
+        (4, False, False, False, -128),
+        (4, True, False, False, 127),
+        (1, False, False, True, 3),
+    ],
+)
+def test_direct_conv(kind, groups, split, point, dynamic, zero):
+    from spatial_fixtures import sample
+
+    mod, feed, ref = sample(
+        groups=groups, split=split, point=point, zero=zero, dynamic=dynamic, batch=2
+    )
+    ex = direct(mod, kind)
+    scheme = "centered" if dynamic else "offline" if zero else "symmetric"
+    check(ex, "conv2d", feed, ref, scheme)
+    policy = get_task(ex, "graph.option1").options["direct_qnn"]
+    assert policy["padding"] == ("prepad" if scheme == "offline" else "guard")
+
+
+@pytest.mark.parametrize("kind", ["llvm", "c"])
+@pytest.mark.parametrize("groups,impl_layout", [(1, "OHWI"), (3, "HWOI")])
+def test_per_channel_weight_offsets_and_mixed_output(kind, groups, impl_layout):
+    # Unequal odd extents catch axis confusion independently of numerical agreement.
+    rng = np.random.default_rng(116)
+    x = rng.integers(-128, 128, (1, 5, 7, 3), dtype="int8")
+    oc = 5 if groups == 1 else 3
+    w = rng.integers(-128, 128, (oc, 3 // groups, 3, 3), dtype="int8")
+    zw = np.arange(oc, dtype="int32") - 2
+    c = relay.const
+    out = relay.qnn.op.conv2d(
+        relay.var("x", shape=x.shape, dtype="int8"),
+        c(w),
+        c(-7),
+        c(zw),
+        c(0.1),
+        c(np.linspace(0.1, 0.5, oc, dtype="float32")),
+        data_layout="NHWC",
+        kernel_layout="OIHW",
+        out_layout="NCHW",
+        kernel_size=(3, 3),
+        padding=(1, 1),
+        groups=groups,
+        channels=oc,
+        out_dtype="int32",
+    )
+    mod = tvm.IRModule.from_expr(out)
+    ref = np.zeros((1, oc, 5, 7), dtype="int64")
+    for o in range(oc):
+        for h in range(5):
+            for col in range(7):
+                for ic in range(3 // groups):
+                    for dy in range(3):
+                        for dx in range(3):
+                            y, xp = h + dy - 1, col + dx - 1
+                            if 0 <= y < 5 and 0 <= xp < 7:
+                                val = int(x[0, y, xp, ic + o // (oc // groups) * (3 // groups)])
+                                ref[0, o, h, col] += (val + 7) * (
+                                    int(w[o, ic, dy, dx]) - int(zw[o])
+                                )
+    base = extract(mod, target=host(kind))
+    work = next(iter(base.assessment.report.workloads.values()))
+    impl = fc.Implementation(qnn="direct", layout=d.conv_layout(work, "NHWC", impl_layout, "NCHW"))
+    ex = extract(mod, target=host(kind), per_call={"call0": [impl]})
+    check(ex, "conv2d", {"x": x}, ref, "centered")
+
+
+@pytest.mark.parametrize("kernel", ["OIHW", "IOHW", "HWIO", "HWOI", "OHWI"])
+def test_split_multiplier_preserves_channel_order_across_kernel_layouts(kernel):
+    from spatial_fixtures import sample
+
+    mod, feed, ref = sample(groups=4, split=True, zero=-6)
+    base = extract(mod, target=host())
+    work = next(iter(base.assessment.report.workloads.values()))
+    impl = fc.Implementation(qnn="direct", layout=d.conv_layout(work, "NCHW", kernel))
+    ex = extract(mod, target=host(), per_call={"call0": [impl]})
+    check(ex, "conv2d", feed, ref, "offline")
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+def test_per_layer_direct_and_canonical(kind):
+    from qnn_fixtures import chain, DOUBLE
+
+    mod, x, refs = chain()
+    report = extract(mod, target=host(kind), pass_config=DOUBLE).assessment.report
+    choices = {}
+    for i, layout in [(0, ("NHWC", "OHWI", "NCHW")), (3, ("NCHW", "HWIO", "NHWC"))]:
+        call = report.occurrences[i]
+        spec = d.conv_layout(report.workloads[call.workload_id], *layout)
+        choices[call.id] = [fc.Implementation(layout=spec, qnn=qnn) for qnn in (None, "direct")]
+    ex = extract(mod, target=host(kind), per_call=choices, pass_config=DOUBLE)
+    for first, last in [(1, 2), (2, 1), (2, 2)]:
+        db = ms.database.MemoryDatabase()
+        records = [
+            native(db, ex, get_task(ex, "graph.option" + str(v), i), 1)
+            for i, v in enumerate([first, 1, 1, last])
+        ]
+        picked = fc.select_graph(ex, records, database=db)
+        assert not picked.charges and picked.total_us == 4
+        built = fc.build(ex, picked, database=db)
+        assert len(built.flex_manifest.invocations) == 4
+        np.testing.assert_array_equal(execute(built, x=x)[0], refs[0])
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+def test_direct_relay_conv_strategy(kind):
+    from spatial_fixtures import sample
+
+    mod, feed, ref = sample(groups=2, zero=-13)
+    with tvm.transform.PassContext(
+        opt_level=3, disabled_pass=["qnn.Legalize"], config={"tir.disable_vectorize": True}
+    ):
+        factory = relay.build(mod, target=host(kind))
+    np.testing.assert_array_equal(execute(factory, **feed)[0], ref)
+
+
+def test_padded_correction_temporary_is_priced():
+    from spatial_fixtures import sample
+
+    mod, _, ref = sample(zero=-3)
+    ex = direct(mod)
+    db = ms.database.MemoryDatabase()
+    rec = native(db, ex, get_task(ex, "graph.option1"), 1)
+    pick = fc.select_graph(ex, [rec], database=db)
+    temporary = pick.calls["call0"].temporary_bytes
+    assert temporary >= 4 * 7 * 12
+    assert pick.peak_bytes == ref.size * 4 + temporary
+    with pytest.raises(ValueError, match="workspace"):
+        fc.select_graph(ex, [rec], database=db, workspace_bytes=pick.peak_bytes - 1)
+
+
+def test_canonical_qnn_diagnoses_unsupported_filter_permutation():
+    from spatial_fixtures import sample
+
+    mod, _, _ = sample(zero=-3)
+    report = extract(mod, target=host()).assessment.report
+    work = next(iter(report.workloads.values()))
+    impl = fc.Implementation(layout=d.conv_layout(work, "NCHW", "IOHW"))
+    with pytest.raises(ValueError, match="canonical.*IOHW"):
+        extract(mod, target=host(), per_call={"call0": [impl]})

@@ -273,21 +273,21 @@ def _infer_one(item):
     """Infer a self-contained primitive independently of its siblings."""
     fn = item.function
     # A Sequential at opt_level=0 would silently skip the two QNN passes.
-    if (
-        not item.direct
-        and isinstance(fn.body, relay.Call)
-        and str(fn.body.op.name).startswith("qnn.")
-    ):
-        mod = tvm.IRModule({"main": fn})
-        for transform in (
-            relay.transform.InferType(),
-            relay.qnn.transform.Legalize(),
-            relay.transform.InferType(),
-            relay.qnn.transform.CanonicalizeOps(),
-            relay.transform.FoldConstant(),
-        ):
-            mod = transform(mod)
-        fn = mod["main"]
+    if item.direct or isinstance(fn.body, relay.Call) and str(fn.body.op.name).startswith("qnn."):
+        mod = relay.transform.InferType()(tvm.IRModule({"main": fn}))
+        legalized = relay.transform.InferType()(relay.qnn.transform.Legalize()(mod))
+        if item.direct:
+            if not tvm.ir.structural_equal(mod["main"], legalized["main"]):
+                raise ValueError("target legalization invalidated the direct QNN reduction")
+            fn = legalized["main"]
+        else:
+            expr = legalized["main"].body
+            if isinstance(expr, relay.Call) and expr.op.name == "qnn.conv2d":
+                kernel = str(expr.attrs.kernel_layout)
+                if kernel not in ("OIHW", "HWOI", "HWIO", "OHWI"):
+                    raise ValueError(f"canonical qnn.conv2d cannot represent {kernel} weights")
+            canonical = relay.qnn.transform.CanonicalizeOps()(legalized)
+            fn = relay.transform.FoldConstant()(canonical)["main"]
     prepared = finish(item, fn)
     # Match the build prefix, including redundant casts. SimplifyExpr can
     # revisit the whole module for each function. These are closed Relay

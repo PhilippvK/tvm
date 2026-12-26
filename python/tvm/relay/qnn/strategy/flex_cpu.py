@@ -20,8 +20,8 @@
 from tvm.topi import flex_cpu
 from tvm.topi.flex_cpu.qnn import parameters
 from tvm.topi.utils import get_const_int
-from ...op.strategy.flex_cpu import _single
-from .generic import qnn_dense_strategy
+from ...op.strategy.flex_cpu import _compute_conv2d, _conv_layouts, _single
+from .generic import qnn_dense_strategy, qnn_conv2d_strategy
 
 
 def _dense(attrs, inputs, out_type):
@@ -42,3 +42,24 @@ def _dense(attrs, inputs, out_type):
 def dense_strategy(attrs, inputs, out_type, target):
     """Keep the original signed reduction and do not infer a fused output policy."""
     return _single("qnn_dense", _dense)
+
+
+def _conv2d(attrs, inputs, out_type):
+    data, weight = inputs[:2]
+    dl, kl, ol = _conv_layouts(attrs)
+    flex_cpu.conv2d_variant(data, weight, dl, kl, ol, int(attrs.groups))
+    channels = get_const_int(out_type.shape[ol.index("C")])
+    groups = int(attrs.groups)
+    if groups < 1:
+        raise ValueError("invalid direct QNN convolution groups")
+    k = get_const_int(data.shape[dl.index("C")]) // groups
+    for axis in "HW":
+        k *= get_const_int(weight.shape[kl.index(axis)])
+    points = parameters(inputs, out_type, channels, k)
+    return _compute_conv2d(attrs, inputs[:2], out_type, zero_points=points)
+
+
+@qnn_conv2d_strategy.register("flex_cpu")
+def conv2d_strategy(attrs, inputs, out_type, target):
+    """Use one unblocked grouped, ordinary or depthwise reduction."""
+    return _single("qnn_conv2d", _conv2d)

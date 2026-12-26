@@ -20,21 +20,31 @@
 from math import prod
 
 import numpy as np
+import tvm
 from tvm import relay
+from ..layouts import conv_geometry
 
 
 def contract(work, constant_weight):
     """Derive a replayable decision from the typed physical workload."""
-    if work.op != "dense" or work.attributes.get("pattern") != "qnn":
-        raise ValueError("direct QNN requires qnn.dense")
+    if (
+        work.op not in ("dense", "conv2d", "depthwise_conv2d")
+        or work.attributes.get("pattern") != "qnn"
+    ):
+        raise ValueError("direct QNN requires qnn.dense or qnn.conv2d")
     data, weight = work.inputs[:2]
     out = work.outputs[0]
     storage = (data.dtype, weight.dtype, out.dtype)
     if storage != ("int8", "int8", "int32"):
         raise ValueError("direct QNN requires signed int8 operands and int32 output")
-    if len(data.shape) != 2 or len(weight.shape) != 2 or data.shape[1] != weight.shape[1]:
-        raise ValueError("direct qnn.dense requires matching matrices")
-    channels = out.shape[1]
+    axis = 1
+    if work.op == "dense":
+        if len(data.shape) != 2 or len(weight.shape) != 2 or data.shape[1] != weight.shape[1]:
+            raise ValueError("direct qnn.dense requires matching matrices")
+    else:
+        conv_geometry(work)
+        axis = work.attributes["out_layout"].index("C")
+    channels = out.shape[axis]
     if not all(type(n) is int and n > 0 for t in (data, weight, out) for n in t.shape):
         raise ValueError("direct QNN requires positive static extents")
     qa, qw = work.quantization
@@ -55,7 +65,12 @@ def contract(work, constant_weight):
             correction = "symmetric"
         elif constant_weight:
             correction = "offline"
+    padding = "none"
+    if work.op != "dense" and any(work.attributes["padding"]):
+        padding = "prepad" if correction == "offline" else "guard"
     return dict(
+        axis=axis,
+        padding=padding,
         storage=storage,
         correction=correction,
         channels=channels,
@@ -68,6 +83,8 @@ def reduction(call, work, params, metadata):
     """Factor a symmetric weight correction into one offline INT32 vector."""
     weight = call.args[1]
     policy = contract(work, isinstance(weight, relay.Constant))
+    operands = list(params)
+    attrs = call.attrs
     points = list(metadata)
     correction = None
     if policy["correction"] != "centered":
@@ -75,10 +92,25 @@ def reduction(call, work, params, metadata):
     if policy["correction"] == "offline":
         w = weight.data.numpy()
         za = work.quantization[0].zero_point[0]
+        if work.op != "dense":
+            layout = work.attributes["kernel_layout"]
+            # Flatten O,I in that order. In a split depthwise kernel I is
+            # the multiplier, so the resulting rows are still in output order.
+            w = w.transpose(tuple(layout.index(c) for c in "OIHW")).reshape(policy["channels"], -1)
+        if policy["padding"] == "prepad":
+            # The factored dot uses input zero point 0. Real zero at every
+            # excluded sample must still contribute za before compensation.
+            top, left, bottom, right = work.attributes["padding"]
+            pads = {"H": (top, bottom), "W": (left, right)}
+            widths = [pads.get(c, (0, 0)) for c in work.attributes["data_layout"]]
+            operands[0] = relay.nn.pad(operands[0], widths, relay.const(za, "int8"))
+            options = {str(k): attrs[k] for k in attrs.keys()}
+            options["padding"] = (0, 0, 0, 0)
+            attrs = tvm.ir.make_node(str(attrs.type_key), **options)
         correction = -za * w.sum(axis=1, dtype="int64")
         if np.any(correction < -(2 ** 31)) or np.any(correction > 2 ** 31 - 1):
             raise ValueError("direct QNN offline correction would overflow")
-    body = relay.Call(call.op, params + points, call.attrs, call.type_args, call.span)
+    body = relay.Call(call.op, operands + points, attrs, call.type_args, call.span)
     if correction is not None:
-        body = relay.nn.bias_add(body, relay.const(correction.astype("int32")), axis=1)
+        body = relay.nn.bias_add(body, relay.const(correction.astype("int32")), axis=policy["axis"])
     return body, policy

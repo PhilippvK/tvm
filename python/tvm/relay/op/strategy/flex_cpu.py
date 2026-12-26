@@ -101,7 +101,7 @@ def _conv_layouts(attrs):
     )
 
 
-def _compute_conv2d(attrs, inputs, out_type):
+def _compute_conv2d(attrs, inputs, out_type, *, zero_points=None):
     data_layout, kernel_layout, out_layout = _conv_layouts(attrs)
     return [
         flex_cpu.conv2d(
@@ -115,6 +115,7 @@ def _compute_conv2d(attrs, inputs, out_type):
             padding=tuple(attrs.padding),
             strides=tuple(attrs.strides),
             dilation=tuple(attrs.dilation),
+            zero_points=zero_points,
         )
     ]
 

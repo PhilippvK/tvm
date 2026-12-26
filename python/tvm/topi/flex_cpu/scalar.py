@@ -75,6 +75,7 @@ def conv2d(
     padding,
     strides,
     dilation,
+    zero_points=None,
 ):
     """Explicit direct convolution. Preserve both common depthwise kernel representations."""
     variant = conv2d_variant(data, weight, data_layout, kernel_layout, out_layout, groups)
@@ -106,15 +107,21 @@ def conv2d(
         iw = width * sw + kw * dw_stride - padding[1]
         pos = {"N": n, "C": channel, "H": ih, "W": iw}
         value = data[tuple(pos[axis] for axis in data_layout)]
+        if zero_points is not None:
+            value = center(value, zero_points[0], 0)
         if has_padding:
             inside = tir.all(ih >= 0, ih < x["H"], iw >= 0, iw < x["W"])
-            value = tir.if_then_else(inside, value, tir.const(0, data.dtype))
+            value = tir.if_then_else(inside, value, tir.const(0, value.dtype))
         if split:
             row, col = group, o % output_group
         else:
             row, col = o, 0 if dw else ic
         pos = {"O": row, "I": col, "H": kh, "W": kw}
         kernel = weight[tuple(pos[axis] for axis in kernel_layout)]
+        if zero_points is not None:
+            kernel = center(kernel, zero_points[1], o)
         return te.sum(value.astype(out_dtype) * kernel.astype(out_dtype), axis=axes)
 
+    if zero_points is not None:
+        variant = "qnn_" + variant
     return te.compute(out_shape, compute, name="flex_" + variant, tag="flex_cpu." + variant)
