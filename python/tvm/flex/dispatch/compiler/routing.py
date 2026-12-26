@@ -212,10 +212,12 @@ def _boundary(edge, before, after, views, prices):
     item = Conversion(edge, before, after)
     if item in views:
         return None
-    if item.id not in prices.conversions:
+    if prices is not None and item.id not in prices.conversions:
         raise _Infeasible("unpriced view " + item.id)
     views.add(item)
-    return Charge(item.id, "conversion", prices.conversions[item.id])
+    return Charge(
+        item.id, "conversion", prices.conversions[item.id] if prices is not None else None
+    )
 
 
 class Frontier:
@@ -246,6 +248,17 @@ class Frontier:
             delta[self.last[e] + 1] -= self.size[e]
         self.live = tuple(accumulate(delta))
 
+    def footprint(self, steps, views):
+        """Inspect one fixed serial path without supplying or inferring prices."""
+        state = (frozenset(), frozenset(), None)
+        path = Route()
+        index = 0
+        for step in steps:
+            state, path = self.advance(index, None, state, path, step)
+            index += len(step.calls)
+        _, path = self.advance(index, None, state, path, None)
+        return path.peak, {c.id: self.size[views[c.id].edge] for c in path.charges}
+
     def advance(self, index, prices, state, path, option):
         layouts, views, previous = state
         layouts = dict(layouts)
@@ -262,7 +275,10 @@ class Frontier:
             work = self.report.workloads[call.workload_id]
             task = option.task
             current = placement(task.execution)
-            if prices.affinity:
+            if prices is None:
+                if previous and previous != current:
+                    raise ValueError("unmeasured footprint requires a single placement")
+            elif prices.affinity:
                 if task.options.get("caller_only"):
                     if previous is None:
                         raise _Infeasible("unbound caller")
@@ -290,16 +306,21 @@ class Frontier:
             scratch = option.temporary_bytes
             previous = current
         else:
-            if prices.affinity and previous:
+            if prices is not None and prices.affinity and previous:
                 charges.append(_switch(prices, "outputs", previous, UNBOUND))
             for edge in self.report.outputs:
                 if edge in layouts:
                     charges.append(_boundary(edge, layouts[edge], self.source[edge], views, prices))
         peak = max(path.peak, live + scratch + sum(self.size[v.edge] for v in views))
-        if prices.workspace_bytes is not None and peak > prices.workspace_bytes:
+        if (
+            prices is not None
+            and prices.workspace_bytes is not None
+            and peak > prices.workspace_bytes
+        ):
             raise _Infeasible("workspace exceeded")
         charges = tuple(c for c in charges if c)
-        value += sum(Fraction(str(c.us)) for c in charges if not c.included)
+        if prices is not None:
+            value += sum(Fraction(str(c.us)) for c in charges if not c.included)
         next_state = (
             frozenset((e, fmt) for e, fmt in layouts.items() if self.last[e] > end),
             frozenset(v for v in views if self.last[v.edge] > end),

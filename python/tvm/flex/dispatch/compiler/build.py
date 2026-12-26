@@ -33,7 +33,16 @@ from .audit import Manifest, Use, audit, ordered_uses
 
 class _Materializer:
     def __init__(
-        self, ex, plan, replayed, *, trivial=False, fixed=None, candidate=None, patch_epilogue=None
+        self,
+        ex,
+        plan,
+        replayed,
+        *,
+        trivial=False,
+        fixed=None,
+        candidate=None,
+        patch_epilogue=None,
+        preflight=None,
     ):
         saved = {}
         if fixed is not None:
@@ -46,7 +55,8 @@ class _Materializer:
             if fused != ([] if patch_epilogue is None else [patch_epilogue]):
                 raise ValueError("fixed replay requires the same explicit patch epilogue")
         self.patch_epilogue = patch_epilogue
-        self.required = set()
+        self.required = set(preflight.copies if preflight else ())
+        proposed = {step.calls[0]: step for step in preflight.steps} if preflight else {}
         self.ex = ex
         tasks = {t.id: t for t in ex.study.tasks}
         variants = {v.id: v for v in ex.study.variants}
@@ -77,7 +87,10 @@ class _Materializer:
                     continue
                 assignment = plan.result.assignments[name] if plan else None
                 previous = saved.get(source_names[name])
-                if previous is not None:
+                choice = proposed[source_names[name]] if preflight else None
+                if choice is not None:
+                    vid = choice.variant
+                elif previous is not None:
                     if previous.variant != fallback or previous.record is not None:
                         raise ValueError("expected a fixed default assignment")
                     vid = previous.variant
@@ -99,10 +112,19 @@ class _Materializer:
                 step = next(step for step in variants[vid].steps if name in step.calls)
                 task = tasks[step.task]
                 covered = None
+                if choice and (
+                    task.id != choice.task
+                    or tuple(source_names[c] for c in step.calls) != choice.calls
+                ):
+                    raise ValueError("stale candidate coverage")
                 if len(step.calls) > 1:
-                    if step.calls[0] != name or not plan or "fusion" not in task.options:
+                    if (
+                        step.calls[0] != name
+                        or not (plan or choice)
+                        or "fusion" not in task.options
+                    ):
                         raise ValueError("unsupported composite invocation")
-                    for member in step.calls[1:]:
+                    for member in step.calls[1:] if plan else ():
                         other = plan.result.assignments[member]
                         if (other.variant, other.task, other.record) != (
                             vid,
@@ -137,6 +159,9 @@ class _Materializer:
                     else:
                         program = fixed_program(ex, task, original, ids)
                     scheduled = _tir_digest(program)
+                elif choice:
+                    program = replayed[choice.id]
+                    scheduled = choice.program
                 elif trivial:
                     # An identity trace has no transformations. Install the exact
                     # extracted module through the checked TIR replay path.
@@ -172,6 +197,7 @@ class _Materializer:
                     assignment.record if assignment else None,
                     code,
                     covered=covered,
+                    candidate=choice.id if choice else None,
                 )
                 # A composite code digest is checked after joining its exclusive source calls.
                 if previous is not None and (
@@ -185,9 +211,10 @@ class _Materializer:
                     region.id,
                     use,
                 )
-                self.required.update(
-                    edge.id for edge in variants[vid].charges if edge.kind == "conversion"
-                )
+                if not preflight:
+                    self.required.update(
+                        edge.id for edge in variants[vid].charges if edge.kind == "conversion"
+                    )
         self.views = {}
 
     def _convert(self, edge, value, before, after):
@@ -293,7 +320,16 @@ class _Materializer:
 
 
 def _build(
-    ex, plan, replayed, mod_name, *, trivial=False, fixed=None, candidate=None, patch_epilogue=None
+    ex,
+    plan,
+    replayed,
+    mod_name,
+    *,
+    trivial=False,
+    fixed=None,
+    candidate=None,
+    patch_epilogue=None,
+    preflight=None,
 ):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
@@ -319,6 +355,7 @@ def _build(
         fixed=fixed,
         candidate=candidate,
         patch_epilogue=patch_epilogue,
+        preflight=preflight,
     )
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)

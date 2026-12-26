@@ -54,6 +54,7 @@ class Use(NamedTuple):
     code: str
     epilogue: Optional[PatchEpilogue] = None
     covered: Optional[Tuple[str, ...]] = None
+    candidate: Optional[str] = None
 
     @property
     def output(self):
@@ -75,9 +76,16 @@ class Invocation(_Node):
     inputs: Tuple[Edge, ...]
     epilogue: Optional[PatchEpilogue] = field(default=None, metadata={"omit_none": True})
     covered: Optional[Tuple[str, ...]] = field(default=None, metadata={"omit_none": True})
+    candidate: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         _required(self, "task", "code", "symbol")
+        if self.candidate is not None:
+            _required(self, "candidate")
+            if self.call is None or self.record is not None or self.epilogue:
+                raise ValueError(
+                    "an unmeasured candidate cannot have a tuning record or a fixed patch"
+                )
         if (self.call is None) != (self.variant is None):
             raise ValueError("incomplete source invocation")
         if self.epilogue and (self.call is None or self.record is not None):
@@ -87,9 +95,9 @@ class Invocation(_Node):
             or len(set(self.covered)) != 3
             or self.call != self.covered[0]
             or self.epilogue
-            or self.record is None
+            or (self.record is None and self.candidate is None)
         ):
-            raise ValueError("invalid measured epilogue coverage")
+            raise ValueError("invalid epilogue coverage")
         if self.call is None and self.record is not None:
             raise ValueError("a fixed conversion cannot have a record")
 
