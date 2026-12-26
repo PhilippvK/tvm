@@ -160,8 +160,9 @@ def test_internal_calls(interface_api, use_unpacked_api, test_runner):
 
     lib_mod = compiled_models[0].executor_factory.lib.imported_modules[0]
     main_source = lib_mod.get_source()
-    assert main_source.count("int32_t tvmgen_default_fused_nn_contrib_depthwise_conv2d_NCHWc") == 2
-    assert main_source.count("int32_t tvmgen_default_fused_layout_transform") == 6
+    status = "int32_t" if use_unpacked_api else "int"
+    assert main_source.count(f"{status} tvmgen_default_fused_nn_contrib_depthwise_conv2d_NCHWc") == 2
+    assert main_source.count(f"{status} tvmgen_default_fused_layout_transform") == 6
 
 
 @tvm.testing.requires_corstone300

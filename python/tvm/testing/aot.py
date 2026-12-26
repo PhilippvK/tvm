@@ -399,7 +399,7 @@ def _emit_main_fake_packed_values(main_file):
 def _emit_entry_function_forward_declaration(main_file, mod_name, entrypoint_suffix):
     main_file.write(
         f"int {_mangle_name(mod_name, entrypoint_suffix)}"
-        f"(TVMValue[], int32_t[], int32_t, void*, int32_t, void*);\n"
+        f"(TVMValue*, int*, int, TVMValue*, int*, void*);\n"
     )
 
 
@@ -418,6 +418,7 @@ def _emit_main_packed_call(main_file, input_map, output_list, mod_name, entrypoi
         {tensors_name}[{packed_index}].byte_offset = 0;
         {tensors_name}[{packed_index}].strides = NULL;
         {values_name}[{packed_index}].v_handle = &{tensors_name}[{packed_index}];
+        {typeids_name}[{packed_index}] = kTVMDLTensorHandle;
         """
         )
 
@@ -428,7 +429,7 @@ def _emit_main_packed_call(main_file, input_map, output_list, mod_name, entrypoi
         f"""
     DLTensor {tensors_name}[{num_tensors}];
     TVMValue {values_name}[{num_tensors}];
-    int32_t {typeids_name}[{num_tensors}];
+    int {typeids_name}[{num_tensors}];
     """
     )
 
@@ -439,7 +440,7 @@ def _emit_main_packed_call(main_file, input_map, output_list, mod_name, entrypoi
 
     main_file.write(
         f"{_mangle_name(mod_name, entrypoint_suffix)}"
-        f"({values_name}, {typeids_name}, 0, NULL, 0, NULL);\n"
+        f"({values_name}, {typeids_name}, {num_tensors}, NULL, NULL, NULL);\n"
     )
     main_file.write("\n")
 

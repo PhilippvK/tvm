@@ -350,7 +350,7 @@ def test_subroutine_call():
 
     source = built.get_source()
     assert (
-        source.count("main(void*") == 2
+        source.count("main(TVMValue*") == 2
     ), "Expected two occurrences, for forward-declaration and definition"
     assert (
         source.count("subroutine(float*") == 2

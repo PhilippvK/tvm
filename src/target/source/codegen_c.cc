@@ -1174,16 +1174,16 @@ void CodeGenC::EmitRestrictedParallelLaunch(const ForNode* op) {
     decl_stream << " " << GetVarID(v.get()) << ";\n";
   }
   decl_stream << "} " << closure_type << ";\n";
-  decl_stream << "static int32_t " << lambda_name
-              << "(int32_t task_id, TVMParallelGroupEnv* penv, void* cdata);\n";
+  decl_stream << "static int " << lambda_name
+              << "(int task_id, TVMParallelGroupEnv* penv, void* cdata);\n";
 
   // Emit the helper function into a side stream.  Finish() emits decl_stream before
   // stream, so the helper appears before the entry function that calls it.
   std::ostringstream old_stream;
   std::swap(stream, old_stream);
 
-  stream << "static int32_t " << lambda_name
-         << "(int32_t task_id, TVMParallelGroupEnv* penv, void* cdata) {\n";
+  stream << "static int " << lambda_name
+         << "(int task_id, TVMParallelGroupEnv* penv, void* cdata) {\n";
   int lambda_scope = BeginScope();
   if (num_tasks) {
     PrintIndent();

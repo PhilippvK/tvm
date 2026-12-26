@@ -21,6 +21,7 @@ import ctypes
 from dataclasses import replace
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 
@@ -174,7 +175,7 @@ def test_candidate_width_and_scratch(tmp_path, first, channels, method, kernel, 
         if private:
             assert f"int8_t patch[{private}]" in src
             if launch:
-                assert src.index("_lambda(int32_t") < src.index(f"int8_t patch[{private}]")
+                assert src.index("_lambda(int task_id") < src.index(f"int8_t patch[{private}]")
                 assert src.index(f"int8_t patch[{private}]") < src.index(
                     "TVMBackendParallelLaunch("
                 )
@@ -290,7 +291,7 @@ def test_compiled_mixed_aot(tmp_path):
     driver = r"""
 #include <stdint.h>
 #include <tvm/runtime/c_backend_api.h>
-int32_t tvmgen_default_run(TVMValue*,int*,int,TVMValue*,int*,void*);
+int tvmgen_default_run(TVMValue*,int*,int,TVMValue*,int*,void*);
 static int launches;
 static int cap;
 
@@ -310,6 +311,7 @@ int run(int8_t* x,int32_t* y,int workers) {
   int types[]={kTVMDLTensorHandle,kTVMDLTensorHandle},type;
   launches=0;
   cap=workers;
+  if (!tvmgen_default_run(args,types,1,&out,&type,NULL) || launches) return -99;
   int rc=tvmgen_default_run(args,types,2,&out,&type,NULL);
   return rc==0?launches:-launches;
 }
@@ -421,3 +423,56 @@ def test_stale_offline_weight_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="stale CRT weight"):
         fc.build_crt_candidate(bad, {"call0": task.id})
+
+
+def test_packed_crt_abi_and_argument_counts(tmp_path):
+    """RV32 GCC can use long for int32_t. Compare the actual CRT function types."""
+    ex = extract(
+        tmp_path,
+        network(second=True),
+        {"call0": [variant(2, "local", K48)], "call2": [variant(1, "local", K16)]},
+    )
+    picks = {
+        name: next((t.id for t in group if "crt" in t.options), group[0].id)
+        for name, group in rows(ex).items()
+    }
+    app = fc.build_crt_candidate(ex, picks)
+    src = code(tmp_path, app)
+    assert "_lambda(int task_id" in src
+    pattern = r"\(int\*\) stack_tcode, (\d+), &ret_val"
+    # Two operator operands plus output and two pools. A cast has only one input.
+    assert re.findall(pattern, src) == ["5", "4", "5"]
+    assert re.search(r"return tvmgen_default___tvm_main__\(tensors, tensor_types, 4,", src)
+    assert src.count("] = kTVMDLTensorHandle;") == 2
+    assert "type_code[1] : kTVMDLTensorHandle" in src
+    assert "type_code[2]" not in src
+    cc = shutil.which("riscv32-esp-elf-gcc")
+    if not cc:
+        return
+    crt = Path(tvm.micro.get_standalone_crt_dir())
+    with tarfile.open(tmp_path / "model.tar") as model:
+        for path in model.getnames():
+            if "codegen/host/src/" not in path or not path.endswith(".c"):
+                continue
+            data = model.extractfile(path).read().decode()
+            if "TVMBackendParallelLaunch(" in data:
+                for inv in app.flex_manifest.invocations:
+                    data += f'\n_Static_assert(__builtin_types_compatible_p(__typeof__(&{inv.symbol}),TVMBackendPackedCFunc),"packed ABI");\n'
+            subprocess.run(
+                [
+                    cc,
+                    "-std=gnu11",
+                    "-march=rv32imafc_zicsr_zifencei_zaamo_zalrsc_xespv2p1",
+                    "-mabi=ilp32f",
+                    "-Werror=incompatible-pointer-types",
+                    "-fsyntax-only",
+                    "-I",
+                    crt / "include",
+                    "-x",
+                    "c",
+                    "-",
+                ],
+                input=data,
+                text=True,
+                check=True,
+            )

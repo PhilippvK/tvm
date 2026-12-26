@@ -69,6 +69,34 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_d
   CodeGenC::Init(output_ssa);
 }
 
+static bool IsPackedEntry(const PrimFunc& func) {
+  auto conv = func->GetAttr<Integer>(tvm::attr::kCallingConv);
+  return conv.defined() && conv.value()->value == static_cast<int>(CallingConv::kCPackedFunc);
+}
+
+void CodeGenCHost::PrintFunctionSignature(const String& name, const PrimFunc& func,
+                                          std::ostream& os) {
+  if (!IsPackedEntry(func)) {
+    return CodeGenC::PrintFunctionSignature(name, func, os);
+  }
+  // Match TVMBackendPackedCFunc, including on RV32 targets where int32_t is
+  // long. Equal-width integer types need not have compatible pointers.
+  static constexpr const char* types[] = {"TVMValue*", "int*", "int", "TVMValue*", "int*", "void*"};
+  ICHECK_EQ(func->params.size(), 6U);
+  PrintFuncPrefix(os);
+  os << "int";
+  PrintExtraAttrs(func, os);
+  os << " " << name << "(";
+  for (size_t i = 0; i < func->params.size(); ++i) {
+    const Var& var = func->params[i];
+    os << (i ? ", " : "") << types[i];
+    os << " " << AllocVarID(var.get());
+  }
+  os << ")";
+  RegisterHandleType(func->params[1].get(), DataType::Int(32));
+  RegisterHandleType(func->params[4].get(), DataType::Int(32));
+}
+
 void CodeGenCHost::InitGlobalContext() {
   decl_stream << "void* " << tvm::runtime::symbol::tvm_module_ctx << " = NULL;\n";
 }
@@ -96,10 +124,15 @@ void CodeGenCHost::AddFunction(const GlobalVar& gvar, const PrimFunc& func,
     function_names_.push_back(runtime::symbol::tvm_module_main);
     stream << "// CodegenC: NOTE: Auto-generated entry function\n";
     PrintFuncPrefix(stream);
-    PrintType(func->ret_type, stream);
-    stream << " " << tvm::runtime::symbol::tvm_module_main
-           << "(void* args, int* arg_type_ids, int num_args, void* out_ret_value, "
-           << "int* out_ret_tcode, void* resource_handle) {\n";
+    if (IsPackedEntry(func)) {
+      stream << "int " << tvm::runtime::symbol::tvm_module_main
+             << "(TVMValue* args, int* arg_type_ids, int num_args, TVMValue* out_ret_value, ";
+    } else {
+      PrintType(func->ret_type, stream);
+      stream << " " << tvm::runtime::symbol::tvm_module_main
+             << "(void* args, int* arg_type_ids, int num_args, void* out_ret_value, ";
+    }
+    stream << "int* out_ret_tcode, void* resource_handle) {\n";
     stream << "  return " << global_symbol.value()
            << "(args, arg_type_ids, num_args, out_ret_value, out_ret_tcode, resource_handle);\n";
     stream << "}\n";
@@ -314,15 +347,14 @@ CodeGenCHost::FunctionInfo CodeGenCHost::GetFunctionInfo(const CallNode* op,
   ICHECK_GE(num_args, 0);
   std::string func_name = s->value;
 
+  // LowerTVMBuiltin excludes the resource handle from [begin, end).
   if (has_resource_handle) {
     const StringImmNode* resource_handle_var = op->args[5].as<StringImmNode>();
     if (resource_handle_var != nullptr) {
       std::string resource_handle_name = resource_handle_var->value;
-      return {func_name, num_args - 1, resource_handle_name};
+      return {func_name, num_args, resource_handle_name};
     } else {
       // The final arg should be "(void*) NULL" to indicate the empty resource_handle.
-      num_args--;
-
       const CallNode* reinterpret_call = op->args[5].as<CallNode>();
       ICHECK_NE(reinterpret_call, (void*)nullptr)
           << "At CallNode to " << s

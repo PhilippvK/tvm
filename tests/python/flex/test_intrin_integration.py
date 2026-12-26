@@ -193,7 +193,7 @@ def test_crt_archive_on_host(tmp_path, interface):
 #include <tvmgen_default.h>
 #else
 #include <tvm/runtime/c_runtime_api.h>
-int32_t tvmgen_default_run(TVMValue*, int*, int, TVMValue*, int*, void*);
+int tvmgen_default_run(TVMValue*, int*, int, TVMValue*, int*, void*);
 #endif
 int main(void) {
   _Alignas(64) int8_t x[24];

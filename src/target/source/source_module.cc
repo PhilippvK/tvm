@@ -260,7 +260,7 @@ class CSourceCrtMetadataModuleNode : public runtime::ModuleNode {
       code_ << "#ifdef __cplusplus\n";
       code_ << "extern \"C\"\n";
       code_ << "#endif\n";
-      code_ << "TVM_DLL int32_t " << fname.data();
+      code_ << "TVM_DLL int " << fname.data();
       code_ << "(TVMValue* args, int* type_code, int num_args, TVMValue* out_value, "
                "int* out_type_code, void* resource_handle);\n";
     }
@@ -426,8 +426,8 @@ class CSourceCrtMetadataModuleNode : public runtime::ModuleNode {
     }
 
     code_ << ");\n";
-    code_ << "int32_t " << entrypoint_name;
-    code_ << "(void* args, void* type_code, int num_args, void* out_value, void* "
+    code_ << "int " << entrypoint_name;
+    code_ << "(TVMValue* args, int* type_code, int num_args, TVMValue* out_value, int* "
              "out_type_code, void* resource_handle) {\n";
     code_ << "return " << run_func << "(";
 
@@ -456,66 +456,56 @@ class CSourceCrtMetadataModuleNode : public runtime::ModuleNode {
     }
   }
 
-  std::unordered_map<int, ObjectRef> GenerateRunFuncToEntryPointArgMap() {
-    std::unordered_map<int, ObjectRef> run_func_to_entry_point_args;
-    int entrypoint_arg_count = 0;
-    int run_func_arg_count = 0;
-
-    if (metadata_->io_pool_allocations.empty()) {
-      for (unsigned int i = 0; i < metadata_->inputs.size(); i++) {
-        run_func_to_entry_point_args[run_func_arg_count] = Integer(entrypoint_arg_count);
-        entrypoint_arg_count++;
-        run_func_arg_count++;
-      }
-      for (unsigned int i = 0; i < metadata_->outputs.size(); i++) {
-        run_func_to_entry_point_args[run_func_arg_count] = Integer(entrypoint_arg_count);
-        entrypoint_arg_count++;
-        run_func_arg_count++;
-      }
-    }
-    for (const tir::Var& pool_var : metadata_->pools) {
-      if (IsInternalWorkspaceBuffer(pool_var)) {
-        tir::usmp::AllocatedPoolInfo allocated_pool_info = metadata_->pool_inputs.value()[pool_var];
-        run_func_to_entry_point_args[run_func_arg_count] =
-            allocated_pool_info->pool_info->pool_name;
-        run_func_arg_count++;
-      }
-    }
-    return run_func_to_entry_point_args;
-  }
-
   void GenerateEntrypointForPackedAPI(const std::string& entrypoint_name,
                                       const std::string& run_func) {
-    code_ << "TVM_DLL int32_t " << run_func;
+    code_ << "TVM_DLL int " << run_func;
     code_ << "(TVMValue* args, int* type_code, int num_args, TVMValue* out_value, int* "
              "out_type_code, void* resource_handle);\n\n";
 
-    code_ << "int32_t " << entrypoint_name;
+    code_ << "int " << entrypoint_name;
     code_ << "(TVMValue* args, int* type_code, int num_args, TVMValue* out_value, int* "
              "out_type_code, void* resource_handle) {\n";
 
-    // We are creating a copy of the set of pointers
-    size_t number_of_io_tensors = metadata_->inputs.size() + metadata_->outputs.size() +
-                                  metadata_->pools.size() - metadata_->io_pool_allocations.size();
+    // Packed main takes the public tensors followed by all pools, including
+    // internal DLTensors. Pass matching value and type-code arrays to it.
+    const size_t num_io = metadata_->io_pool_allocations.empty()
+                              ? metadata_->inputs.size() + metadata_->outputs.size()
+                              : 0;
+    const size_t number_of_io_tensors = num_io + metadata_->pools.size();
+    if (!number_of_io_tensors) {
+      code_ << "return " << run_func
+            << "(args, type_code, 0, out_value, out_type_code, resource_handle);\n}\n";
+      return;
+    }
     code_ << "TVMValue tensors[" << number_of_io_tensors << "];\n";
+    code_ << "int tensor_types[" << number_of_io_tensors << "];\n";
 
-    std::unordered_map<int, ObjectRef> run_func_to_entry_point_args =
-        GenerateRunFuncToEntryPointArgMap();
-    for (unsigned int i = 0; i < number_of_io_tensors; i++) {
-      if (run_func_to_entry_point_args.find(i) != run_func_to_entry_point_args.end()) {
-        if (run_func_to_entry_point_args[i]->IsInstance<StringObj>()) {
-          String pool_name = Downcast<String>(run_func_to_entry_point_args[i]);
-          String pool_name_tvmv = GenerateDLTensorStructWrapper(pool_name);
-          code_ << "tensors[" << i << "] = " << pool_name_tvmv << ";\n";
-        } else {
-          code_ << "tensors[" << i << "] = ((TVMValue*)args)[" << run_func_to_entry_point_args[i]
-                << "];\n";
+    size_t external = 0;
+    std::ostringstream init;
+    for (size_t i = 0; i < number_of_io_tensors; ++i) {
+      if (i >= num_io) {
+        const tir::Var& pool = metadata_->pools[i - num_io];
+        if (IsInternalWorkspaceBuffer(pool)) {
+          String name = metadata_->pool_inputs.value()[pool]->pool_info->pool_name;
+          String wrapper = GenerateDLTensorStructWrapper(name);
+          init << "tensors[" << i << "] = " << wrapper << ";\n";
+          init << "tensor_types[" << i << "] = kTVMDLTensorHandle;\n";
+          continue;
         }
       }
+      init << "tensors[" << i << "] = args[" << external << "];\n";
+      // Legacy AOT callers pass zero for num_args and omit valid type codes.
+      init << "tensor_types[" << i << "] = (type_code && num_args) ? type_code[" << external
+           << "] : kTVMDLTensorHandle;\n";
+      ++external;
     }
-
+    if (external) {
+      code_ << "if (!args || (num_args && num_args < " << external << ")) return -1;\n";
+    }
+    code_ << init.str();
     code_ << "return " << run_func;
-    code_ << "((void*)tensors, type_code, num_args, out_value, out_type_code, resource_handle);\n";
+    code_ << "(tensors, tensor_types, " << number_of_io_tensors
+          << ", out_value, out_type_code, resource_handle);\n";
     code_ << "}\n";
   }
 

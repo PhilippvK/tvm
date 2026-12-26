@@ -37,7 +37,7 @@ void* TVMBackendAllocWorkspace(int device, int id, uint64_t size, int code, int 
 }
 int TVMBackendFreeWorkspace(int device, int id, void* workspace) { return 0; }
 #endif
-int32_t tvmgen_default_run(TVMValue*, int*, int, TVMValue*, int*, void*);
+int tvmgen_default_run(TVMValue*, int*, int, TVMValue*, int*, void*);
 #endif
 
 static int launches;
