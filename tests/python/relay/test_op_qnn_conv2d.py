@@ -1105,6 +1105,46 @@ def test_per_channel_kernel_scale():
         mod = tvm.IRModule.from_expr(mod)
 
 
+@pytest.mark.parametrize(
+    "data_layout,out_layout",
+    [("NCHW", "NHWC"), ("NHWC", "NCHW"), ("NCHW", ""), ("NHWC", "NHWC")],
+)
+def test_canonicalize_conv2d_output_layout(data_layout, out_layout):
+    """Dynamic per-channel corrections must match the convolution's output axes."""
+    shape = (2, 3, 7, 9) if data_layout == "NCHW" else (2, 7, 9, 3)
+    expr = relay.qnn.op.conv2d(
+        relay.var("x", shape=shape, dtype="int8"),
+        relay.var("w", shape=(6, 3, 3, 3), dtype="int8"),
+        relay.var("za", shape=(), dtype="int32"),
+        relay.var("zw", shape=(6,), dtype="int32"),
+        relay.const(1.0),
+        relay.const(1.0),
+        channels=6,
+        kernel_size=(3, 3),
+        padding=(1, 1),
+        strides=(2, 1),
+        data_layout=data_layout,
+        kernel_layout="OIHW",
+        out_layout=out_layout,
+        out_dtype="int32",
+    )
+    original = transform.InferType()(tvm.IRModule.from_expr(expr))
+    lowered = transform.InferType()(relay.qnn.transform.CanonicalizeOps()(original))
+    body = lowered["main"].body
+    tvm.ir.assert_structural_equal(body.checked_type, original["main"].body.checked_type)
+    calls = []
+
+    def collect(node):
+        if isinstance(node, relay.Call):
+            calls.append(node)
+
+    relay.analysis.post_order_visit(body, collect)
+    (conv,) = (call for call in calls if call.op.name == "nn.conv2d")
+    assert conv.attrs.out_layout == out_layout
+    if not out_layout or data_layout == out_layout:
+        assert all(call.op.name != "layout_transform" for call in calls)
+
+
 if __name__ == "__main__":
     test_no_zero_point()
     test_input_zero_point()

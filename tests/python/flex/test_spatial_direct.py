@@ -45,6 +45,8 @@ def physical(mod, data, kernel, out=None):
         ({"groups": 4, "split": True}, ("NHWC", "HWIO")),
         ({"dynamic": True}, ("NHWC", "OIHW")),
         ({"zero": -13}, ("NHWC", "HWOI")),
+        ({"zero": -13}, ("NCHW", "HWOI", "NHWC")),
+        ({"zero": -13}, ("NHWC", "HWOI", "NCHW")),
     ],
 )
 def test_direct_layouts(opts, formats):

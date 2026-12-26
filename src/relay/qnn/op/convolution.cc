@@ -631,21 +631,31 @@ Expr Conv2DFourthTerm(const Expr& input_zero_point, const Expr& kernel_zero_poin
  *
  */
 Expr Conv2DCombineTerms(const Expr& term1, const Expr& term2, const Expr& term3, const Expr& term4,
-                        int input_zero_point_int, int kernel_zero_point_int) {
+                        int input_zero_point_int, int kernel_zero_point_int,
+                        const Conv2DAttrs* param) {
+  // The convolution already produces out_layout. The activation sums and
+  // channel corrections use data_layout, even when both shapes happen to
+  // broadcast. Align only the corrections that survive zero-point folding.
+  auto to_output_layout = [param](const Expr& correction) {
+    if (param->out_layout.empty() || param->out_layout == param->data_layout) {
+      return correction;
+    }
+    return MakeLayoutTransform(correction, param->data_layout, param->out_layout);
+  };
   if (input_zero_point_int == 0 && kernel_zero_point_int == 0) {
     // term 2, 3 and 4 become zero.
     return term1;
   } else if (input_zero_point_int == 0 && kernel_zero_point_int != 0) {
     // term 3 and term 4 become zero.
-    return Subtract(term1, term2);
+    return Subtract(term1, to_output_layout(term2));
   } else if (input_zero_point_int != 0 && kernel_zero_point_int == 0) {
     // term 2 and term 4 become zero.
-    return Subtract(term1, term3);
+    return Subtract(term1, to_output_layout(term3));
   } else {
-    auto data_term = Subtract(term1, term2);
+    auto data_term = Subtract(term1, to_output_layout(term2));
     // Putting constant terms together, so that constant folding can fold it.
     auto const_term = Subtract(term4, term3);
-    return Add(data_term, const_term);
+    return Add(data_term, to_output_layout(const_term));
   }
 }
 
@@ -802,7 +812,7 @@ Expr QnnConv2DCanonicalize(const Attrs& attrs, const Array<Expr>& new_args,
                                         kernel_w);
     }
     return Conv2DCombineTerms(term1, term2, term3, term4, input_zero_point_int,
-                              kernel_zero_point_int);
+                              kernel_zero_point_int, param);
   }
 
   auto padded_data = Conv2DPadInput(data, input_zero_point, param);
@@ -818,8 +828,8 @@ Expr QnnConv2DCanonicalize(const Attrs& attrs, const Array<Expr>& new_args,
     term4 = Conv2DFourthTerm(input_zero_point_int, kernel_zero_point_int, in_channels, kernel_h,
                              kernel_w, param);
   }
-  return Conv2DCombineTerms(term1, term2, term3, term4, input_zero_point_int,
-                            kernel_zero_point_int);
+  return Conv2DCombineTerms(term1, term2, term3, term4, input_zero_point_int, kernel_zero_point_int,
+                            param);
 }
 
 // Positional relay function to create quantized conv2d operator
