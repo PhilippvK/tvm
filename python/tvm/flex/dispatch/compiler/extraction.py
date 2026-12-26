@@ -146,7 +146,8 @@ def _bind(
                 options["caller_only"] = True
         if patch and scratch + private * execution.threads > resources.scratch_bytes:
             raise ValueError("insufficient scratch for gathered patches")
-        if mode in ("panel", "identity"):
+        placed_default = "affinity_timing" in options and mode == "fixed" and kernel is not None
+        if mode in ("panel", "identity") or placed_default:
             from ...intrin.x60 import panel_for
 
             state = assessment.resolution
@@ -162,8 +163,10 @@ def _bind(
                     k = int(fn.buffer_map[fn.params[0]].shape[1])
                     span = k * panel.m
                     limit = resources.scratch_bytes // execution.threads
-                    private = min(8, limit // span) * span
-                    if private < span:
+                    private = (
+                        entry.options.row_group if placed_default else min(8, limit // span)
+                    ) * span
+                    if private < span or private > limit:
                         raise ValueError("insufficient panel scratch")
     elif impl.im2col and impl.im2col.workers > 1:
         execution = plan_execution(assessment.resolution, threads=impl.im2col.workers)

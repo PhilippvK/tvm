@@ -193,7 +193,7 @@ def group_plan(state, resources, kernel, cpu_ids=None):
     )
 
 
-def validate_weights(assessment, graph, bindings, tasks):
+def validate_weights(assessment, graph, bindings, tasks, *, placed=False):
     """Check selected kernels and regenerate all packed operands from the live constants."""
     from tvm import ir, relay
     from ...intrin.lowering import packed_weight
@@ -211,11 +211,19 @@ def validate_weights(assessment, graph, bindings, tasks):
 
             validate_operands(task, report.workloads[call.workload_id], graph.arrays, call, args)
             continue
-        if key != layer.selected:
+        if key != layer.selected and (not placed or use.variant == "graph.default"):
             raise ValueError(f"stale group selection for {call.id}")
         if key is None:
+            if placed and (
+                task.packing
+                or any(type(i) is not int for i in args)
+                or args != tuple(range(len(call.arguments)))
+            ):
+                raise ValueError(f"stale scalar operands for {call.id}")
             continue
-        match = next(c for c in layer.candidates if c.kernel_id == key)
+        match = next((c for c in layer.candidates if c.kernel_id == key), None)
+        if match is None or match.reasons or match.kernel_digest != task.kernel.digest:
+            raise ValueError(f"ineligible group kernel for {call.id}")
         kernel = assessment.resolution.profile.catalog.get(key)
         expected = packed_weight(
             graph.arrays,
@@ -250,6 +258,8 @@ def fixed_program(ex, task, original, cpu_ids):
     ):
         raise ValueError(f"stale group or fixed task {task.id}")
     if not task.kernel:
+        if task.options.get("caller_only"):
+            return original
         return ir.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
     if "im2col" in task.options:
         from .x60_patch import lower

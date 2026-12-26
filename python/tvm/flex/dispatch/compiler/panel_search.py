@@ -192,14 +192,17 @@ def panel_program(ex, task, original, cpu_ids, *, scheduled=None, plan=None):
 
     state = ex.assessment.resolution
     resources = ex.study.snapshot.resources
-    entry = state.profile.catalog.get(task.kernel.id)
-    expected = group_plan(state, resources, entry.id, cpu_ids)
+    key = task.kernel.id if task.kernel else None
+    if key is None and (not ex.affinity_timing or task.schedule != "identity"):
+        raise ValueError("missing panel kernel")
+    entry = state.profile.catalog.get(key) if key else None
+    expected = group_plan(state, resources, key, cpu_ids)
     if task.schedule == "identity":
-        expected = group_plan(state, resources, entry.id, expected.cpu_ids[:1])
+        expected = group_plan(state, resources, key, expected.cpu_ids[:1])
     if (
         task.execution != expected
-        or task.id != f"{entry.id}.{task.schedule}.{task.digest[:16]}"
-        or task.kernel.digest != entry.digest
+        or task.id != f"{key or 'scalar'}.{task.schedule}.{task.digest[:16]}"
+        or (entry is not None and task.kernel.digest != entry.digest)
         or _tir_digest(original) != task.tir
     ):
         raise ValueError("stale scheduled CPU policy or panel")
@@ -208,6 +211,8 @@ def panel_program(ex, task, original, cpu_ids, *, scheduled=None, plan=None):
             scheduled is not None and not tvm.ir.structural_equal(scheduled, original)
         ):
             raise ValueError("identity panel requires the original unscheduled contraction")
+        if task.options.get("caller_only"):
+            return original
         return tvm.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
     if scheduled is None:
         raise ValueError("missing panel program")

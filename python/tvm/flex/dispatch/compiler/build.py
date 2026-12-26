@@ -84,10 +84,12 @@ class _Materializer:
                             v.id
                             for v in variants.values()
                             if v.region == region.id
-                            and any(s.task == candidate[0].id for s in v.steps)
+                            and any(s.task == candidate[0].id and name in s.calls for s in v.steps)
                         ]
                         if matched:
-                            (vid,) = matched
+                            # A single-site candidate must not select unrelated
+                            # schedules from the same extraction column.
+                            vid = matched[0]
                 if vid is None:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
@@ -98,7 +100,11 @@ class _Materializer:
                 if ex.deployment is not None:
                     if _tir_digest(original) != task.tir:
                         raise ValueError(f"stale input program for {task.id}")
-                    ids = cpu_ids.get(source_names[name])
+                    ids = (
+                        task.execution.cpu_ids
+                        if ex.affinity_timing
+                        else cpu_ids.get(source_names[name])
+                    )
                     if ex.tune_panels and task.schedule in ("identity", "panel"):
                         from .panel_search import panel_program
 
@@ -178,7 +184,13 @@ class _Materializer:
             raise ValueError("stale source mapping")
         self.ex.study.validate(assessment)
         if ex.deployment is not None:
-            validate_weights(assessment, graph, self.bindings, {t.id: t for t in ex.study.tasks})
+            validate_weights(
+                assessment,
+                graph,
+                self.bindings,
+                {t.id: t for t in ex.study.tasks},
+                placed=ex.affinity_timing is not None,
+            )
         main = typed["main"]
         report = assessment.report
         values = {
@@ -251,6 +263,11 @@ def _build(
         grouped and not isinstance(ex.deployment, CPUDeployment)
     ):
         raise ValueError("stale CPU deployment")
+    if grouped and ex.independent:
+        if not ex.affinity_timing or not ex.tune_panels or ex.call_cpu_ids:
+            raise ValueError("stale placement policy")
+        if any(t.options.get("affinity_timing") != ex.affinity_timing for t in ex.study.tasks):
+            raise ValueError("stale placement timing")
     if ex.tune_panels:
         cpus = ex.study.snapshot.resources.topology["all"]
         if not grouped or any(ex.deployment.cpu_vector_bytes.get(i) != 32 for i in cpus):
@@ -286,6 +303,10 @@ def _build(
             mod_name=mod_name,
         )
         factory.flex_manifest = audit(factory, ex, builder.expected)
+        if ex.affinity_timing:
+            from .affinity import check_lowered
+
+            check_lowered(ex, factory)
         if ex.deployment is not None:
             factory.flex_objects = ex.deployment.link_objects(ex.assessment.resolution)
         if fixed is not None and factory.flex_manifest != fixed:
@@ -318,6 +339,8 @@ def build(extraction, selection, *, database=None, mod_name="default"):
     if isinstance(selection, GraphSelection):
         selected, plan, replayed = replay_graph(extraction, selection, database)
         return _build(selected, plan, replayed, mod_name)
+    if extraction.independent:
+        raise ValueError("per_call choices require a GraphSelection from select_graph")
     replayed = checked_programs(extraction, selection, database)
     return _build(extraction, selection, replayed, mod_name)
 

@@ -188,3 +188,36 @@ def check_chain(assessment, specs, resources):
             requested |= not column.control
     if not requested:
         raise ValueError("expected at least one requested dense panel")
+
+
+def check_lowered(ex, factory):
+    """Match the predicted binding sequence to executor order and generated TIR."""
+    from tvm import tir
+
+    report = ex.assessment.report
+    tasks = {t.id: t for t in ex.study.tasks}
+    invocations = factory.flex_manifest.invocations
+    if tuple(ex.source.preserved.get(i.call) for i in invocations) != tuple(
+        c.id for c in report.occurrences
+    ):
+        raise ValueError("executor reordered the priced placement chain")
+    active = None
+    for call, row in zip(report.occurrences, invocations):
+        op = report.workloads[call.workload_id].op
+        task = tasks[row.task]
+        cpus = task.execution.cpu_ids
+        (prim,) = factory.function_metadata[row.symbol].tir_primfuncs.values()
+        actual = tuple(map(int, prim.attrs.get("tir.cpu_affinity", ())))
+        if op in ("cast", "transpose"):
+            if not task.options.get("caller_only") or actual or not active or cpus != active[:1]:
+                raise ValueError(f"unexpected caller affinity for {row.call}")
+
+            def serial(node):
+                if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
+                    raise ValueError("caller-only conversions must be serial")
+
+            tir.stmt_functor.post_order_visit(prim.body, serial)
+        elif op != "dense" or task.options.get("caller_only") or actual != cpus:
+            raise ValueError(f"unexpected worker binding for {row.call}")
+        else:
+            active = actual

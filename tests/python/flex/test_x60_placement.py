@@ -137,8 +137,8 @@ def test_placement_boundaries(tmp_path):
         extract(tmp_path, options={})
 
 
-def panel_record(db, ex, task, cost, *, incoming=None):
-    (sch,) = fc.panel_context(ex, task.id, [fc.PanelSchedule()]).generate_design_space()
+def panel_record(db, ex, task, cost, *, incoming=None, rows=1):
+    (sch,) = fc.panel_context(ex, task.id, [fc.PanelSchedule(rows=rows)]).generate_design_space()
     mod = ex.tasks[task.id].dispatched[0]
     record = ms.database.TuningRecord(
         sch.trace,
@@ -273,3 +273,105 @@ def test_inclusive_records_are_predecessor_specific(tmp_path):
         (False, pytest.approx(2)),
     ]
     assert fc.GraphSelection.from_json(chosen.to_json()) == chosen
+
+
+def checked_prims(factory):
+    result = {}
+    manifest = factory.flex_manifest
+    assert [r.call for r in manifest.invocations] == ["call0", "call1", "call2", "call3"]
+    assert [e.source for e in manifest.outputs] == ["call0", "call3", "call0"]
+    for row in manifest.invocations:
+        (prim,) = factory.function_metadata[row.symbol].tir_primfuncs.values()
+        attrs = prim.attrs
+        actual = tuple(map(int, attrs.get("tir.cpu_affinity", ())))
+        if row.call in ("call1", "call2"):
+            assert not actual and "T.parallel" not in prim.script()
+        else:
+            assert actual
+        result[row.call] = (row, prim, actual)
+    return result
+
+
+def test_replay_mixed_graph_and_untuned_controls(tmp_path):
+    ex = extract(tmp_path)
+    history = tmp_path / "db"
+    history.mkdir()
+    db = ms.database.JSONDatabase(work_dir=str(history))
+    a, b = choices(ex, "call0")[RV4], choices(ex, "call3")[IME]
+    obs = [*conversions(ex), panel_record(db, ex, a, 2), panel_record(db, ex, b, 1)]
+    rows = [transition(ex, None, a), transition(ex, a, b), transition(ex, b, None)]
+    graph = fc.select_graph(ex, obs, database=db, transitions=rows)
+    saved = fc.GraphSelection.from_json(graph.to_json())
+    rebuilt = fc.build(ex, saved, database=str(history))
+    assert rebuilt.flex_objects["x60"][:4] == b"\x7fELF"
+    assert "runtime.BindCPUGroup" in rebuilt.get_lib().get_source("ll")
+    prims = checked_prims(rebuilt)
+    for name in graph.calls:
+        row, prim, actual = prims[name]
+        pick = graph.calls[name]
+        assert row.task == pick.task and row.record == pick.record
+        if name in ("call0", "call3"):
+            assert actual == pick.execution.cpu_ids == SUB
+            assert "T.parallel" in prim.script()
+            assert "T.call_extern" in prim.script()
+    assert graph.calls["call0"].execution.family == "rvv"
+    assert graph.calls["call3"].execution.family == "ime1"
+    assert len(rebuilt.get_params()) == 2
+    for name, task, offset in (("p0", a, 0), ("p1", b, 1)):
+        entry = ex.assessment.resolution.profile.catalog.get(task.kernel.id)
+        p = x60.panel_for(entry)
+        w = np.arange(32 * 32, dtype=np.int8).reshape(32, 32) + offset
+        expected = w.reshape(32 // p.n, p.n, 32 // p.step, p.step).transpose(0, 2, 1, 3)
+        np.testing.assert_array_equal(rebuilt.get_params()[name].numpy(), expected)
+    default = checked_prims(fc.build_default(ex))
+    trivial = checked_prims(fc.build_trivial(ex))
+    for name in ("call0", "call3"):
+        assert default[name][2] in (SUB, ALL)
+        assert trivial[name][2] == (0,) and "T.parallel" not in trivial[name][1].script()
+    with pytest.raises(ValueError, match="GraphSelection|select_graph"):
+        fc.build(ex, saved.plan, database=db)
+    with pytest.raises(ValueError, match="CPU|placement"):
+        fc.build(replace(ex, call_cpu_ids={"call0": ALL}), saved, database=db)
+    changed = replace(saved.calls["call0"], execution=choices(ex, "call0")[RV8].execution)
+    with pytest.raises(ValueError, match="reproduce"):
+        fc.build(ex, replace(saved, calls={**saved.calls, "call0": changed}), database=db)
+    with pytest.raises(ValueError, match="no route|reproduce"):
+        fc.build(ex, saved, database=ms.database.MemoryDatabase())
+
+
+def test_workspace_uses_the_selected_ime_schedule(tmp_path):
+    ex, db = extract(tmp_path), ms.database.MemoryDatabase()
+    a, b = choices(ex, "call0")[RV8], choices(ex, "call3")[IME]
+    first = panel_record(db, ex, a, 1)
+    small = panel_record(db, ex, b, 5)
+    fast = panel_record(db, ex, b, 1, rows=2)
+    obs = [*conversions(ex), first, fast, small]
+    rows = [transition(ex, None, a), transition(ex, a, b), transition(ex, b, None)]
+    # At call3 both outputs and the transposed activation are live exactly once.
+    live = 32 * 32 * (4 + 4 + 1)
+    pack = len(SUB) * 4 * 32
+    large = fc.select_graph(ex, obs, database=db, transitions=rows)
+    assert large.calls["call3"].temporary_bytes == 2 * pack
+    assert large.calls["call3"].record == fast.id
+    assert large.peak_bytes == live + 2 * pack
+    bounded = fc.select_graph(ex, obs, database=db, transitions=rows, workspace_bytes=live + pack)
+    assert bounded.calls["call3"].temporary_bytes == pack
+    assert bounded.calls["call3"].record == small.id
+    assert bounded.peak_bytes == live + pack
+    assert bounded.total_us == pytest.approx(large.total_us + 4)
+    prims = checked_prims(fc.build(ex, bounded, database=db))
+    assert prims["call0"][2] == ALL and prims["call3"][2] == SUB
+    with pytest.raises(ValueError, match="workspace"):
+        fc.select_graph(ex, obs, database=db, transitions=rows, workspace_bytes=live + pack - 1)
+
+
+def test_one_candidate_keeps_other_sites_fixed(tmp_path):
+    ex = extract(tmp_path)
+    for name, other, key in [("call0", "call3", RV4), ("call3", "call0", IME)]:
+        task = choices(ex, name)[key]
+        (sch,) = fc.panel_context(ex, task.id, [fc.PanelSchedule()]).generate_design_space()
+        prims = checked_prims(fc.build_panel_candidate(ex, task.id, sch))
+        assert prims[name][0].task == task.id
+        assert prims[name][2] == task.execution.cpu_ids
+        assert prims[other][0].variant == "graph.default"
+        assert all(r.record is None for r, _, _ in prims.values())

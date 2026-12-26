@@ -84,6 +84,20 @@ def temporary_bytes(ex, task, program):
     import tvm
     from tvm import tir
 
+    # For panel search the trace is a functional schedule, while private_bytes
+    # is the search capacity. Count the actual activation packing allocation
+    # in the replacement TIR that will be emitted for this particular record.
+    placed = ex.affinity_timing and task.kernel and task.schedule in ("fixed", "panel")
+    if placed:
+        from .panel_search import panel_program
+        from .parallel import fixed_program
+
+        original = ex.tasks[task.id].dispatched[0]
+        ids = task.execution.cpu_ids
+        if task.schedule == "panel":
+            program = panel_program(ex, task, original, ids, scheduled=program)
+        else:
+            program = fixed_program(ex, task, original, ids)
     with ex.target, tvm.transform.PassContext(opt_level=0, config=dict(ex.config)):
         lowered = tvm.lower(program)
     level = total = 0
@@ -105,6 +119,8 @@ def temporary_bytes(ex, task, program):
             level -= 1
 
     tir.stmt_functor.ir_transform(lowered["main"].body, before, after, ["tir.For", "tir.Allocate"])
+    if placed:
+        return total
     declared = task.scratch_bytes + task.execution.threads * task.private_bytes
     return max(declared, total)
 
