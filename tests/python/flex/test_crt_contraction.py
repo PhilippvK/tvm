@@ -370,6 +370,36 @@ int run(int8_t* x,int32_t* y,int workers) {
         assert np.all(guard[:16] == -123456789) and np.all(guard[-16:] == -123456789)
 
 
+def test_pie_menu(tmp_path):
+    from tvm.driver import flex
+
+    def menu(mod, **kw):
+        report = flex.describe(flex.Model(mod, {}))
+        return fc.pie_menu(report, workers=2, scratch_bytes=2048, **kw)
+
+    report = menu(network(second=True))
+    assert set(report.per_call) == {"call0", "call2"}
+    assert len(report.per_call["call0"]) == 12  # C direct/local, tiled PIE and full-K SW32
+    assert len(report.per_call["call2"]) == 9  # C direct/local and a 16-byte channel patch
+    assert {v.crt.launch for v in report.per_call["call2"]} == {0, 1, 2}
+    assert {e.id for e in report.profile.catalog.entries} == {K16, K48}
+    assert not any(
+        e.options.pie and e.options.pie.mode == "hw" for e in report.profile.catalog.entries
+    )
+    assert len(menu(network("dense", channels=512)).per_call["call0"]) == 42
+    enabled = menu(network("dense", channels=512), hardware_limit=4095)
+    assert len(enabled.per_call["call0"]) == 72
+    assert len(enabled.profile.catalog.entries) == 11
+    assert enabled.profile.core.cpu_ids == (0, 1)
+    assert any(v.reason == "depthwise" for v in report.points)
+    assert sum(v.reason is None for v in report.points) == 21
+    small = menu(network("dense", channels=32, rows=1))
+    assert all(v.crt.launch < 2 for v in small.per_call["call0"])
+    assert any(v.reason == "work" for v in small.points)
+    for option in report.per_call["call0"]:
+        assert fc.CRTContraction(**option.to_dict()["crt"]) == option.crt
+
+
 def test_one_launch_for_single_row(tmp_path):
     ex = extract(
         tmp_path, network("dense", rows=1, channels=32), {"call0": [variant(1, "direct", K16)]}

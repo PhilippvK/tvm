@@ -25,6 +25,7 @@ from .kernel import kernel_trace
 from .fusion import fused_trace
 from .choices import Alternative, Group, Implementation
 from .crt import CRTContraction, build_crt_candidate
+from .pie import PIEMenu, PIEPoint, pie_menu
 from .source import SourceMap
 from .audit import Invocation, Manifest, PatchEpilogue
 from .parallel import CPUDeployment, run_grouped
