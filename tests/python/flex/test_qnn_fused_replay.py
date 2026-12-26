@@ -24,11 +24,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 import tvm
-from tvm import meta_schedule as ms
+from tvm import meta_schedule as ms, relay
 from tvm.relay.backend import Executor, Runtime
 
 from compiler_fixtures import extract, fc, get_task, native
-from qnn_fixtures import DOUBLE, COVER, FUSE, convolution_columns, dense_chain, execute, matrix
+from qnn_fixtures import (
+    DOUBLE,
+    COVER,
+    FUSE,
+    convolution_columns,
+    dense_chain,
+    execute,
+    host,
+    matrix,
+)
 
 
 @pytest.mark.parametrize("kind", ["llvm", "c"])
@@ -177,3 +186,36 @@ def test_padded_reduction_fused_stores(kind, groups, split):
         plan = fc.select_graph(ex, [rec], database=db)
         factory = fc.build(ex, plan, database=db)
         np.testing.assert_array_equal(execute(factory, **feed)[0], expected)
+
+
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+def test_two_fused_occurrences_share_history_but_each_runs_once(kind):
+    mod, x, ref = dense_chain()
+    original = mod["main"]
+    y = relay.var("y", shape=x.shape, dtype="int8")
+    right = relay.bind(original.body, {original.params[0]: y})
+    pair = tvm.IRModule.from_expr(relay.Tuple([original.body, right]))
+    impl = fc.Implementation(qnn="direct", fuse=FUSE)
+    ex = extract(
+        pair,
+        target=host(kind),
+        pass_config=DOUBLE,
+        per_call={"call0": [impl], "call3": [impl]},
+    )
+    left_task = get_task(ex, "graph.option1")
+    assert left_task.id == get_task(ex, "graph.option1", 1).id
+    assert ex.tasks[left_task.id].weight == 2
+
+    db = ms.database.MemoryDatabase()
+    rec = native(db, ex, left_task, 3, trace=fc.fused_trace(ex, left_task.id))
+    plan = fc.select_graph(ex, [rec], database=db)
+    assert plan.total_us == 6 and not plan.charges
+    expected = (COVER, ("call3", "call4", "call5"))
+    assert tuple(plan.calls[c[0]].covered for c in expected) == expected
+    built = fc.build(ex, plan, database=db)
+    uses = built.flex_manifest.invocations
+    assert tuple(u.covered for u in uses) == expected
+    assert [u.record for u in uses] == [rec.id, rec.id]
+    first, second = execute(built, x=x, y=x[::-1].copy())
+    np.testing.assert_array_equal(first, ref)
+    np.testing.assert_array_equal(second, ref[::-1])
