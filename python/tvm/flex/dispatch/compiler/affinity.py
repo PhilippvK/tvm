@@ -152,7 +152,7 @@ class Affinity(_Node):
             raise ValueError("unknown placement transition")
 
 
-def check_chain(assessment, specs, resources):
+def check_chain(assessment, specs, resources, *, spatial=False):
     """Serial casts and transposes run on worker zero without changing the pool."""
     state = assessment.resolution
     report = assessment.report
@@ -161,34 +161,47 @@ def check_chain(assessment, specs, resources):
     calls = {c.id: c for c in report.occurrences}
     previous = None
     requested = False
+    anchor = "conv2d" if spatial else "dense"
     for name, implementations in zip(region.calls, zip(*(c.implementations for c in columns))):
         call = calls[name]
-        op = report.workloads[call.workload_id].op
+        work = report.workloads[call.workload_id]
+        op = work.op
         if (
-            op not in ("dense", "cast", "transpose")
-            or (previous is None and op != "dense")
+            op not in (anchor, "cast", "transpose")
+            or (previous is None and op != anchor)
             or (previous is not None and call.arguments[0].source != previous)
         ):
             raise ValueError(
-                "placement requires one connected dense chain with explicit conversions"
+                f"placement requires one connected {anchor} chain with explicit conversions"
             )
-        previous = name
         for column, impl in zip(columns, implementations):
-            if impl.layout or impl.im2col or (impl.kernel and op != "dense"):
-                raise ValueError("only dense panels support placement choices")
-            if not impl.kernel:
+            if impl.layout or impl.im2col or impl.activation or impl.qnn or impl.fuse:
+                raise ValueError("use a panel descriptor for placed computations")
+            if impl.patch:
+                if not spatial or op != anchor:
+                    raise ValueError("patch placement requires a convolution")
+                layout = impl.patch.layout
+                if previous is None and layout and layout.data != work.attributes["data_layout"]:
+                    raise ValueError("an initial layout conversion has no bound caller")
+                key = impl.patch.kernel
+            elif impl.kernel:
+                if spatial or op != anchor:
+                    raise ValueError("only dense panels support direct kernel placement")
+                key = impl.kernel
+            else:
                 continue
-            entry = state.profile.catalog.get(impl.kernel)
+            entry = state.profile.catalog.get(key)
             if entry.implementation.provider not in ("x60_panel_v1", "x60_import_v1"):
                 raise ValueError("placement requires X60 panels")
             if impl.cpu_ids and impl.cpu_ids[0] != caller:
                 raise ValueError("all panels must share the same caller CPU")
-            plan = group_plan(state, resources, impl.kernel, impl.cpu_ids)
+            plan = group_plan(state, resources, key, impl.cpu_ids)
             if plan.cpu_ids[0] != caller:
                 raise ValueError("all panels must share the same caller CPU")
             requested |= not column.control
+        previous = name
     if not requested:
-        raise ValueError("expected at least one requested dense panel")
+        raise ValueError(f"expected at least one requested {anchor} panel")
 
 
 def check_lowered(ex, factory):
@@ -198,27 +211,37 @@ def check_lowered(ex, factory):
     report = ex.assessment.report
     tasks = {t.id: t for t in ex.study.tasks}
     invocations = factory.flex_manifest.invocations
-    if tuple(ex.source.preserved.get(i.call) for i in invocations) != tuple(
+    if tuple(ex.source.preserved.get(i.call) for i in invocations if i.call is not None) != tuple(
         c.id for c in report.occurrences
     ):
         raise ValueError("executor reordered the priced placement chain")
+    calls = {c.id: c for c in report.occurrences}
     active = None
-    for call, row in zip(report.occurrences, invocations):
+    seen = set()
+
+    def serial(node):
+        if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
+            raise ValueError("caller-only conversions must be serial")
+
+    for row in invocations:
+        (prim,) = factory.function_metadata[row.symbol].tir_primfuncs.values()
+        actual = tuple(map(int, prim.attrs.get("tir.cpu_affinity", ())))
+        if row.call is None:
+            # The executor audit already verifies the exact input and consumer edges.
+            if row.task not in ex.edge_tasks or row.task in seen or actual or not active:
+                raise ValueError(f"unexpected placed conversion {row.task}")
+            tir.stmt_functor.post_order_visit(prim.body, serial)
+            seen.add(row.task)
+            continue
+        call = calls[ex.source.preserved[row.call]]
         op = report.workloads[call.workload_id].op
         task = tasks[row.task]
         cpus = task.execution.cpu_ids
-        (prim,) = factory.function_metadata[row.symbol].tir_primfuncs.values()
-        actual = tuple(map(int, prim.attrs.get("tir.cpu_affinity", ())))
         if op in ("cast", "transpose"):
             if not task.options.get("caller_only") or actual or not active or cpus != active[:1]:
                 raise ValueError(f"unexpected caller affinity for {row.call}")
-
-            def serial(node):
-                if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
-                    raise ValueError("caller-only conversions must be serial")
-
             tir.stmt_functor.post_order_visit(prim.body, serial)
-        elif op != "dense" or task.options.get("caller_only") or actual != cpus:
+        elif op not in ("dense", "conv2d") or task.options.get("caller_only") or actual != cpus:
             raise ValueError(f"unexpected worker binding for {row.call}")
         else:
             active = actual

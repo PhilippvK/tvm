@@ -146,7 +146,10 @@ class _Materializer:
                         if ex.affinity_timing
                         else cpu_ids.get(source_names[name])
                     )
-                    if ex.tune_panels and task.schedule in ("identity", "panel"):
+                    if (ex.tune_panels or ex.affinity_timing) and task.schedule in (
+                        "identity",
+                        "panel",
+                    ):
                         from .panel_search import panel_program
 
                         if candidate is not None and task == candidate[0]:
@@ -248,7 +251,7 @@ class _Materializer:
                 graph,
                 self.bindings,
                 {t.id: t for t in ex.study.tasks},
-                placed=ex.affinity_timing is not None,
+                placed=ex if ex.affinity_timing else None,
             )
         main = typed["main"]
         report = assessment.report
@@ -337,15 +340,20 @@ def _build(
     ):
         raise ValueError("stale CPU deployment")
     if grouped and ex.independent:
-        if not ex.affinity_timing or not ex.tune_panels or ex.call_cpu_ids:
+        spatial = any(t.kernel and "im2col" in t.options for t in ex.study.tasks)
+        if not ex.affinity_timing or spatial == ex.tune_panels or ex.call_cpu_ids:
             raise ValueError("stale placement policy")
         if any(t.options.get("affinity_timing") != ex.affinity_timing for t in ex.study.tasks):
             raise ValueError("stale placement timing")
-    if ex.tune_panels:
+    if ex.tune_panels or ex.affinity_timing:
         cpus = ex.study.snapshot.resources.topology["all"]
         if not grouped or any(ex.deployment.cpu_vector_bytes.get(i) != 32 for i in cpus):
             raise ValueError("missing VLEN evidence for panel deployment")
-    if ex.deployment is not None and not ex.tune_panels and (trivial or plan is not None):
+    if (
+        ex.deployment is not None
+        and not (ex.tune_panels or ex.affinity_timing)
+        and (trivial or plan is not None)
+    ):
         raise ValueError("grouped CPU lowering currently requires fixed assignments")
     builder = _Materializer(
         ex,

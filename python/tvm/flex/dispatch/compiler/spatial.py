@@ -28,6 +28,32 @@ from ..model import VERSION, ConvLayout, KernelRef, _Document
 
 
 @dataclass(frozen=True)
+class PatchPanel(_Node):
+    """Call-specific HWI or IHW gather and one full-K GEMM panel from the profile.
+
+    Local mode gathers one private M tile at a time. Global mode materializes
+    all the patches in parallel before the first contraction. Output is NHWC.
+    """
+
+    kernel: str
+    mode: str = "local"
+    order: str = "HWI"
+    layout: Optional[ConvLayout] = None
+
+    def _check(self):
+        if (
+            not self.kernel
+            or self.mode not in ("global", "local")
+            or self.order not in ("HWI", "IHW")
+        ):
+            raise ValueError("invalid patch panel")
+        if self.layout and (
+            self.layout.data not in ("NHWC", "NCHW") or self.layout.output != "NHWC"
+        ):
+            raise ValueError("panel patches require an NHWC output")
+
+
+@dataclass(frozen=True)
 class Im2Col(_Node):
     """Gather all M rows, or one private tile. K axes are listed outermost first."""
 

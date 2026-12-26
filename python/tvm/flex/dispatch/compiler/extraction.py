@@ -179,7 +179,9 @@ def _bind(
                 options["caller_only"] = True
         if patch and scratch + private * execution.threads > resources.scratch_bytes:
             raise ValueError("insufficient scratch for gathered patches")
-        placed_default = "affinity_timing" in options and mode == "fixed" and kernel is not None
+        placed_default = (
+            "affinity_timing" in options and mode == "fixed" and impl.kernel is not None
+        )
         if mode in ("panel", "identity") or placed_default:
             from ...intrin.x60 import panel_for
 
@@ -409,7 +411,9 @@ def extract(
     Placement is part of task identity and checked again on replay.
 
     For a deployed dense chain, use per_call with tune_panels=True and
-    Implementation(kernel, cpu_ids=...). Set affinity_timing to "separate"
+    Implementation(kernel, cpu_ids=...). For a chain of spatial convolutions
+    use fixed Implementation(patch=PatchPanel(...), cpu_ids=...) choices in
+    per_call, with tune_panels=False. Set affinity_timing to "separate"
     for operator bodies timed after binding or "inclusive" for observations timed with
     a specific incoming binding. Both require a measured final pool reset.
     """
@@ -428,9 +432,14 @@ def extract(
             raise ValueError("per_call needs independent choices and costs at graph selection")
         groups = (independent_group(source, per_call),)
     placed = deployment is not None and per_call is not None
+    spatial = any(
+        impl.patch for group in groups for opt in group.alternatives for impl in opt.implementations
+    )
+    if spatial and not placed:
+        raise ValueError("spatial patch choices require per_call and a CPU deployment")
     if placed:
-        if not tune_panels or patch_panels:
-            raise ValueError("placed choices require dense panel search")
+        if spatial == tune_panels or patch_panels is not None:
+            raise ValueError("choose either dense panel search or fixed per_call patch panels")
         if call_cpu_ids is not None:
             raise ValueError("use Implementation.cpu_ids instead of call_cpu_ids for per_call")
         if affinity_timing not in ("separate", "inclusive"):
@@ -458,7 +467,7 @@ def extract(
         ):
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
-        if (tune_panels or patches) and any(
+        if (tune_panels or patches or spatial) and any(
             deployment.cpu_vector_bytes.get(i) != 32 for i in resources.topology["all"]
         ):
             raise ValueError("panel search requires measured VLEN 256 for the pool")
@@ -473,10 +482,15 @@ def extract(
     )
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
+    bindings = {}
     if placed:
         from .affinity import check_chain
 
-        check_chain(a, specs, resources)
+        check_chain(a, specs, resources, spatial=spatial)
+        if spatial:
+            from .x60_patch import resolve_columns
+
+            specs, bindings = resolve_columns(a.resolution, resources, specs)
     elif deployment is not None:
         selected = []
         for r, choices in specs:
@@ -569,7 +583,11 @@ def extract(
                 name = members[0]
                 p, native = components[name, impl.compute_key]
                 mode = opt.mode(impl)
-                if tune_panels and not opt.control:
+                patch, ids = bindings.get(
+                    (opt.id, name),
+                    (patches.get(names[name]), impl.cpu_ids or call_cpu_ids.get(names[name])),
+                )
+                if (tune_panels or spatial) and not opt.control:
                     mode = "panel" if impl.kernel else "fixed"
                 t = _bind(
                     a,
@@ -583,8 +601,8 @@ def extract(
                     reuse_proof,
                     options_for_task,
                     resources,
-                    impl.cpu_ids or call_cpu_ids.get(names[name]),
-                    patches.get(names[name]),
+                    ids,
+                    patch,
                     members=members,
                 )
                 if tasks.setdefault(t.id, t) != t or not tvm.ir.structural_equal(

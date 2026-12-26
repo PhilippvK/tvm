@@ -78,7 +78,7 @@ class GraphSelection(_Document):
             for pick in self.calls.values()
             if pick.spatial and pick.spatial.im2col and pick.spatial.execution.threads > 1
         }
-        if required:
+        if required and not self.prices.affinity:
             actual = tvm.get_global_func("runtime.NumThreads")()
             if required != {actual}:
                 raise ValueError(f"graph expects thread pool {sorted(required)}, found {actual}")
@@ -99,13 +99,16 @@ def _prices(ex, conversion_us, switch_us, workspace_bytes, transitions=None):
     if ex.affinity_timing:
         if switch_us is not None:
             raise ValueError("use measured transitions instead of switch_us for a placed graph")
-        if conversion_us is not None:
-            raise ValueError("use operator observations for explicit cast and transpose calls")
+        if conversion_us is not None and not isinstance(conversion_us, Mapping):
+            raise ValueError(
+                "price inserted conversions by edge ID and use operator observations for explicit casts and transposes"
+            )
         rows = () if transitions is None else tuple(transitions)
         if not all(isinstance(row, Transition) for row in rows):
             raise ValueError("expected Transition observations")
         affinity = Affinity(ex.affinity_timing, sorted(rows, key=lambda r: r.key))
-        return Prices({}, affinity.prices, workspace_bytes, affinity)
+        conversions = _costs("conversion", set(ex.edge_tasks), conversion_us)
+        return Prices(conversions, affinity.prices, workspace_bytes, affinity)
     if transitions is not None:
         raise ValueError("measured affinity transitions require a placed graph")
     switches = set()
@@ -235,8 +238,7 @@ def _resolve_graph(ex, observations, database, prices, baseline):
     if (ex.deployment is not None) != (prices.affinity is not None):
         raise ValueError("stale placement timing contract")
     if prices.affinity:
-        if prices.conversions:
-            raise ValueError("unexpected conversion prices for placed graph")
+        _costs("conversion", set(ex.edge_tasks), prices.conversions)
         prices.affinity.validate(ex, layers(ex.assessment.report, ex.study))
     checked, programs = _resolve(ex, observations, database, baseline)
     return _choose_verified(ex, checked, programs, prices)
@@ -293,12 +295,14 @@ def select_graph(
     The baseline enables the default, trivial, or both controls even when
     observations for all controls are available.
 
-    A scalar price applies to every eligible boundary of that kind. A mapping
+    Without a deployment, a scalar price applies to every eligible boundary. A mapping
     names individual conversions or placement transitions. Missing prices forbid
     those transitions. Live workspace includes produced values, cached views
     and simultaneous scratch, excluding external inputs and offline parameters.
 
-    For a deployed chain, supply observe_transition results. Separate operator
+    For a deployed chain, supply observe_transition results. Price an inserted
+    serial layout conversion by its exact edge ID. Explicit Relay casts and
+    transposes instead require their own operator observations. Separate operator
     times require a price for each bind, including entry and same-group binds.
     Inclusive records must match their predecessor. Both require a final reset.
     database may be a list of local history paths, e.g. one per placement and seed.

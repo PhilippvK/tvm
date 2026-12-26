@@ -193,7 +193,35 @@ def group_plan(state, resources, kernel, cpu_ids=None):
     )
 
 
-def validate_weights(assessment, graph, bindings, tasks, *, placed=False):
+def _scalar_operands(ex, assessment, graph, call, args):
+    """Regenerate lifted QNN correction constants for a scalar control."""
+    from tvm import relay, ir, transform
+    from .choices import Implementation
+    from .extraction import _infer_one
+    from .materialize import primitive
+
+    work = assessment.report.workloads[call.workload_id]
+    if work.op != "conv2d" or not work.quantization:
+        return all(type(i) is int for i in args) and args == tuple(range(len(call.arguments)))
+    op = next(
+        node
+        for node, ref in graph.refs.items()
+        if isinstance(node, relay.Call) and getattr(ref, "source", None) == call.id
+    )
+    with ex.target, transform.PassContext(opt_level=0, config=dict(ex.config)):
+        original = primitive(
+            op, call, assessment, graph, {}, Implementation(), ex.target, ex.runtime, ex.config
+        )
+        expected = _infer_one(original).arguments
+    return len(args) == len(expected) and all(
+        type(got) is int and got == want
+        if type(want) is int
+        else isinstance(got, relay.Constant) and ir.structural_equal(got, want)
+        for got, want in zip(args, expected)
+    )
+
+
+def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
     """Check selected kernels and regenerate all packed operands from the live constants."""
     from tvm import ir, relay
     from ...intrin.lowering import packed_weight
@@ -215,9 +243,7 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=False):
             raise ValueError(f"stale group selection for {call.id}")
         if key is None:
             if placed and (
-                task.packing
-                or any(type(i) is not int for i in args)
-                or args != tuple(range(len(call.arguments)))
+                task.packing or not _scalar_operands(placed, assessment, graph, call, args)
             ):
                 raise ValueError(f"stale scalar operands for {call.id}")
             continue

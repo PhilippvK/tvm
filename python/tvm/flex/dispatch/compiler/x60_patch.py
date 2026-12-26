@@ -21,46 +21,18 @@ The physical operands are the same ones described by the scalar patch
 implementation. The direct dense/pointwise matcher is never relaxed.
 """
 
-from dataclasses import dataclass
-from typing import Mapping, Optional
+from dataclasses import replace
+from typing import Mapping
 
 from tvm import ir, relay, tir
 
-from ..._schema import _Node
 from ...intrin.match import target_checks
 from ...intrin.x60 import panel_for
 from ...target.execution import GroupResolution
 from ..layouts import conv_geometry
-from ..model import ConvLayout
 from .choices import Alternative, Implementation
 from .parallel import group_plan
-from .spatial import Im2Col, zero_point
-
-
-@dataclass(frozen=True)
-class PatchPanel(_Node):
-    """Call-specific HWI or IHW gather and one full-K GEMM panel from the profile.
-
-    Local mode gathers one private M tile at a time. Global mode materializes
-    all the patches in parallel before the first contraction. Output is NHWC.
-    """
-
-    kernel: str
-    mode: str = "local"
-    order: str = "HWI"
-    layout: Optional[ConvLayout] = None
-
-    def _check(self):
-        if (
-            not self.kernel
-            or self.mode not in ("global", "local")
-            or self.order not in ("HWI", "IHW")
-        ):
-            raise ValueError("invalid patch panel")
-        if self.layout and (
-            self.layout.data not in ("NHWC", "NCHW") or self.layout.output != "NHWC"
-        ):
-            raise ValueError("panel patches require an NHWC output")
+from .spatial import Im2Col, PatchPanel, zero_point
 
 
 def requests(source, entries, deployment, tune):
@@ -102,6 +74,30 @@ def implementation(resolution, resources, request, cpus):
         request.mode, p.m if local else 0, request.order, p.step, p.n, threads if local else 1
     )
     return Alternative("default", (Implementation(layout=request.layout, im2col=spec),))
+
+
+def resolve_columns(state, resources, specs):
+    """Expand placement-dependent gather geometry before primitive extraction.
+
+    The same Relay compute may serve several physical kernels. Keep the
+    binding per column and call so it cannot leak into a scalar control.
+    """
+    bindings = {}
+    ((region, choices),) = specs
+    result = []
+    default = next(c for c in choices if c.control == "default")
+    for option in choices:
+        if option.id == "base" and option.implementations == default.implementations:
+            # Both would lower to exactly the same fixed scalar functions.
+            continue
+        items = []
+        for name, impl in zip(region.calls, option.implementations):
+            if impl.patch:
+                bindings[option.id, name] = (impl.patch, impl.cpu_ids)
+                (impl,) = implementation(state, resources, impl.patch, impl.cpu_ids).implementations
+            items.append(impl)
+        result.append(replace(option, implementations=tuple(items)))
+    return [(region, tuple(result))], bindings
 
 
 def scratch(work, spec, p):
@@ -299,3 +295,65 @@ def program(func, work, p, spec, cpus, *, finish=None):
                         else:
                             result[index] = result[index] + offset[ch]
     return func.with_body(ib.get()).with_cpu_affinity(cpus)
+
+
+def build_spatial_candidate(extraction, tasks, *, mod_name="default"):
+    """Build a fixed spatial path before timing, without creating observations.
+
+    Map every preserved original call (including casts) to one extracted task ID.
+    No unrequested implementation or implied free layout conversion is substituted.
+    Measured selection and replay still use select_graph and build.
+    """
+    from types import MappingProxyType
+    from ..eligibility import check_variant
+    from ..layouts import conversions
+    from ..model import Charge, Variant
+    from .build import build_default
+    from .routing import layers
+
+    ex = extraction
+    if not ex.affinity_timing or ex.tune_panels or not ex.independent:
+        raise ValueError("expected an independent spatial deployment")
+    if not isinstance(tasks, Mapping) or set(tasks) != set(ex.source.preserved):
+        raise ValueError("supply exactly one fixed task for each preserved call")
+    ex.study.validate(ex.assessment)
+    (region,) = ex.study.regions
+    report = ex.assessment.report
+    steps, bodies = [], {}
+    source = {v: k for k, v in ex.source.preserved.items()}
+    for call, _, options in layers(report, ex.study):
+        key = tasks[source[call.id]]
+        found = [
+            (v, s)
+            for v, s, t in options
+            if t.id == key and t.schedule == "fixed" and not t.use_meta_schedule
+        ]
+        if len(found) != 1:
+            raise ValueError(f"unknown fixed task {key} at {source[call.id]}")
+        opt, step = found[0]
+        if opt.blocked or step.calls != (call.id,):
+            raise ValueError(f"ineligible task {key}")
+        steps.append(step)
+        bodies["graph.spatial", call.id] = ex._primitives[opt.id, call.id]
+    proposal = Variant("graph.spatial", region.id, region.interface, steps)
+    issues = tuple(
+        check_variant(
+            ex.assessment,
+            ex.study.snapshot.resources,
+            region,
+            proposal,
+            {t.id: t for t in ex.study.tasks},
+            {c.id: c for c in report.occurrences},
+            {l.occurrence_id: l for l in ex.assessment.layers},
+        )
+    )
+    if issues:
+        raise ValueError("invalid spatial candidate: " + ", ".join(issues))
+    edges = conversions(ex.assessment, region, proposal, ex.study.tasks)
+    proposal = replace(proposal, charges=tuple(Charge(e.id, "conversion", None) for e in edges))
+    study = replace(
+        ex.study, regions=(replace(region, fallback=proposal.id),), variants=(proposal,)
+    )
+    return build_default(
+        replace(ex, study=study, _primitives=MappingProxyType(bodies)), mod_name=mod_name
+    )

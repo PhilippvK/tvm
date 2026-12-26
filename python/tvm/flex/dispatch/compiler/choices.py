@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Optional, Tuple
 
 from ..._schema import _Node
-from .spatial import Im2Col
+from .spatial import Im2Col, PatchPanel
 from ..model import CONTROLS, ActivationLayout, ConvLayout, Region, _calls, _required, _unique
 
 
@@ -36,6 +36,7 @@ class Implementation(_Node):
     activation: Optional[ActivationLayout] = field(default=None, metadata={"omit_none": True})
     qnn: Optional[str] = field(default=None, metadata={"omit_none": True})
     fuse: Optional[str] = field(default=None, metadata={"omit_none": True})
+    patch: Optional[PatchPanel] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
@@ -43,6 +44,10 @@ class Implementation(_Node):
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.patch and any(
+            (self.kernel, self.layout, self.im2col, self.activation, self.qnn, self.fuse)
+        ):
+            raise ValueError("use the patch descriptor for the whole spatial implementation")
         if self.fuse is not None and (
             self.fuse != "bias_requantize" or self.kernel or self.im2col or self.activation
         ):
@@ -54,7 +59,7 @@ class Implementation(_Node):
         if self.activation and (self.kernel or self.layout or self.im2col):
             raise ValueError("an activation layout is only valid on a scalar intermediate")
         if self.cpu_ids is not None:
-            if not self.kernel:
+            if not (self.kernel or self.patch):
                 raise ValueError("per-implementation placement requires a kernel")
             if (
                 not self.cpu_ids
