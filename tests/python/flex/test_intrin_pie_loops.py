@@ -324,3 +324,31 @@ def test_linked_instruction_order(tmp_path, mode, body):
     assert not qregs and len(cursor) == 2
     assert products == list(range(0, k - k % 16, 16))
     assert set(cursor.values()) == {k - k % 16}
+
+
+@cross
+@pytest.mark.parametrize("body", BODIES)
+def test_linked_loop_count_boundary(tmp_path, body):
+    """Check the register loaded into the actual loop on both sides of the limit."""
+    for count in (4095, 4096):
+        choices = [p for p in pie.choices(body * count, hardware_limit=4095) if p.body == body]
+        hw = next(p for p in choices if p.mode == "hw")
+        if count == 4095:
+            entry = hw.entry
+        else:
+            assert hw.reason == "limit" and hw.entry is None
+            entry = next(p.entry for p in choices if p.mode == "sw")
+        asm = compile_dot(tmp_path, entry)
+        prefix, loop = asm.split("esp.zero.xacc")
+        loop = loop.split("esp.movx.r.xacc.l")[0]
+        assert loop.count("esp.vmulas.s8.xacc") == body // 16
+        if count == 4095:
+            reg = re.search(r"esp\.lp\.setup\s+0,(\w+),", loop).group(1)
+            load = re.search(rf"\baddi\s+{reg},(\w+),-1\b", prefix)
+            assert load and re.search(rf"\blui\s+{load.group(1)},0x1\b", prefix[: load.start()])
+            assert "bnez" not in loop
+        else:
+            assert "esp.lp." not in asm
+            reg = re.search(r"\bbnez\s+(\w+),", loop).group(1)
+            assert re.search(rf"\blui\s+{reg},0x1\b", prefix)
+            assert re.search(rf"\baddi\s+{reg},{reg},-1\b", loop)
