@@ -17,6 +17,7 @@
 
 """Private patch storage, graph switch costs and runtime checks on unpinned CPUs."""
 
+from itertools import product
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +32,7 @@ from tvm.contrib import graph_executor
 from tvm.flex import dispatch as d
 
 from compiler_fixtures import extract, fc, get_task, native
+from dispatch_fixtures import assessment
 from spatial_fixtures import HOST, sample
 
 
@@ -165,3 +167,45 @@ def test_direct_quantized_temporaries_count_toward_live_workspace():
 if __name__ == "__main__":
     actual("llvm")
     actual("c")
+
+
+def test_joint_layout_and_switch_charges():
+    """Enumerate the two physical layouts crossed with one or two workers."""
+    single, _, _ = sample(zero=-5)
+    info = assessment(single, target=HOST)
+    work = info.report.workloads[info.report.occurrences[0].workload_id]
+    layout = d.conv_layout(work, "NHWC", "HWOI", "NHWC")
+    patch = fc.Im2Col("local", 4, k_block=16, n_block=3, workers=2)
+    mod = tvm.IRModule.from_expr(relay.nn.relu(single["main"].body))
+    ex = extract(
+        mod,
+        target=HOST + " -num-cores=2",
+        per_call={
+            "call0": (
+                fc.Implementation(layout=layout),
+                fc.Implementation(im2col=patch),
+                fc.Implementation(layout=layout, im2col=patch),
+            )
+        },
+        resources=d.Resources("cpp", 2, 256),
+    )
+    db = ms.database.MemoryDatabase()
+    rows = [native(db, ex, get_task(ex, "graph.base", 1), 2)]
+    sites = {}
+    for i, cost in enumerate((9, 6, 5, 1)):
+        name = f"graph.option{i}" if i else "graph.base"
+        task = get_task(ex, name)
+        trace = fc.im2col_trace(ex, task.id) if i >= 2 else None
+        rows.append(native(db, ex, task, cost, trace=trace))
+        # NHWC needs one conversion at input and one before the NCHW ReLU.
+        sites[task.id] = (cost, 2 * (i % 2), i // 2)
+    for view, switch in product((None, 1, 7), repeat=2):
+        result = fc.select_graph(ex, rows, database=db, conversion_us=view, switch_us=switch)
+        eligible = {
+            k: base + 2 + convert * (view or 0) + move * (switch or 0)
+            for k, (base, convert, move) in sites.items()
+            if not (convert and view is None) and not (move and switch is None)
+        }
+        winner = result.calls["call0"].task
+        assert eligible[winner] == min(eligible.values()) == result.total_us
+        assert len(result.charges) == sum(sites[winner][1:])
