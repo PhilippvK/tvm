@@ -40,6 +40,8 @@ class CRTContraction(_Node):
     same padded output-major rows as local and PIE kernels, without a patch.
     Fused QNN uses high-word rescaling when provably exact. Set requantize
     to "reference" to keep the extracted arithmetic for a control.
+    pack_input="pie_zip" transposes eight positions by sixteen channels
+    with a checked scalar fallback for unaligned buffers.
     """
 
     method: str
@@ -47,8 +49,13 @@ class CRTContraction(_Node):
     kernel: Optional[str] = None
     pack_weights: Optional[bool] = field(default=None, metadata={"omit_none": True})
     requantize: Optional[str] = field(default=None, metadata={"omit_none": True})
+    pack_input: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
+        if self.pack_input is not None and (
+            self.pack_input != "pie_zip" or self.method != "local" or not self.kernel
+        ):
+            raise ValueError("pack_input requires pie_zip and a local QACC kernel")
         if self.requantize not in (None, "reference"):
             raise ValueError("use automatic requantization or request reference")
         if self.method not in ("direct", "local") or self.launch not in (0, 1, 2):
@@ -241,7 +248,10 @@ def contract(state, work, spec):
         or list(target_checks(entry, state))
     ):
         raise ValueError(f"ineligible CRT kernel {spec.kernel}")
-    if entry.implementation.provider == "pie_qacc_i8_v1":
+    qacc = entry.implementation.provider == "pie_qacc_i8_v1"
+    if spec.pack_input and (not qacc or entry.instruction.op.m != 16 or g.channels % 16):
+        raise ValueError("PIE packing requires 16-position QACC and full 16-channel slices")
+    if qacc:
         op = entry.instruction.op
         if op.k != g.reduction:
             raise ValueError("QACC requires the exact full logical reduction")

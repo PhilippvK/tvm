@@ -199,17 +199,21 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
         layout = a["kernel_layout"]
     channels = 1 if g.depthwise else g.channels
 
+    def position(row, ry, rx):
+        batch = row // (oh * ow)
+        iy = row // ow % oh * sy + ry * dy - top
+        ix = row % ow * sx + rx * dx - left
+        valid = tir.all(iy >= 0, iy < ih, ix >= 0, ix < iw)
+        return batch, iy, ix, valid
+
     def taps(row, out, emit):
         """Visit only one input channel for each depthwise output channel."""
         if g.dense:
             emit(0, 0, 0, 0, 0, 0, None)
             return
-        batch = row // (oh * ow)
         with ib.for_range(0, g.kh, name="ry") as ry:
             with ib.for_range(0, g.kw, name="rx") as rx:
-                iy = row // ow % oh * sy + ry * dy - top
-                ix = row % ow * sx + rx * dx - left
-                valid = tir.all(iy >= 0, iy < ih, ix >= 0, ix < iw)
+                batch, iy, ix, valid = position(row, ry, rx)
                 emit(ry, rx, batch, iy, ix, (ry * g.kw + rx) * channels, valid)
 
     def products(accumulator, index, ptr, start, out, weight_offset, span):
@@ -321,6 +325,39 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             if finish:
                 result[dest] = finish(accumulator[index], dest)
 
+    def zip_panel(group, panel, prefix):
+        from ...intrin.pie_tile import pack_symbol
+
+        # A negative offset selects the constant pad row. Compute each
+        # position separately so a group can cross rows and batch boundaries.
+        def pack_eight(ry, rx, _batch, _iy, _ix, base, _valid):
+            with ib.for_range(0, channels // 16, name="chunk") as chunk:
+                with ib.for_range(0, 2, name="half") as half:
+                    first = group * 16 + half * 8
+                    offsets = []
+                    for lane in range(8):
+                        row = first + lane
+                        valid = row < g.rows
+                        if g.dense:
+                            source = row * channels
+                        else:
+                            batch, iy, ix, inside = position(row, ry, rx)
+                            valid = tir.all(valid, inside)
+                            source = ((batch * ih + iy) * iw + ix) * channels
+                        offsets.append(tir.if_then_else(valid, source + chunk * 16, -1))
+                    start = prefix + (base + chunk * 16) * 16 + half * 8
+                    ib.emit(
+                        tir.call_extern(
+                            "void",
+                            pack_symbol(pad),
+                            x.access_ptr("r"),
+                            panel.asobject().access_ptr("w", offset=start),
+                            *offsets,
+                        )
+                    )
+
+        taps(group * 16, None, pack_eight)
+
     def qacc_tile(group):
         """One output row with OC16 weights or 16 rows sharing one output channel."""
         oc16 = g.lanes == "channels"
@@ -334,6 +371,8 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             )
             if oc16:
                 gather(group, None, panel, prefix)
+            elif spec.pack_input:
+                zip_panel(group, panel, prefix)
             else:
                 with ib.for_range(0, 16, name="position") as p:
                     gather(group * 16 + p, None, panel, prefix, p)
@@ -390,9 +429,15 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             body.body,
             annotations={"tir.parallel_num_tasks": spec.launch},
         )
+    transforms = ""
+    if spec.pack_input:
+        from ...intrin import pie_tile
+
+        transforms = pie_tile.transpose() + pie_tile.pack(pad)
     payload = (
         (_PREFIX if g.private else "")
         + (_ACC_PREFIX if g.lanes else "")
+        + transforms
         + (dot.source if dot else "")
     )
     if payload:
