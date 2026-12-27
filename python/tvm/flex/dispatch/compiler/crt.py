@@ -40,6 +40,8 @@ class CRTContraction(_Node):
     same padded output-major rows as local and PIE kernels, without a patch.
     Fused QNN uses high-word rescaling when provably exact. Set requantize
     to "reference" to keep the extracted arithmetic for a control.
+    "hoisted" and "pie_vector" require an exact double-rounding proof
+    and complete tiles of 16 positions sharing channel parameters.
     pack_input="pie_zip" transposes eight positions by sixteen channels
     with a checked scalar fallback for unaligned buffers.
     """
@@ -51,12 +53,19 @@ class CRTContraction(_Node):
     requantize: Optional[str] = field(default=None, metadata={"omit_none": True})
     pack_input: Optional[str] = field(default=None, metadata={"omit_none": True})
 
+    @property
+    def lane_epilogue(self):
+        return self.requantize in ("hoisted", "pie_vector")
+
     def _check(self):
         if self.pack_input is not None and (
             self.pack_input != "pie_zip" or self.method != "local" or not self.kernel
         ):
             raise ValueError("pack_input requires pie_zip and a local QACC kernel")
-        if self.requantize not in (None, "reference"):
+        if self.lane_epilogue:
+            if not self.kernel or self.method != "local":
+                raise ValueError("lane requantization requires a local QACC kernel")
+        elif self.requantize not in (None, "reference"):
             raise ValueError("use automatic requantization or request reference")
         if self.method not in ("direct", "local") or self.launch not in (0, 1, 2):
             raise ValueError("use direct or local and caller (0), one or two tasks")
@@ -82,6 +91,7 @@ class Geometry:
     private: int
     packing: Optional[str]
     lanes: Optional[str] = None
+    output_tile: int = 0
 
     @property
     def iterations(self):
@@ -249,6 +259,10 @@ def contract(state, work, spec):
     ):
         raise ValueError(f"ineligible CRT kernel {spec.kernel}")
     qacc = entry.implementation.provider == "pie_qacc_i8_v1"
+    if spec.lane_epilogue and (
+        not qacc or entry.instruction.op.m != 16 or not work.quantization or g.rows % 16
+    ):
+        raise ValueError("lane requantization needs QNN QACC tiles of 16 positions")
     if spec.pack_input and (not qacc or entry.instruction.op.m != 16 or g.channels % 16):
         raise ValueError("PIE packing requires 16-position QACC and full 16-channel slices")
     if qacc:
@@ -261,6 +275,11 @@ def contract(state, work, spec):
             raise ValueError(f"ineligible QACC geometry ({reason})")
         if spec.launch > g.iterations:
             raise ValueError("insufficient independent QACC tiles")
+        if spec.requantize == "pie_vector":
+            if g.outputs % 8:
+                raise ValueError("PIE output transpose needs full tiles of 8 channels")
+            output_tile = 8 * 16 + 15
+            g = replace(g, private=g.private + output_tile, output_tile=output_tile)
         return g, entry
     if not g.private and g.channels % 16:
         raise ValueError("direct PIE requires a 16-byte channel stride, use local for tails")

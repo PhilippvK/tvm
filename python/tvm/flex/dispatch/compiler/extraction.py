@@ -176,6 +176,8 @@ def _bind(
         execution, private = bind(assessment.resolution, resources, work, impl.crt)
         kernel = impl.crt.kernel
         options["crt"] = impl.crt.to_dict()
+        if impl.crt.lane_epilogue and not expr.fusion:
+            raise ValueError("lane requantization requires a fused QNN contraction")
         if expr.fusion:
             from .crt_lower import rescale
 

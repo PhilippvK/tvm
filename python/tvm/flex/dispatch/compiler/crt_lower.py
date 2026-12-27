@@ -119,15 +119,19 @@ def rescale(original, work, spec, fusion, args):
     from .requantize import HighWord
 
     proof = None
-    if fusion and spec.requantize is None:
+    if fusion and spec.requantize != "reference":
         proof = HighWord(original["main"], args, work, fusion["double_rounding"])
+        if spec.lane_epilogue:
+            finish = _finish(original, work, True)
+            parameters = proof.position_parameters(finish, len(work.outputs[0].shape))
+            return parameters, proof.mode
     return _finish(original, work, bool(fusion), proof), proof.mode if proof else None
 
 
 def _replay_finish(ex, task, original, work, spec):
     fusion = task.options.get("fusion")
     if not fusion:
-        if "q31" in task.options:
+        if "q31" in task.options or spec.lane_epilogue:
             raise ValueError("unexpected requantization on an unfused contraction")
         return _finish(original, work, False) if work.quantization else None
     finish = None
@@ -362,7 +366,9 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
         """One output row with OC16 weights or 16 rows sharing one output channel."""
         oc16 = g.lanes == "channels"
         if spec.method == "local":
-            panel = ib.allocate("int8", g.private - 4 * ACC_WORDS, name="panel", scope="global")
+            panel = ib.allocate(
+                "int8", g.private - 4 * ACC_WORDS - g.output_tile, name="panel", scope="global"
+            )
             prefix = ib.let(
                 "offset",
                 tir.call_pure_extern(
@@ -390,6 +396,12 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             "acc_base",
             tir.call_pure_extern("int32", "flex_crt_acc16", acc.asobject().access_ptr("r")),
         )
+        if g.output_tile:
+            slab = ib.allocate("int8", g.output_tile, name="slab", scope="global").asobject()
+            start = ib.let(
+                "slab_offset",
+                tir.call_pure_extern("int32", "flex_crt_prefix16", slab.access_ptr("r")),
+            )
         width = 16 if oc16 else 1
         with ib.for_range(0, g.outputs // width, name="oc") as oc:
             if not fresh:
@@ -398,6 +410,41 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             rhs = b.access_ptr("r", offset=oc * width * g.reduction)
             dst = acc.asobject().access_ptr("w" if fresh else "rw", offset=base)
             ib.emit(tir.call_extern("void", dot.symbol, lhs, rhs, dst))
+            if spec.lane_epilogue:
+                output = group * 16 * g.outputs + oc
+                if g.output_tile:
+                    block = slab.access_ptr("w", offset=start + oc % 8 * 16)
+                    ib.emit(
+                        tir.call_extern(
+                            "void",
+                            "flex_pie_vector16",
+                            acc.asobject().access_ptr("rw", offset=base),
+                            block,
+                            *finish(oc),
+                        )
+                    )
+                    with ib.if_scope(oc % 8 == 7):
+                        ib.emit(
+                            tir.call_extern(
+                                "void",
+                                "flex_pie_scatter8",
+                                slab.access_ptr("r", offset=start),
+                                data[-1].access_ptr("w", offset=output - 7),
+                                g.outputs,
+                            )
+                        )
+                else:
+                    ib.emit(
+                        tir.call_extern(
+                            "void",
+                            "flex_pie_hoisted16",
+                            acc.asobject().access_ptr("r", offset=base),
+                            data[-1].access_ptr("w", offset=output),
+                            g.outputs,
+                            *finish(oc),
+                        )
+                    )
+                return
             with ib.for_range(0, 16, name="lane") as lane:
                 row = group if oc16 else group * 16 + lane
                 out = oc * 16 + lane if oc16 else oc
@@ -430,10 +477,15 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             annotations={"tir.parallel_num_tasks": spec.launch},
         )
     transforms = ""
-    if spec.pack_input:
+    if spec.pack_input or spec.lane_epilogue:
         from ...intrin import pie_tile
 
-        transforms = pie_tile.transpose() + pie_tile.pack(pad)
+        if spec.pack_input or g.output_tile:
+            transforms += pie_tile.transpose()
+        if spec.pack_input:
+            transforms += pie_tile.pack(pad)
+        if spec.lane_epilogue:
+            transforms += pie_tile.epilogue(vector=bool(g.output_tile))
     payload = (
         (_PREFIX if g.private else "")
         + (_ACC_PREFIX if g.lanes else "")

@@ -109,7 +109,7 @@ class HighWord:
         peak = int(abs(rows.astype("int64")).sum(axis=1).max())
         return 128 * peak + bias < 1 << 29
 
-    def _rewrite(self, node, acc):
+    def _parameters(self, node, acc):
         if not isinstance(node, tir.Call) or node.dtype != "int32":
             return None
         op = getattr(node.op, "name", None)
@@ -140,7 +140,68 @@ class HighWord:
         elif not 2 <= sb[0] <= sb[1] <= 31:
             return None
         self.mode = "double_mulhsu_v1" if self.double else "single_mulh_v1"
-        return high_word(x, m, s, double=self.double)
+        return x, m, s
+
+    def _rewrite(self, node, acc):
+        proved = self._parameters(node, acc)
+        return high_word(*proved, double=self.double) if proved else None
+
+    def position_parameters(self, finish, rank):
+        """Recognize the entire signed store, then bind only its channel axis.
+
+        Accept scalar constants and direct per-channel loads. A proved
+        multiply alone does not justify replacing the other consumers.
+        """
+        acc = tir.Var("sum", "int32")
+        indices = tuple(tir.Var(f"axis{i}", "int32") for i in range(rank))
+        channel = indices[-1]
+        expr = finish(acc, indices)
+
+        def clamp(node, kind, limit):
+            if isinstance(node, kind) and isinstance(node.b, tir.IntImm) and int(node.b) == limit:
+                return node.a
+            raise ValueError("expected exact signed INT8 clamp")
+
+        if not self.double or not isinstance(expr, tir.Cast) or expr.dtype != "int8":
+            raise ValueError("expected exact double rounding to INT8")
+        value = clamp(clamp(expr.value, tir.Max, -128), tir.Min, 127)
+        offset = tir.const(0, "int32")
+        if isinstance(value, tir.Add):
+            value, offset = (
+                (value.a, value.b) if isinstance(value.a, tir.Call) else (value.b, value.a)
+            )
+        proof = self._parameters(value, acc)
+        bounds = self._range(offset)
+        if proof is None or bounds is None or not -128 <= bounds[0] <= bounds[1] <= 127:
+            raise ValueError("cannot prove exact lane requantization")
+        x, m, s = proof
+        bias = tir.const(0, "int32")
+        if isinstance(x, tir.Add):
+            bias = x.b if x.a.same_as(acc) else x.a
+        params = (bias, m, s, offset)
+        for param in params:
+            if isinstance(param, tir.IntImm):
+                continue
+            # _parameters and _range require constant tables. Verify
+            # the index as well, including Relay's int64 index casts.
+            if isinstance(param, tir.BufferLoad):
+                size = tuple(map(int, param.buffer.shape))
+                if size == () and not param.indices:
+                    continue
+                if len(param.indices) == 1:
+                    idx = param.indices[0]
+                    if isinstance(idx, tir.Cast) and idx.dtype in ("int32", "int64"):
+                        idx = idx.value
+                    if size == (self.channels,) and idx.same_as(channel):
+                        continue
+                    if size == (1,) and isinstance(idx, tir.IntImm) and int(idx) == 0:
+                        continue
+            raise ValueError("expected invariant scalar or per-channel parameters")
+
+        def load(oc):
+            return tuple(tir.stmt_functor.substitute(v, {channel: oc}) for v in params)
+
+        return load
 
     def __call__(self, expr, acc):
         return tir.stmt_functor.ir_transform(

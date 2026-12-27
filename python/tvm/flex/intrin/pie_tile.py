@@ -101,3 +101,123 @@ static inline __attribute__((always_inline)) void {symbol}(
 }}
 #endif
 """
+
+
+def _products():
+    """Issue batches of four signed-high products and overlap the next loads."""
+    for group in range(4):
+
+        def registers(block):
+            return [f"%[t{i + 4*(block%2)}]" for i in range(4)]
+
+        current = registers(group)
+        if group == 0:
+            for lane, reg in enumerate(current):
+                yield f"lw {reg}, {4*lane}(%[acc])"
+        for reg in current:
+            yield f"esp.addx2 {reg}, %[bias2], {reg}"
+        for reg in current:
+            yield f"mulhsu {reg}, {reg}, %[mult2]"
+        if group < 3:
+            for lane, reg in enumerate(registers(group + 1)):
+                yield f"lw {reg}, {16*(group+1)+4*lane}(%[acc])"
+        for lane, reg in enumerate(current):
+            yield f"sw {reg}, {16*group+4*lane}(%[acc])"
+
+
+def _narrow():
+    """Use one shift per output channel and pack sixteen saturated bytes."""
+    yield "mv x30, %[shift]"
+    yield "esp.movx.w.sar x30"
+    yield "mv x30, %[round]"
+    yield "esp.vldbc.32.ip q5, x30, 0"
+    yield "esp.zero.q q4"
+    yield "li x28, -128"
+    yield "li x29, 127"
+    yield "mv x30, %[acc]"
+    yield "mv x31, %[out]"
+    for pair in ((0, 1), (2, 3)):
+        for q in pair:
+            yield f"esp.vld.128.ip q{q}, x30, 16"
+        for q in pair:
+            yield f"esp.vcmp.lt.s32 q{6+q%2}, q{q}, q4"
+        for _ in range(2):
+            for q in pair:
+                yield f"esp.vadd.s32 q{q}, q{q}, q{6+q%2}"
+        for q in pair:
+            yield f"esp.vadd.s32 q{q}, q{q}, q5"
+        for q in pair:
+            yield f"esp.vsr.s32 q{q}, q{q}"
+        for q in pair:
+            yield f"esp.vsat.s32 q{q}, q{q}, x28, x29"
+    yield "esp.vunzip.16 q0, q1"
+    yield "esp.vunzip.16 q2, q3"
+    yield "esp.vunzip.8 q0, q2"
+    yield "esp.vst.128.ip q0, x31, 0"
+
+
+def _vector():
+    outputs = ", ".join(f'[t{i}] "=&r"(t{i})' for i in range(8))
+    return f"""
+#if !defined(TVM_FLEX_PIE_PORTABLE_TEST) || defined(__riscv)
+  if ((((uintptr_t)acc | (uintptr_t)out) & 15u) == 0) {{
+    int32_t t0,t1,t2,t3,t4,t5,t6,t7;
+    __asm__ volatile(
+{_asm(_products())}
+      : {outputs}
+      : [acc] "r"(acc), [bias2] "r"(bias2), [mult2] "r"(mult2)
+      : "memory");
+    __asm__ volatile(
+{_asm(_narrow())}
+      :
+      : [acc] "r"(acc), [out] "r"(out), [shift] "r"(bits), [round] "r"(&rnd)
+      : "x28", "x29", "x30", "x31", "memory");
+    return;
+  }}
+#endif
+"""
+
+
+def epilogue(*, vector):
+    """Emit the proven two-round Q31 epilogue for one full position tile.
+
+    As in ESP-NN's esp_nn_conv_tile_requant_riscv_pie.h, use scalar
+    signed-by-unsigned high products followed by vector rounding. The
+    caller proves |acc| + |bias| < 2**29, 1 <= s <= 21 and signed byte
+    zero points. The rounding constant including the output zero point
+    has magnitude below 2**30. Both additions fit signed INT32. The
+    vector implementation reuses the dead accumulator as scratch.
+    """
+    name = "vector" if vector else "hoisted"
+    stride = "" if vector else "int32_t stride, "
+    index = "i" if vector else "i * stride"
+    guard = f"TVM_FLEX_PIE_{name.upper()}16"
+    scatter = ""
+    if vector:
+        rows = ", ".join(f"src + {i*16}" for i in range(8))
+        scatter = f"""
+static inline void flex_pie_scatter8(int8_t* src, int8_t* dst, int32_t stride) {{
+  flex_pie_zip8x16(dst, stride, {rows});
+}}
+"""
+    return f"""
+#ifndef {guard}
+#define {guard}
+#include <stdint.h>
+static inline __attribute__((always_inline)) void flex_pie_{name}16(
+    int32_t* acc, int8_t* out, {stride}int32_t bias, int32_t mult, int32_t s, int32_t z) {{
+  const int32_t bias2 = bias * 2;
+  const uint32_t mult2 = (uint32_t)mult * 2u;
+  const int32_t bits = s + 1;
+  const int32_t rnd = 1 + (1 << s) + z * (1 << bits);
+{_vector() if vector else ""}
+  for (int i = 0; i < 16; ++i) {{
+    int32_t x2 = acc[i] * 2 + bias2;
+    int32_t high = (int32_t)(((int64_t)x2 * mult2) >> 32);
+    int32_t code = (high - 2 * (high < 0) + rnd) >> bits;
+    out[{index}] = (int8_t)(code < -128 ? -128 : code > 127 ? 127 : code);
+  }}
+}}
+{scatter}
+#endif
+"""

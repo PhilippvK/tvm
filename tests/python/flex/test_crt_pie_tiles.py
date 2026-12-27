@@ -108,3 +108,168 @@ def test_zip_fresh_dense_tail(tmp_path):
     assert task.options["crt"] == spec.to_dict()
     expected = x.astype("int32") @ w.astype("int32").T
     compiled(tmp_path, fc.build_crt_candidate(ex, mapping), x, expected, 2)
+
+
+@pytest.mark.parametrize("scale", ["hoisted", "pie_vector"])
+@pytest.mark.parametrize(
+    "pack,mode,launch,zero", [(None, "update", 0, -128), ("pie_zip", "initialize", 2, 127)]
+)
+def test_rescale_cutout(tmp_path, scale, pack, mode, launch, zero):
+    mod, x, expected = conv(16, 3, 1, (1, 1, 0, 2), zero, point=19, n=24)
+    task, factory = variant(
+        tmp_path, mod, launch=launch, mode=mode, pack_input=pack, requantize=scale
+    )
+    vector = scale == "pie_vector"
+    assert task.options["q31"] == "double_mulhsu_v1"
+    assert task.options["crt"]["requantize"] == scale
+    assert task.private_bytes == 76 + 15 + 144 * 16 + (143 if vector else 0)
+    compiled(tmp_path, factory, x, expected, launch)
+    asm = esp_assembly(tmp_path, factory)
+    assert "mulhsu" in asm and "esp.lp." not in asm
+    for op in (
+        "esp.vcmp.lt.s32",
+        "esp.vsr.s32",
+        "esp.vsat.s32",
+        "esp.vunzip.16",
+        "esp.vunzip.8",
+        "esp.vst.128.ip",
+    ):
+        assert (op in asm) == vector
+
+
+def test_rescale_rejects_unproven_or_incomplete_tiles(tmp_path):
+    from qnn_fixtures import dense_chain
+
+    mod = dense_chain(one_scale=True)[0]
+    menu = menu_for(mod)
+    impl = option(menu, "positions", 0, fused=False)
+    with pytest.raises(ValueError, match="fused"):
+        extract(tmp_path, mod, menu, [replace(impl, crt=replace(impl.crt, requantize="hoisted"))])
+    for args in [dict(bias_value=1 << 29, scales=np.float32(0.125)), dict(scales=np.float32(0.75))]:
+        with pytest.raises(ValueError, match="exact"):
+            variant(tmp_path, dense_chain(**args)[0], requantize="hoisted")
+    mod = conv(16, 3, 1, (1, 1, 1, 1), 12, n=16)[0]
+    with pytest.raises(ValueError, match="16 positions"):
+        variant(tmp_path, mod, requantize="pie_vector")
+    mod = conv(16, 3, 1, (1, 1, 0, 2), 12, n=17)[0]
+    with pytest.raises(ValueError, match="8 channels"):
+        variant(tmp_path, mod, requantize="pie_vector")
+
+
+def test_rescale_scratch_and_single_scale(tmp_path):
+    from qnn_fixtures import dense_chain
+
+    mod, x, expected = dense_chain(one_scale=True, reverse=True)
+    _, factory = variant(tmp_path, mod, requantize="hoisted")
+    compiled(tmp_path, factory, x, expected, 0)
+    mod = conv(16, 3, 1, (1, 1, 0, 2), 0, n=16)[0]
+    menu = menu_for(mod, limit=2 * (76 + 15 + 16 * 144 + 143) - 1)
+    impl = option(menu, "positions", 2)
+    with pytest.raises(ValueError, match="scratch"):
+        extract(
+            tmp_path, mod, menu, [replace(impl, crt=replace(impl.crt, requantize="pie_vector"))]
+        )
+
+
+def test_portable_rescale_all_shifts_and_ties(tmp_path):
+    """Check the generated C against the unfused two-round definition."""
+    import ctypes
+    import subprocess
+    from tvm.flex.intrin import pie_tile
+
+    src = (
+        pie_tile.transpose()
+        + pie_tile.epilogue(vector=False)
+        + pie_tile.epilogue(vector=True)
+        + """
+void run(int32_t* a,int8_t* d,int b,int m,int s,int z) {
+  flex_pie_hoisted16(a,d,2,b,m,s,z);
+  flex_pie_vector16(a,d+32,b,m,s,z);
+}
+"""
+    )
+    so = tmp_path / "tile.so"
+    subprocess.run(
+        [
+            "cc",
+            "-O3",
+            "-shared",
+            "-fPIC",
+            "-Werror",
+            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-fsanitize=undefined",
+            "-fno-sanitize-recover=all",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(so),
+        ],
+        input=src,
+        text=True,
+        check=True,
+    )
+    lib = ctypes.CDLL(str(so))
+    lib.run.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int32] * 4
+    lib.run.restype = None
+    for s in range(1, 22):
+        half = 1 << (s - 1)
+        for m in (0, 1, 1 << 30, (1 << 30) + 1, 1459272817, (1 << 31) - 1):
+            values = np.array(
+                [
+                    -(1 << 29) + 1,
+                    -3,
+                    -2,
+                    -1,
+                    0,
+                    1,
+                    2,
+                    3,
+                    (1 << 29) - 1,
+                    -2 * half - 1,
+                    -2 * half,
+                    -2 * half + 1,
+                    2 * half - 1,
+                    2 * half,
+                    2 * half + 1,
+                    0,
+                ],
+                dtype="int64",
+            )
+            high = (values * m + (1 << 30)) >> 31
+            rounded = np.sign(high) * ((np.abs(high) + half) >> s)
+            for z in (-128, 0, 127):
+                expected = np.clip(rounded + z, -128, 127).astype("int8")
+                a = (values - 13).astype("int32")
+                d = np.full(49, 31, "int8")
+                lib.run(a.ctypes.data, d.ctypes.data, 13, m, s, z)
+                np.testing.assert_array_equal(d[:32:2], expected)
+                np.testing.assert_array_equal(d[32:48], expected)
+                assert np.all(d[1:32:2] == 31) and d[48] == 31
+
+
+@pytest.mark.parametrize("failure", ["axes", "clamp", "round", "zero"])
+def test_proof_checks_entire_store(failure):
+    """A safe multiply is insufficient when other parts of the store differ."""
+    from types import SimpleNamespace
+    from tvm import tir
+    from tvm.flex.dispatch.compiler.requantize import HighWord
+
+    bias = tir.decl_buffer((16,), "int32", name="bias")
+    p = tir.Var("p", "handle")
+    fn = tir.PrimFunc([p], tir.Evaluate(0), buffer_map={p: bias})
+    work = SimpleNamespace(
+        outputs=[SimpleNamespace(shape=(16, 16))], inputs=[None, SimpleNamespace(shape=(16, 1))]
+    )
+    offsets = relay.const(np.arange(16, dtype="int32"))
+    proof = HighWord(fn, (offsets, None), work, failure != "round")
+
+    def finish(acc, axes):
+        i = axes[0 if failure == "axes" else 1]
+        x = acc + tir.BufferLoad(bias, [i])
+        y = tir.call_intrin("int32", "tir.q_multiply_shift", x, 1 << 30, 31, -7)
+        z = 128 if failure == "zero" else -7
+        return tir.Cast("int8", tir.max(tir.min(y + z, 127), 0 if failure == "clamp" else -128))
+
+    with pytest.raises(ValueError, match="exact|invariant"):
+        proof.position_parameters(finish, 2)
