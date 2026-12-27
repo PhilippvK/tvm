@@ -176,6 +176,12 @@ def _bind(
         execution, private = bind(assessment.resolution, resources, work, impl.crt)
         kernel = impl.crt.kernel
         options["crt"] = impl.crt.to_dict()
+        if expr.fusion:
+            from .crt_lower import rescale
+
+            _, policy = rescale(native.dispatched[0], work, impl.crt, expr.fusion, expr.arguments)
+            if policy:
+                options["q31"] = policy
     if patch:
         from .x60_patch import scratch as panel_scratch, _entry
 

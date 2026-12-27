@@ -79,7 +79,7 @@ def _scalar(original):
     return pointwise_store(sch, blocks[1:], 4, "int8", per_axis=True)
 
 
-def pointwise_store(sch, blocks, rank, dtype, *, per_axis=False):
+def pointwise_store(sch, blocks, rank, dtype, *, per_axis=False, rewrite=None):
     """Splice a scalar dot into the extracted store without reimplementing Q31 arithmetic."""
     (region,) = sch.get(blocks[0]).writes
     for block in blocks[1:-1]:
@@ -110,6 +110,8 @@ def pointwise_store(sch, blocks, rank, dtype, *, per_axis=False):
         raise ValueError("expected a single per-axis requantization")
     if len(loads) != 1:
         raise ValueError("expected a single pointwise reduction consumer")
+    if rewrite is not None:
+        value = rewrite(value, acc)
 
     def finish(tile, index):
         replacements = {a: tir.Cast(a.dtype, i) for a, i in zip(axes, index)}

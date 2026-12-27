@@ -77,6 +77,44 @@ def widths(c):
     return list(map(int, re.findall(r"if \(TVMBackendParallelLaunch\([^\n]+, (\d+)\)", c)))
 
 
+def esp_assembly(tmp_path, factory):
+    """Cross-compile the actual MLF C units using the P4 ISA, without hardware loops."""
+    import shutil
+    import pytest
+
+    gcc = "riscv32-esp-elf-gcc"
+    if not shutil.which(gcc):
+        pytest.skip("ESP-IDF P4 cross compiler absent")
+    path = tmp_path / "model.tar"
+    tvm.micro.export_model_library_format(factory, str(path))
+    asm = []
+    with tarfile.open(path) as a:
+        for item in a.getnames():
+            if "codegen/host/src/" not in item or not item.endswith(".c"):
+                continue
+            result = subprocess.run(
+                [
+                    gcc,
+                    "-march=rv32imafc_zicsr_zifencei_zaamo_zalrsc_xespv2p1",
+                    "-mabi=ilp32f",
+                    "-O3",
+                    "-I",
+                    tvm.micro.get_standalone_crt_dir() + "/include",
+                    "-x",
+                    "c",
+                    "-S",
+                    "-",
+                    "-o",
+                    "-",
+                ],
+                input=a.extractfile(item).read(),
+                capture_output=True,
+                check=True,
+            )
+            asm.append(result.stdout.decode())
+    return "\n".join(asm)
+
+
 def compiled(tmp_path, factory, x, expected, launch):
     """Run the actual packed C entry with reversed worker order, two input alignments and guards."""
     inputs = x if isinstance(x, tuple) else (x,)

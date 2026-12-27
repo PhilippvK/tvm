@@ -35,14 +35,19 @@ class CRTContraction(_Node):
     An omitted kernel selects scalar C with the same access pattern.
     For a matched direct scalar control, pack_weights=True requests the
     same padded output-major rows as local and PIE kernels, without a patch.
+    Fused QNN uses high-word rescaling when provably exact. Set requantize
+    to "reference" to keep the extracted arithmetic for a control.
     """
 
     method: str
     launch: int = 0
     kernel: Optional[str] = None
     pack_weights: Optional[bool] = field(default=None, metadata={"omit_none": True})
+    requantize: Optional[str] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
+        if self.requantize not in (None, "reference"):
+            raise ValueError("use automatic requantization or request reference")
         if self.method not in ("direct", "local") or self.launch not in (0, 1, 2):
             raise ValueError("use direct or local and caller (0), one or two tasks")
         if self.kernel is not None and not self.kernel.strip():

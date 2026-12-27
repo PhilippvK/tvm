@@ -87,7 +87,7 @@ def _check_qnn(ex, task, call, graph, args, spec):
         raise ValueError("stale CRT QNN operands")
 
 
-def _finish(original, work, fused):
+def _finish(original, work, fused, rewrite=None):
     from .epilogue import pointwise_store
 
     sch = tir.Schedule(original)
@@ -100,7 +100,41 @@ def _finish(original, work, fused):
     tail = blocks[matches[0] :]
     if not fused and len(tail) == 1:
         return None
-    return pointwise_store(sch, tail, len(work.outputs[0].shape), "int8" if fused else "int32")
+    return pointwise_store(
+        sch, tail, len(work.outputs[0].shape), "int8" if fused else "int32", rewrite=rewrite
+    )
+
+
+def rescale(original, work, spec, fusion, args):
+    """Derive both the lowering and its task identity from the same checked code."""
+    from .requantize import HighWord
+
+    proof = None
+    if fusion and spec.requantize is None:
+        proof = HighWord(original["main"], args, work, fusion["double_rounding"])
+    return _finish(original, work, bool(fusion), proof), proof.mode if proof else None
+
+
+def _replay_finish(ex, task, original, work, spec):
+    fusion = task.options.get("fusion")
+    if not fusion:
+        if "q31" in task.options:
+            raise ValueError("unexpected requantization on an unfused contraction")
+        return _finish(original, work, False) if work.quantization else None
+    finish = None
+    # A fixed graph may combine sites from different extraction columns.
+    # Check every use in this graph, with its own immutable operands.
+    uses = (
+        (v.id, step.calls[0]) for v in ex.study.variants for step in v.steps if step.task == task.id
+    )
+    for key in uses:
+        primitive = ex._primitives[key]
+        finish, mode = rescale(original, work, spec, fusion, primitive.arguments)
+        if task.options.get("q31") != mode:
+            raise ValueError("stale CRT requantization policy")
+    if finish is None:
+        raise ValueError("missing fused CRT operands")
+    return finish
 
 
 def lower(ex, task, original):
@@ -125,7 +159,7 @@ def lower(ex, task, original):
     spec, g, entry = validate(state, ex.study.snapshot.resources, task, work)
     dot = artifact(state, entry.id) if entry else None
     tile = entry.instruction.op.k if entry else None
-    finish = _finish(original, work, "fusion" in task.options) if work.quantization else None
+    finish = _replay_finish(ex, task, original, work, spec)
     fn = _program(original["main"], work, spec, g, dot, tile, finish=finish)
     return tvm.IRModule({"main": fn})
 
