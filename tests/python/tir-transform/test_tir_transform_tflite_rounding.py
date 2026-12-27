@@ -65,6 +65,33 @@ def test_double_rounding(per_axis, phase, vectorize):
     np.testing.assert_array_equal(result.numpy(), expected)
 
 
+@pytest.mark.parametrize("per_axis", [False, True])
+def test_shift_negative_signed_input(per_axis):
+    """Signed C left shift is undefined on negative inputs, even for zero bits."""
+    x = te.placeholder((4,), dtype="int32")
+    shift = te.placeholder((4,), dtype="int32")
+
+    def multiply(i):
+        if per_axis:
+            return tir.q_multiply_shift_per_axis(x[i], 1 << 30, shift[i], 0, 31, True, False)
+        return tir.q_multiply_shift(x[i], 1 << 30, 31, shift[i])
+
+    y = te.compute((4,), multiply)
+    mod = tvm.IRModule({"main": te.create_prim_func([x, shift, y])})
+    lowered = tir.transform.TFLiteDoubleRounding()(mod)
+    left = []
+
+    def visit(node):
+        if isinstance(node, tir.Call) and node.op.same_as(tvm.ir.Op.get("tir.shift_left")):
+            left.append(node.args[0])
+
+    tir.stmt_functor.post_order_visit(lowered["main"].body, visit)
+    assert left and all(
+        a.dtype == "int64" and tvm.tir.analysis.expr_deep_equal(a, tir.const(1, "int64"))
+        for a in left
+    )
+
+
 def test_double_rounding_preserves_non_q31():
     """The TFLite policy must leave other fractional widths untouched."""
     x = te.placeholder((4,), dtype="int32")

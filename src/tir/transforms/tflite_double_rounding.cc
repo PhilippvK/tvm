@@ -50,7 +50,11 @@ class TFLiteRoundingMutator : public StmtExprMutator {
       right = max(-args[3], 0);
     }
     DataType wide = DataType::Int(64, args[0].dtype().lanes());
-    PrimExpr shifted = args[0] << min(left, 31);
+    // Even a zero-bit signed left shift of a negative value is undefined in C.
+    // Shift a positive INT64 one instead. Scaling any INT32 by at most 2^31
+    // fits in INT64. Narrow before the Q31 product to retain its input width.
+    PrimExpr factor = make_const(wide, 1) << min(left, 31);
+    PrimExpr shifted = cast(args[0].dtype(), cast(wide, args[0]) * factor);
     PrimExpr product = cast(wide, shifted) * cast(wide, args[1]);
     // Saturating rounding doubling high multiply, including INT_MIN * INT_MIN.
     PrimExpr high = min((product + (1 << 30)) >> 31, std::numeric_limits<int32_t>::max());
