@@ -84,9 +84,10 @@ def option(menu, lanes, launch, method="local", fused=True):
         ("positions", 0, 3, 3, 1, (1, 2, 0, 1), 17, True),
     ],
 )
-def test_spatial_qacc(tmp_path, axis, launch, c, k, stride, pad, n, split):
+@pytest.mark.parametrize("mode", ["update", "initialize"])
+def test_spatial_qacc(tmp_path, axis, launch, c, k, stride, pad, n, split, mode):
     mod, x, expected = conv(c, k, stride, pad, -9, n=n, point=-27, split=split)
-    menu = menu_for(mod)
+    menu = menu_for(mod, qacc_reduction=mode)
     impl = option(menu, axis, launch, fused=not split)
     ex = extract(tmp_path, mod, menu, [impl])
     task, mapping = choose(ex)
@@ -111,6 +112,8 @@ def test_spatial_qacc(tmp_path, axis, launch, c, k, stride, pad, n, split):
     factory = fc.build_crt_candidate(ex, mapping)
     source = code(tmp_path, factory)
     assert "esp.vmulas.s8.qacc" in source and "TVMBackendAllocWorkspace" not in source
+    assert ("esp.ld.qacc" in source) == (mode == "update")
+    assert ("int32_t zero =" in source) == (mode == "update")
     compiled(tmp_path, factory, x, expected, launch)
     obs = fc.observe(ex, task.id, correct=True, launch_ok=True, run_secs=[1e-5])
     plan = fc.select_graph(ex, [obs])

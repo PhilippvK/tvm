@@ -169,11 +169,12 @@ def lower(ex, task, original):
     dot = artifact(state, entry.id) if entry else None
     tile = entry.instruction.op.k if entry else None
     finish = _replay_finish(ex, task, original, work, spec)
-    fn = _program(original["main"], work, spec, g, dot, tile, finish=finish)
+    fresh = entry is not None and entry.instruction.op.reduction == "initialize"
+    fn = _program(original["main"], work, spec, g, dot, tile, finish=finish, fresh=fresh)
     return tvm.IRModule({"main": fn})
 
 
-def _program(fn, work, spec, g, dot, tile, *, finish=None):
+def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
     buffers = [fn.buffer_map[v] for v in fn.params]
     w_shape = g.weight_shape if g.packing else work.inputs[1].shape
     shapes = (work.inputs[0].shape, w_shape, work.outputs[0].shape)
@@ -352,10 +353,11 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
         )
         width = 16 if oc16 else 1
         with ib.for_range(0, g.outputs // width, name="oc") as oc:
-            with ib.for_range(0, 16, name="zero") as i:
-                acc[base + i] = tir.const(0, "int32")
+            if not fresh:
+                with ib.for_range(0, 16, name="zero") as i:
+                    acc[base + i] = tir.const(0, "int32")
             rhs = b.access_ptr("r", offset=oc * width * g.reduction)
-            dst = acc.asobject().access_ptr("rw", offset=base)
+            dst = acc.asobject().access_ptr("w" if fresh else "rw", offset=base)
             ib.emit(tir.call_extern("void", dot.symbol, lhs, rhs, dst))
             with ib.for_range(0, 16, name="lane") as lane:
                 row = group if oc16 else group * 16 + lane

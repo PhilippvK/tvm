@@ -64,6 +64,7 @@ def packed_dense(data, weight, state, entry_id):
     if (
         m % op.m
         or reduction % op.k
+        or (op.reduction == "initialize" and reduction != op.k)
         or (data.dtype, weight.dtype, n, k, reduction)
         != (
             op.lhs,
@@ -121,6 +122,8 @@ def _te_intrinsic(binding):
 
     def emit(ins, outs):
         acc = outs[0]
+        if op.reduction == "initialize":
+            return update(binding, ins[0], ins[1], acc)
         zeros = [acc.vstore([j], tir.const(0, op.accumulator)) for j in range(lanes)]
         reset = tir.SeqStmt(zeros) if lanes > 1 else zeros[0]
         step = update(binding, ins[0], ins[1], acc)
@@ -158,14 +161,16 @@ def schedule_packed_dense(outs, state):
             inner = schedule[values]
             inner.compute_at(stage, j)
             batch, channel, lane = values.op.axis
-            ro, ri = inner.split(values.op.reduce_axis[0], factor=tile.k)
-            inner.reorder(batch, channel, ro, lane, ri)
+            if tile.reduction == "update":
+                ro, ri = inner.split(values.op.reduce_axis[0], factor=tile.k)
+                inner.reorder(batch, channel, ro, lane, ri)
             inner.tensorize(lane, _te_intrinsic(binding))
             stage.pragma(group, binding.artifact.pragma, binding.artifact.payload)
             continue
         jo, ji = stage.split(j, factor=tile.n)
-        ro, ri = stage.split(op.reduce_axis[0], factor=tile.k)
-        stage.reorder(i, jo, ro, ji, ri)
+        if tile.reduction == "update":
+            ro, ri = stage.split(op.reduce_axis[0], factor=tile.k)
+            stage.reorder(i, jo, ro, ji, ri)
         stage.tensorize(ji, _te_intrinsic(binding))
         stage.pragma(i, binding.artifact.pragma, binding.artifact.payload)
     return schedule

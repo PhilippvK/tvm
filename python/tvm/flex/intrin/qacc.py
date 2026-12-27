@@ -21,7 +21,7 @@ The two mappings follow Espressif ESP-NN's 16-position and OC16 kernels,
 revision 01a078669fa1d11576e79046a7fd14e7aba1f8dd, Apache-2.0. See
 src/convolution/esp_nn_conv_{riscv_pie,oc16_riscv_pie}.c and the QACC
 load/store conventions in src/common/common_functions.h (Espressif Systems).
-Here a pointer to sixteen accumulators is the complete update ABI. Use
+The accumulator pointer is write-only for a full initialization. Use
 software control, no reads past the K tile and no implicit register arguments.
 """
 
@@ -41,13 +41,14 @@ def _transfer(op):
         yield f"esp.{op}.qacc.{half}.128.ip %[p], {step}"
 
 
-def _instructions(k, count, tail):
+def _instructions(k, count, tail, update):
     yield ".option push"
     yield ".option norvc"
     yield ".p2align 2"
     yield "esp.zero.qacc"
-    yield from _transfer("ld")
-    yield "addi %[p], %[p], -48"
+    if update:
+        yield from _transfer("ld")
+        yield "addi %[p], %[p], -48"
     yield from _step(0, first=True)
     if k > 1:
         yield from _step(2, first=True)
@@ -70,6 +71,7 @@ def _instructions(k, count, tail):
 def generate(op):
     """Only vector loads and QACC transfers need 16-byte alignment."""
     k = op.k
+    update = op.reduction == "update"
     count, tail = divmod(max(0, k - 2), 8)
     vector, scalar = ("b", "a") if op.n == 16 else ("a", "b")
     yield f"const int8_t* vector = {vector};"
@@ -88,7 +90,7 @@ def generate(op):
     if count:
         yield f"  unsigned count = {count}u;"
     yield "  __asm__ volatile("
-    for insn in _instructions(k, count, tail):
+    for insn in _instructions(k, count, tail, update):
         yield f'    "{insn}\\n\\t"'
     outputs = '[v] "+&r"(v), [s] "+&r"(s), [p] "+&r"(p)'
     if count:
@@ -99,7 +101,8 @@ def generate(op):
     yield "}"
     yield "#endif"
     yield "for (int lane = 0; lane < 16; ++lane) {"
-    yield "  uint32_t bits = (uint32_t)acc[lane];"
+    initial = "(uint32_t)acc[lane]" if update else "0u"
+    yield f"  uint32_t bits = {initial};"
     yield f"  for (int r = 0; r < {k}; ++r) {{"
     yield "    bits += (uint32_t)((int32_t)vector[16*r + lane] * (int32_t)scalar[r]);"
     yield "  }"

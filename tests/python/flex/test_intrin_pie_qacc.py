@@ -38,8 +38,8 @@ from test_intrin_pie_loops import ARCH, GCC, DUMP, cross, target
 AXES = ("channels", "positions")
 
 
-def binding_for(tmp_path, k, axis):
-    entry = pie.qacc(k, axis)
+def binding_for(tmp_path, k, axis, reduction="update"):
+    entry = pie.qacc(k, axis, reduction=reduction)
     state = resolve(target(tmp_path, [entry]))
     return register(state, entry.id)
 
@@ -68,6 +68,14 @@ def test_exact_contract(tmp_path, axis):
             pie.profile([bad])
     with pytest.raises(ValueError):
         pie.qacc(16, "depthwise")
+    with pytest.raises(ValueError):
+        pie.qacc(16, axis, reduction="replace")
+    fresh = pie.qacc(27, axis, reduction="initialize")
+    rows = np.zeros((16, 54), dtype="int8")
+    with pytest.raises(ValueError, match="one K tile"):
+        pack_weight(rows, fresh)
+    with pytest.raises(ValueError, match="one K tile"):
+        unpack_weight(pack_weight(rows, entry), fresh)
     for k in (0, -1, True, 1 << 17):
         with pytest.raises(ValueError):
             pie.qacc(k, axis)
@@ -94,11 +102,14 @@ def test_pack_across_tiles(axis):
 
 @pytest.mark.parametrize("axis", AXES)
 @pytest.mark.parametrize("k", [1, 3, 16, 27, 144])
-def test_tensorized_tile(tmp_path, k, axis):
-    binding = binding_for(tmp_path, k, axis)
+@pytest.mark.parametrize("reduction", ["update", "initialize"])
+def test_tensorized_tile(tmp_path, k, axis, reduction):
+    binding = binding_for(tmp_path, k, axis, reduction)
     module = tensorized_tile(binding)
     assert binding.artifact.symbol in module.script()
     func = tir.TensorIntrin.get(binding.name)
+    assert len(func.desc.body.block.reads) == (3 if reduction == "update" else 2)
+    assert ("esp.ld.qacc" in binding.artifact.source) == (reduction == "update")
 
     def shape(i):
         return tuple(map(int, func.desc.buffer_map[func.desc.params[i]].shape))
@@ -112,8 +123,8 @@ def test_tensorized_tile(tmp_path, k, axis):
     assert "esp.vmulas.s8.qacc" in generated and "esp.zero.qacc" in generated
     assert "esp.lp." not in generated
 
-    # Execute the import itself, including nonzero accumulator updates, with
-    # a deliberate vector misalignment and a wrap near the INT32 boundary.
+    # Nonzero accumulators expose unwanted updates or overwrites. Also
+    # exercise misalignment and a wrap near the INT32 boundary.
     so = tmp_path / "test.so"
     name = binding.artifact.symbol
     wrapper = f"\nvoid call(int8_t* a, int8_t* b, int32_t* c) {{ {name}(a,b,c); }}\n"
@@ -153,6 +164,8 @@ def test_tensorized_tile(tmp_path, k, axis):
         vector = vector.reshape(k, 16)
         scalar[0] = vector[0, 0] = -128
         expected = c.copy()
+        if reduction == "initialize":
+            expected[1:17] = 0
         expected[1:17] = (expected[1:17] + scalar.astype("int64") @ vector.astype("int64")).astype(
             "int32"
         )
@@ -163,8 +176,9 @@ def test_tensorized_tile(tmp_path, k, axis):
 @cross
 @pytest.mark.parametrize("axis", AXES)
 @pytest.mark.parametrize("k", [1, 2, 3, 16, 27, 144, 576])
-def test_rv32_qacc(tmp_path, k, axis):
-    binding = binding_for(tmp_path, k, axis)
+@pytest.mark.parametrize("reduction", ["update", "initialize"])
+def test_rv32_qacc(tmp_path, k, axis, reduction):
+    binding = binding_for(tmp_path, k, axis, reduction)
     obj = tmp_path / "test.o"
     wrapper = f"\nvoid run(int8_t* a,int8_t* b,int32_t* c){{{binding.artifact.symbol}(a,b,c);}}\n"
     subprocess.run(
@@ -189,6 +203,7 @@ def test_rv32_qacc(tmp_path, k, axis):
     text = subprocess.check_output([DUMP, "-d", str(obj)], text=True)
     assert "esp.zero.qacc" in text
     assert len(re.findall(r"esp\.st\.qacc\.", text)) == 4
+    assert len(re.findall(r"esp\.ld\.qacc\.", text)) == (4 if reduction == "update" else 0)
     assert "esp.vldbc.8.xp" in text and "esp.vmulas.s8.qacc" in text
     if k > 2:
         assert "esp.vmulas.s8.qacc.ld.ip" in text

@@ -76,11 +76,13 @@ def pie_menu(
     direct_qnn=False,
     packed_controls=False,
     qacc=False,
+    qacc_reduction="update",
 ):
     """Enumerate both memory paths, scalar and PIE bodies, and all launch modes.
 
     With qacc=True, include the two full-K 16-lane mappings and account for
     the complete private accumulator and activation panel of each worker.
+    Set qacc_reduction="initialize" for a fresh, write-only full-K result.
     Pass a report for the source graph. Ordinary non-contraction calls retain
     their compiler controls. Requests for unavailable points are recorded with
     a reason. The resulting profile lists only reachable kernels. Supplying a
@@ -98,6 +100,8 @@ def pie_menu(
         raise ValueError("direct_qnn and packed_controls must be boolean")
     if type(qacc) is not bool:
         raise ValueError("qacc must be boolean")
+    if qacc_reduction not in ("initialize", "update") or (not qacc and qacc_reduction != "update"):
+        raise ValueError("qacc_reduction requires QACC and a recognized reduction mode")
     resources = Resources(
         "crt", workers, scratch_bytes, {"all": (0, 1)} if workers == 2 else {}, workers == 2
     )
@@ -129,7 +133,7 @@ def pie_menu(
                             issue = "work"
                         elif not issue and max(1, launch) * geom.private > scratch_bytes:
                             issue = "scratch"
-                        entry = pie.qacc(g.reduction, lanes)
+                        entry = pie.qacc(g.reduction, lanes, reduction=qacc_reduction)
                         if not issue:
                             entries[entry.id] = entry
                         points.append(

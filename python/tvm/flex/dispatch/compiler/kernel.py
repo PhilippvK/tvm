@@ -41,22 +41,41 @@ def tensorize_update(sch, block, binding, *, column=-1):
     layout = binding.kernel.instruction.layout
     positions = layout.lhs_order == "km"
     *spatial, red = sch.get_loops(block)
-    outer, inner = sch.split(red, factors=[None, op.k])
+    fresh = op.reduction == "initialize"
+    if fresh:
+        # TIR blockize hoists the init, and the 0.18 tensorize
+        # comparator does not compare the hoisted init expression.
+        original = sch.get(block)
+        init = original.init
+        if (
+            int(sch.get(red).extent) != op.k
+            or int(original.iter_vars[-1].dom.extent) != op.k
+            or not isinstance(init, tir.BufferStore)
+            or not isinstance(init.value, tir.IntImm)
+            or int(init.value) != 0
+            or not init.buffer.same_as(original.writes[0].buffer)
+        ):
+            raise ValueError("initializing intrinsic needs a complete reduction from zero")
+        outer, inner = [], red
+    else:
+        partial, inner = sch.split(red, factors=[None, op.k])
+        outer = [partial]
     if positions:
         # Keep the 16 adjacent positions together under either MN or NM
         # ordering. Only the group and channel loops participate in tiling.
         tile = spatial.pop()
-        sch.reorder(*spatial, outer, tile, inner)
+        sch.reorder(*spatial, *outer, tile, inner)
         group = spatial[-2] if column == -1 else spatial[-1]
         sch.compute_at(sch.get_block("flex_positions"), group)
         sch.reverse_compute_at(sch.get_block("flex_scatter_positions"), spatial[-1])
     elif op.n > 1:
         spatial[column], lanes = sch.split(spatial[column], factors=[None, op.n])
-        sch.reorder(*spatial, outer, lanes, inner)
+        sch.reorder(*spatial, *outer, lanes, inner)
         tile = lanes
     else:
         tile = inner
-    sch.decompose_reduction(block, outer)
+    if not fresh:
+        sch.decompose_reduction(block, outer[0])
     sch.tensorize(tile, binding.name, preserve_unit_iters=False)
     return spatial[0]
 

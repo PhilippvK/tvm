@@ -59,7 +59,7 @@ def implementation_checks(entry):
         from .pie import qacc
 
         try:
-            template = qacc(op.k, "channels" if op.m == 1 else "positions")
+            template = qacc(op.k, "channels" if op.m == 1 else "positions", reduction=op.reduction)
         except ValueError as err:
             yield Rejection("shape", str(err))
             return
@@ -321,6 +321,12 @@ def _match(entry, resolution, work, occurrence, layer):
             or product.k % op.k
         ):
             reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
+        elif (
+            entry.implementation.provider == "pie_qacc_i8_v1"
+            and op.reduction == "initialize"
+            and product.k != op.k
+        ):
+            reasons.append(Rejection("shape", "fresh QACC must cover the entire reduction"))
         if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1") and not reasons:
             group = entry.options.row_group
             if product.m % (op.m * group) or product.k % (op.k * entry.options.unroll):

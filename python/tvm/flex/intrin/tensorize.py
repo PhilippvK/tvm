@@ -49,13 +49,14 @@ class Binding:
 
 
 def update(binding, a, b, acc):
-    """Emit the shared read-modify-write ABI. A value result has exactly one lane."""
+    """Emit the shared contraction ABI. A value result has exactly one lane."""
     abi = binding.kernel.abi
     value = abi.passing == "value"
+    access = "rw" if binding.kernel.instruction.op.reduction == "update" else "w"
     params = {
         "a": a.access_ptr("r"),
         "b": b.access_ptr("r"),
-        "acc": acc.vload([0]) if value else acc.access_ptr("rw"),
+        "acc": acc.vload([0]) if value else acc.access_ptr(access),
     }
     if "lda" in abi.order:
         params.update(lda=a.strides[0].astype("int64"), ldc=acc.strides[0].astype("int64"))
@@ -96,6 +97,7 @@ def _broadcast_description(op):
     """A K-vector times contiguous groups of sixteen independent signed lanes."""
     k = op.k
     channels = op.n == 16
+    fresh = op.reduction == "initialize"
     with IRBuilder() as builder:
         with T.prim_func():
             T.func_name("desc")
@@ -105,20 +107,27 @@ def _broadcast_description(op):
             b = T.arg("b", T.Buffer((k, 16, 1) if channels else (k,), op.rhs, offset_factor=1))
             c = T.arg("c", T.Buffer((16,), op.accumulator, offset_factor=1))
             with T.block("root"):
+                partial = [] if fresh else [c[0:16]]
                 if channels:
-                    T.reads(c[0:16], a[0:k], b[0:k, 0:16, 0])
+                    T.reads(*partial, a[0:k], b[0:k, 0:16, 0])
                 else:
-                    T.reads(c[0:16], a[0:k, 0:16], b[0:k])
+                    T.reads(*partial, a[0:k, 0:16], b[0:k])
                 T.writes(c[0:16])
-                taps = T.serial(k) if k > 1 else nullcontext(0)
+                taps = T.serial(k) if k > 1 or fresh else nullcontext(0)
                 with T.serial(16) as j, taps as r:
                     with T.block("update"):
                         vj = T.axis.spatial(16, j)
-                        vr = T.axis.reduce(k, r) if k > 1 else 0
+                        vr = T.axis.reduce(k, r) if k > 1 or fresh else 0
                         left = a[vr] if channels else a[vr, vj]
                         right = b[vr, vj, 0] if channels else b[vr]
-                        T.reads(c[vj], left, right)
+                        if fresh:
+                            T.reads(left, right)
+                        else:
+                            T.reads(c[vj], left, right)
                         T.writes(c[vj])
+                        if fresh:
+                            with T.init():
+                                T.buffer_store(c, tir.const(0, "int32"), [vj])
                         value = c[vj] + left.astype("int32") * right.astype("int32")
                         T.buffer_store(c, value, [vj])
     return builder.get()
@@ -159,6 +168,20 @@ def _description(op):
 @lru_cache(maxsize=64)
 def _pair(binding):
     desc = _tile_description(binding.kernel)
+    if binding.kernel.instruction.op.reduction == "initialize":
+        # Match the exact single block produced by TIR. Blockize lifts
+        # the zero init into the outer block and marks the inner update
+        # as reading its own partial sum.
+        sch = tir.Schedule(desc)
+        lane = sch.get_loops(sch.get_block("update"))[0]
+        region = sch.get(sch.blockize(lane, preserve_unit_iters=False))
+        desc = desc.with_body(
+            tir.BlockRealize(
+                [],
+                True,
+                tir.Block([], region.reads, region.writes, "root", region.body, init=region.init),
+            )
+        )
     root = desc.body.block
     a, b, c = [desc.buffer_map[v] for v in desc.params]
     body = update(binding, a, b, c)
@@ -194,11 +217,13 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
 
 
 def tensorized_tile(binding):
-    """A complete update tile for independent correctness checks or later measurement."""
+    """A complete contraction tile for independent correctness checks or measurement."""
     desc = _tile_description(binding.kernel)
     schedule = tir.Schedule(ir.IRModule({"main": desc.with_attr("global_symbol", "flex_tile")}))
     loop = schedule.get_loops(schedule.get_block("update"))[0]
-    schedule.tensorize(loop, binding.name)
+    schedule.tensorize(
+        loop, binding.name, preserve_unit_iters=binding.kernel.instruction.op.reduction == "update"
+    )
     if not binding.embed_import:
         schedule.annotate(
             schedule.get_block("root"),

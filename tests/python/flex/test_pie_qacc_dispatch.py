@@ -32,10 +32,11 @@ AXES = ("channels", "positions")
 
 @pytest.mark.parametrize("axis", AXES)
 @pytest.mark.parametrize("pointwise", [False, True])
-def test_auto_aot_qacc(tmp_path, axis, pointwise):
+@pytest.mark.parametrize("reduction", ["update", "initialize"])
+def test_auto_aot_qacc(tmp_path, axis, pointwise, reduction):
     """Regular Relay lowering should select, pack and execute both tile orientations."""
     m, n, k = 32, 32, 54 if pointwise else 27
-    entry = pie.qacc(27, axis)
+    entry = pie.qacc(k if reduction == "initialize" else 27, axis, reduction=reduction)
     spec = target(tmp_path, [entry])
     rng = np.random.default_rng(411)
     values = rng.integers(-128, 128, (m, k), dtype="int8")
@@ -63,16 +64,19 @@ def test_auto_aot_qacc(tmp_path, axis, pointwise):
         runtime=relay.backend.Runtime("crt", {"system-lib": True}),
         executor=relay.backend.Executor("aot"),
     )
-    assert "esp.vmulas.s8.qacc" in code(tmp_path, factory)
+    source = code(tmp_path, factory)
+    assert "esp.vmulas.s8.qacc" in source
+    assert ("esp.ld.qacc" in source) == (reduction == "update")
     compiled(tmp_path, factory, values, expected, 0)
 
 
 @pytest.mark.parametrize("axis", AXES)
-def test_qacc_trace_and_ms_space(tmp_path, axis):
+@pytest.mark.parametrize("reduction", ["update", "initialize"])
+def test_qacc_trace_and_ms_space(tmp_path, axis, reduction):
     from tvm.flex.dispatch import compiler as fc, space
     from compiler_fixtures import native, one_dense
 
-    entry = pie.qacc(27, axis)
+    entry = pie.qacc(27, axis, reduction=reduction)
     spec = target(tmp_path, [entry])
     ex = fc.extract(
         one_dense(m=64, n=32, k=27),
@@ -115,6 +119,19 @@ def test_qacc_trace_and_ms_space(tmp_path, axis):
                 next(o.order for o in report.summary.outcomes if o.digest == item.digest)
             )
     assert set(generated) == {"mn", "nm"}
+
+
+@pytest.mark.parametrize("axis", AXES)
+def test_no_overwrite_of_partial_sum(tmp_path, axis):
+    from compiler_fixtures import one_dense
+
+    entry = pie.qacc(27, axis, reduction="initialize")
+    assert entry.id != pie.qacc(27, axis).id
+    mod = one_dense(m=64, n=32, k=54)
+    assert (
+        flex.assess(flex.Model(mod, {}), target=target(tmp_path, [entry])).layers[0].selected
+        != entry.id
+    )
 
 
 @pytest.mark.parametrize("winner", [0, 1, 2])

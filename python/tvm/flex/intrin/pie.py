@@ -28,26 +28,31 @@ from .schema import Implementation, Kernel, PIELoop
 PROVIDERS = ("pie_dot_i8_v1", "pie_dot_i8_loop_v1", "pie_qacc_i8_v1")
 
 
-def qacc(k, lanes):
+def qacc(k, lanes, *, reduction="update"):
     """Declare one K-by-16 broadcast contraction without materializing code.
 
     With channel lanes weights run along the inner dimension of a KN tile.
     With position lanes the local image panel is KM and weights stay NK.
+    "initialize" overwrites all lanes and must cover the whole reduction.
+    "update" accepts an existing accumulator, including a partial sum.
     """
     from .schema import ABI, Instruction, Layout, Operation, Requirements
 
     if type(k) is not int or not 1 <= k <= (2 ** 31 - 1) // (128 * 128):
         raise ValueError("QACC needs a positive K with signed INT32 dot products")
+    if reduction not in ("update", "initialize"):
+        raise ValueError("use update or initialize for the QACC reduction")
     if lanes == "channels":
-        op = Operation("multi_dot", 1, 16, k, "int8", "int8", "int32", "update")
+        op = Operation("multi_dot", 1, 16, k, "int8", "int8", "int32", reduction)
         layout = Layout(rhs_order="kn")
     elif lanes == "positions":
-        op = Operation("gemv", 16, 1, k, "int8", "int8", "int32", "update")
+        op = Operation("gemv", 16, 1, k, "int8", "int8", "int32", reduction)
         layout = Layout(lhs_order="km")
     else:
         raise ValueError("QACC lanes must represent channels or positions")
+    suffix = "_init" if reduction == "initialize" else ""
     return Kernel(
-        f"pie_i8_qacc_{lanes}_k{k}",
+        f"pie_i8_qacc_{lanes}{suffix}_k{k}",
         "pie",
         Instruction(op, layout),
         ABI("int8", "int8", "int32", "pointer", "void"),
