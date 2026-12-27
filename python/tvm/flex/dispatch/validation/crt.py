@@ -111,7 +111,7 @@ int flex_invoke(void** ptr) {
     return "\n".join(code)
 
 
-def _compile(root, interface, case, protocol):
+def _compile(root, interface, case, protocol, launches=None):
     host = root / "codegen/host"
     library = root / "linked.so"
     sources = sorted((host / "src").glob("*.c"))
@@ -135,9 +135,17 @@ def _compile(root, interface, case, protocol):
         "-o",
         library,
     ]
+    shim = _shim(interface, case)
+    if launches is not None:
+        from .fixed import launch_shim
+
+        # Use the generated portable branch and bind our callbacks locally
+        # even if the Python process already loaded another TVM runtime.
+        cmd[1:1] = ["-DTVM_FLEX_PIE_PORTABLE_TEST=1", "-Wl,-Bsymbolic"]
+        shim = launch_shim(shim, launches)
     result = subprocess.run(
         cmd,
-        input=_shim(interface, case),
+        input=shim,
         text=True,
         capture_output=True,
         timeout=protocol.build_timeout_s,
@@ -183,19 +191,31 @@ def _invoke(library, case, protocol):
     return tuple(outputs)
 
 
-def _storage(study, manifest, library, symbols, expected):
-    packed = {}
-    tasks = {t.id: t for t in study.planner.extraction.study.tasks}
-    for inv in manifest.invocations:
-        if inv.call is not None and tasks[inv.task].packing:
-            weight = study.cases[inv.task].inputs[1]
-            packed[weight.tobytes()] = weight.nbytes
-    if symbols.get("global_const_workspace", 0) != expected:
-        raise ValueError("linked constants disagree with the MLF")
+def _storage(packed, library, symbols, expected, timeout, generated):
+    size = symbols.get("global_const_workspace", 0)
+    if size != expected:
+        # MLF ends at the last byte of the final field. GCC pads a C
+        # structure to its maximum field alignment. Verify both boundaries
+        # and never search the padding for a packed tensor.
+        pools = re.findall(
+            r"static const struct global_const_workspace \{([^{}]+)\} global_const_workspace",
+            generated,
+        )
+        fields = re.findall(
+            r"aligned\((\d+)\)\)\);\s*// (\d+) bytes, aligned offset: (\d+)",
+            pools[0] if len(pools) == 1 else "",
+        )
+        align = max((int(f[0]) for f in fields), default=0)
+        if (
+            not align
+            or sum(map(int, fields[-1][1:])) != expected
+            or size != (expected + align - 1) // align * align
+        ):
+            raise ValueError("linked constants disagree with the MLF")
     if not packed:
         return 0
-    data = _constants(library, study.contract.protocol.build_timeout_s)
-    if len(data) != expected or any(payload not in data for payload in packed):
+    data = _constants(library, timeout)
+    if len(data) != size or any(payload not in data[:expected] for payload in packed):
         raise ValueError("missing or different offline packed weight")
     return sum(packed.values())
 
@@ -212,6 +232,21 @@ def _check_header(root, inputs, outputs, workspace):
 
 def link(study, factory, matched, archive):
     """Export a new MLF and verify its physical ABI, storage, linkage and actual outputs."""
+    tasks = {t.id: t for t in study.planner.extraction.study.tasks}
+    packed = {}
+    for inv in factory.flex_manifest.invocations:
+        if inv.call is not None and tasks[inv.task].packing:
+            weight = study.cases[inv.task].inputs[1]
+            packed[weight.tobytes()] = weight.nbytes
+    names = tuple(p.name_hint for p in study.base._typed["main"].params)
+    case = Case(tuple(study.inputs[name] for name in names), study.outputs)
+    return link_package(
+        study.base, factory, matched, archive, case, study.contract.protocol, packed
+    )
+
+
+def link_package(base, factory, matched, archive, case, protocol, packed, *, launches=None):
+    """Audit the exported physical model. Only fixed candidates simulate parallel launches."""
     from tvm.micro import export_model_library_format
 
     export_model_library_format(factory, archive)
@@ -219,13 +254,14 @@ def link(study, factory, matched, archive):
     functions = _metadata(archive, root)
     (main,) = functions["main"]
     # MLF JSON object keys are sorted. The model signature determines the ABI.
-    inputs = tuple(p.name_hint for p in study.base._typed["main"].params)
+    inputs = tuple(p.name_hint for p in base._typed["main"].params)
     outputs = (
         ("output",)
-        if len(study.outputs) == 1
-        else tuple(f"output{i}" for i in range(len(study.outputs)))
+        if len(case.outputs) == 1
+        else tuple(f"output{i}" for i in range(len(case.outputs)))
     )
-    case = Case(tuple(study.inputs[name] for name in inputs), study.outputs)
+    if len(inputs) != len(case.inputs):
+        raise ValueError("unexpected CRT inputs")
     _ports(main["inputs"], inputs, case.inputs, "inputs")
     _ports(main["outputs"], outputs, case.outputs, "outputs")
     manifest = factory.flex_manifest
@@ -234,14 +270,13 @@ def link(study, factory, matched, archive):
         f["function_name"] for f in functions["operator_functions"]
     ):
         raise ValueError("CRT operator list differs from the invocation manifest")
-    protocol = study.contract.protocol
     workspace = main["workspace_size_bytes"]
     if protocol.max_workspace_bytes is not None and workspace > protocol.max_workspace_bytes:
         raise ValueError("CRT workspace exceeds the protocol limit")
-    interface = str(study.base.executor.attrs.get("interface-api", "packed"))
+    interface = str(base.executor.attrs.get("interface-api", "packed"))
     if interface == "c":
         _check_header(root, inputs, outputs, workspace)
-    library = _compile(root, interface, case, protocol)
+    library = _compile(root, interface, case, protocol, launches)
     symbols = _symbols(library, protocol.build_timeout_s)
     kernels = tuple(k.symbol for k in matched)
     # Optimizing GCC may inline and then eliminate static functions. Check
@@ -261,7 +296,7 @@ def link(study, factory, matched, archive):
     if static > workspace:
         raise ValueError("linked static workspace exceeds the MLF bound")
     constants = main["constants_size_bytes"]
-    packed = _storage(study, manifest, library, symbols, constants)
+    packed = _storage(packed, library, symbols, constants, protocol.build_timeout_s, generated)
     report = CRTReport(
         _ENTRY,
         interface,

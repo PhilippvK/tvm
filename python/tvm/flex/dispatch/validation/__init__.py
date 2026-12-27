@@ -21,4 +21,5 @@ from .protocol import Case, Check, Contract, Import, Protocol, Simulation, Tenso
 from .study import Study, create
 from .session import Session
 from .verify import CRTReport, Verification
+from .fixed import CheckedCandidate, verify_crt_candidate
 from .rounding import check_rounding
