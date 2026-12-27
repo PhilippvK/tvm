@@ -108,16 +108,17 @@ def test_dense_negative_ties_saturate(tmp_path, one_scale, reverse, launch):
     compiled(tmp_path, fc.build_crt_candidate(ex, mapping), x, expected, launch)
 
 
-def conv(channels, kernel, stride, pad, output_point, *, point=-128, split=False):
+def conv(channels, kernel, stride, pad, output_point, *, point=-128, split=False, n=7):
     """Signed inputs, true zero at spatial edges, per-channel multipliers."""
     from qnn_fixtures import requantize_reference
 
     rng = np.random.default_rng(273)
     x = rng.integers(-128, 128, size=(1, 5, 7, channels), dtype="int8")
-    n = 7
     w = rng.integers(-128, 128, size=(kernel, kernel, channels, n), dtype="int8")
     bias = rng.integers(-12345, 12345, size=n, dtype="int32")
-    scale = np.array([0.001, 0.012, 0.0007, 0.000981, 0.002, 0.0003, 0.005], dtype="float32")
+    scale = np.resize(
+        np.array([0.001, 0.012, 0.0007, 0.000981, 0.002, 0.0003, 0.005], dtype="float32"), n
+    )
     c = relay.const
     data = relay.var("x", shape=x.shape, dtype="int8")
     raw = relay.qnn.op.conv2d(

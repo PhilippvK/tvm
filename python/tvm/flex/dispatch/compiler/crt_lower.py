@@ -21,7 +21,7 @@ import tvm
 from tvm import relay, tir
 
 from ...intrin.artifact import artifact
-from .crt import packed, validate
+from .crt import ACC_WORDS, packed, validate
 
 _PREFIX = """
 #ifndef TVM_FLEX_CRT_ALIGN16
@@ -29,6 +29,15 @@ _PREFIX = """
 #include <stdint.h>
 static inline int32_t flex_crt_prefix16(int8_t* p) {
   return (int32_t)((0u - (uintptr_t)p) & 15u);
+}
+#endif
+"""
+
+_ACC_PREFIX = """
+#ifndef TVM_FLEX_CRT_ACC16
+#define TVM_FLEX_CRT_ACC16
+static inline int32_t flex_crt_acc16(int32_t* p) {
+  return (int32_t)(((0u - (uintptr_t)p) & 15u) >> 2);
 }
 #endif
 """
@@ -166,7 +175,7 @@ def lower(ex, task, original):
 
 def _program(fn, work, spec, g, dot, tile, *, finish=None):
     buffers = [fn.buffer_map[v] for v in fn.params]
-    w_shape = (g.outputs, g.stride) if g.packing else work.inputs[1].shape
+    w_shape = g.weight_shape if g.packing else work.inputs[1].shape
     shapes = (work.inputs[0].shape, w_shape, work.outputs[0].shape)
     output = buffers[-1].dtype if finish else "int32"
     data = buffers[:2] + buffers[-1:]
@@ -202,7 +211,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
                 valid = tir.all(iy >= 0, iy < ih, ix >= 0, ix < iw)
                 emit(ry, rx, batch, iy, ix, (ry * g.kw + rx) * channels, valid)
 
-    def products(index, ptr, start, out, weight_offset, span):
+    def products(accumulator, index, ptr, start, out, weight_offset, span):
         with ib.for_range(0, span // tile, name="block") as block:
             base = block * tile
             accumulator[index] = tir.call_extern(
@@ -213,7 +222,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
                 accumulator[index],
             )
 
-    def gather(row, out, patch, prefix):
+    def gather(row, out, patch, prefix, lane=None):
         def write(ry, rx, batch, iy, ix, base, valid):
             with ib.for_range(0, channels, name="ch") as ch:
                 if g.dense:
@@ -224,18 +233,23 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
                     value = tir.if_then_else(
                         valid, image[batch, iy, ix, ic], tir.const(pad, "int8")
                     )
-                patch[prefix + base + ch] = value
+                index = base + ch
+                if lane is not None:
+                    if g.rows % 16:
+                        value = tir.if_then_else(row < g.rows, value, tir.const(pad, "int8"))
+                    index = index * 16 + lane
+                patch[prefix + index] = value
 
         taps(row, out, write)
         if g.stride > g.reduction:
             with ib.for_range(0, g.stride - g.reduction, name="tail") as pos:
                 patch[prefix + g.reduction + pos] = tir.const(0, "int8")
 
-    def direct(row, out, index):
+    def direct(row, out, accumulator, index):
         def update(ry, rx, batch, iy, ix, base, valid, border=False):
             if dot and not border:
                 pos = row * g.channels if g.dense else ((batch * ih + iy) * iw + ix) * c
-                products(index, x, pos, out, base, g.channels)
+                products(accumulator, index, x, pos, out, base, g.channels)
                 return
             with ib.for_range(0, channels, name="ch") as ch:
                 if g.dense:
@@ -269,7 +283,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
 
         taps(row, out, update if g.dense else guarded)
 
-    with ib.for_range(0, g.rows, name="row", kind="parallel" if spec.launch else "serial") as row:
+    def scalar_row(row):
         if g.private:
             # For CPU C only a constant-size "global" allocation below the
             # stack threshold is lowered to a C array. Its lexical position
@@ -295,16 +309,73 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
                 if g.depthwise:
                     gather(row, out, patch, prefix)
                 if dot:
-                    products(index, patch.asobject(), prefix, out, 0, g.stride)
+                    products(accumulator, index, patch.asobject(), prefix, out, 0, g.stride)
                 else:
                     with ib.for_range(0, g.stride, name="k") as k:
                         accumulator[index] = accumulator[index] + patch[prefix + k].astype(
                             "int32"
                         ) * weights[out, k].astype("int32")
             else:
-                direct(row, out, index)
+                direct(row, out, accumulator, index)
             if finish:
                 result[dest] = finish(accumulator[index], dest)
+
+    def qacc_tile(group):
+        """One output row with OC16 weights or 16 rows sharing one output channel."""
+        oc16 = g.lanes == "channels"
+        if spec.method == "local":
+            panel = ib.allocate("int8", g.private - 4 * ACC_WORDS, name="panel", scope="global")
+            prefix = ib.let(
+                "offset",
+                tir.call_pure_extern(
+                    "int32", "flex_crt_prefix16", panel.asobject().access_ptr("r")
+                ),
+            )
+            if oc16:
+                gather(group, None, panel, prefix)
+            else:
+                with ib.for_range(0, 16, name="position") as p:
+                    gather(group * 16 + p, None, panel, prefix, p)
+            lhs = panel.asobject().access_ptr("r", offset=prefix)
+        else:
+            # Only dense and unpadded 1x1 OC16 have a contiguous input vector.
+            if g.dense:
+                offset = group * g.channels
+            else:
+                y = group // (oh * ow) * ih + group // ow % oh * sy
+                offset = (y * iw + group % ow * sx) * c
+            lhs = x.access_ptr("r", offset=offset)
+        acc = ib.allocate("int32", ACC_WORDS, name="acc", scope="global")
+        base = ib.let(
+            "acc_base",
+            tir.call_pure_extern("int32", "flex_crt_acc16", acc.asobject().access_ptr("r")),
+        )
+        width = 16 if oc16 else 1
+        with ib.for_range(0, g.outputs // width, name="oc") as oc:
+            with ib.for_range(0, 16, name="zero") as i:
+                acc[base + i] = tir.const(0, "int32")
+            rhs = b.access_ptr("r", offset=oc * width * g.reduction)
+            dst = acc.asobject().access_ptr("rw", offset=base)
+            ib.emit(tir.call_extern("void", dot.symbol, lhs, rhs, dst))
+            with ib.for_range(0, 16, name="lane") as lane:
+                row = group if oc16 else group * 16 + lane
+                out = oc * 16 + lane if oc16 else oc
+                dest = (row, out) if g.dense else (row // (oh * ow), row // ow % oh, row % ow, out)
+                value = acc[base + lane]
+                if finish:
+                    value = finish(value, dest)
+                if not oc16 and g.rows % 16:
+                    with ib.if_scope(row < g.rows):
+                        result[dest] = value
+                else:
+                    result[dest] = value
+
+    kind = "parallel" if spec.launch else "serial"
+    with ib.for_range(0, g.iterations, name="row", kind=kind) as row:
+        if g.lanes:
+            qacc_tile(row)
+        else:
+            scalar_row(row)
     body = ib.get()
     if spec.launch:
         if not isinstance(body, tir.For) or body.kind != tir.ForKind.PARALLEL:
@@ -317,7 +388,11 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
             body.body,
             annotations={"tir.parallel_num_tasks": spec.launch},
         )
-    payload = (_PREFIX if g.private else "") + (dot.source if dot else "")
+    payload = (
+        (_PREFIX if g.private else "")
+        + (_ACC_PREFIX if g.lanes else "")
+        + (dot.source if dot else "")
+    )
     if payload:
         body = tir.AttrStmt(tir.const(0, "int32"), "pragma_import_c", tir.StringImm(payload), body)
     return fn.with_body(body)

@@ -577,7 +577,7 @@ def extract(
     if config.get("tir.aot_require_parallel_num_tasks"):
         from .crt import stack_threshold
 
-        config["tir.max_stack_alloca"] = stack_threshold(a.report, specs, resources)
+        config["tir.max_stack_alloca"] = stack_threshold(a.report, specs, resources, a.resolution)
     options_for_task = dict(config)
     if placed:
         options_for_task["affinity_timing"] = affinity_timing

@@ -101,6 +101,8 @@ class HighWord:
         if not isinstance(self.weight, relay.Constant):
             return False
         rows = self.weight.data.numpy()
+        if rows.shape == (self.channels // 16, self.k, 16, 1):
+            rows = rows.transpose(0, 2, 1, 3).reshape(self.channels, self.k)
         if rows.ndim != 2 or rows.shape[0] != self.channels or rows.dtype != "int8":
             return False
         # Tighten only if needed. Widen before taking abs(-128).

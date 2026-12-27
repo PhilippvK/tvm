@@ -17,7 +17,7 @@
 
 """Static CRT contractions, fixed worker contracts and offline constant layout."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 from typing import Optional
 
@@ -32,6 +32,9 @@ class CRTContraction(_Node):
 
     Direct dots traverse contiguous input channels without copying the input.
     Local dots gather one row (one channel of taps for depthwise) per worker.
+    A QACC kernel instead keeps a full 16-lane accumulator. The channel
+    mapping consumes offline K-by-16 weights, the position mapping gathers
+    K-by-16 input panels and reuses a complete output-major weight row.
     An omitted kernel selects scalar C with the same access pattern.
     For a matched direct scalar control, pack_weights=True requests the
     same padded output-major rows as local and PIE kernels, without a patch.
@@ -71,6 +74,47 @@ class Geometry:
     stride: int
     private: int
     packing: Optional[str]
+    lanes: Optional[str] = None
+
+    @property
+    def iterations(self):
+        return (self.rows + 15) // 16 if self.lanes == "positions" else self.rows
+
+    @property
+    def weight_shape(self):
+        if self.lanes == "channels":
+            return (self.outputs // 16, self.reduction, 16, 1)
+        return self.outputs, self.stride
+
+
+# Sixteen word accumulators plus room to advance to a 16-byte boundary.
+ACC_WORDS = 16 + 3
+
+
+def qacc_geometry(work, g, method, lanes):
+    """Return a physical geometry or a portable menu exclusion reason."""
+    if g.depthwise:
+        return None, "depthwise"
+    if lanes == "channels" and g.outputs % 16:
+        return None, "channel"
+    if method == "direct" and (
+        lanes == "positions"
+        or g.kh * g.kw != 1
+        or (not g.dense and any(work.attributes["padding"]))
+    ):
+        return None, "local"
+    size = g.reduction * (16 if lanes == "positions" else 1)
+    panel = size + 15 if method == "local" else 0
+    return (
+        replace(
+            g,
+            stride=g.reduction,
+            private=panel + 4 * ACC_WORDS,
+            packing="CRT-KN16" if lanes == "channels" else "CRT-OK",
+            lanes=lanes,
+        ),
+        None,
+    )
 
 
 def _geometry(work, spec, *, direct=False):
@@ -156,7 +200,7 @@ def check_pool(state, resources, executor, target, config, independent):
     config["tir.aot_require_parallel_num_tasks"] = True
 
 
-def stack_threshold(report, specs, resources):
+def stack_threshold(report, specs, resources, state):
     """Set the AOT stack threshold from actual rows, never from total RAM."""
     calls = {call.id: report.workloads[call.workload_id] for call in report.occurrences}
     threshold = 1024
@@ -168,7 +212,7 @@ def stack_threshold(report, specs, resources):
                         raise ValueError(
                             "choose direct QNN explicitly for quantized CRT contractions"
                         )
-                    g = _geometry(calls[name], impl.crt, direct=bool(impl.qnn))
+                    g, _ = contract(state, calls[name], impl.crt)
                     if g.private * max(1, impl.crt.launch) > resources.scratch_bytes:
                         raise ValueError("insufficient CRT scratch for all private rows")
                     threshold = max(threshold, g.private + 1)
@@ -182,6 +226,7 @@ def contract(state, work, spec):
     if not spec.kernel:
         return g, None
     from ...intrin.match import implementation_checks, target_checks
+    from ...intrin.pie import PROVIDERS
 
     catalog = getattr(state.profile, "catalog", None)
     try:
@@ -191,11 +236,22 @@ def contract(state, work, spec):
     if (
         entry is None
         or entry.family not in state.enabled
-        or entry.implementation.provider not in ("pie_dot_i8_v1", "pie_dot_i8_loop_v1")
+        or entry.implementation.provider not in PROVIDERS
         or list(implementation_checks(entry))
         or list(target_checks(entry, state))
     ):
         raise ValueError(f"ineligible CRT kernel {spec.kernel}")
+    if entry.implementation.provider == "pie_qacc_i8_v1":
+        op = entry.instruction.op
+        if op.k != g.reduction:
+            raise ValueError("QACC requires the exact full logical reduction")
+        lanes = "positions" if op.m == 16 else "channels"
+        g, reason = qacc_geometry(work, g, spec.method, lanes)
+        if reason:
+            raise ValueError(f"ineligible QACC geometry ({reason})")
+        if spec.launch > g.iterations:
+            raise ValueError("insufficient independent QACC tiles")
+        return g, entry
     if not g.private and g.channels % 16:
         raise ValueError("direct PIE requires a 16-byte channel stride, use local for tails")
     span = g.stride if g.private else g.channels
@@ -259,6 +315,11 @@ def packed(work, g, original):
     from tvm import relay
 
     w = original.transpose(_axes(work, g)).reshape(g.outputs, g.reduction)
+    if g.lanes == "channels":
+        from ...intrin import pie
+        from ...intrin.packing import pack_weight
+
+        return relay.const(pack_weight(w, pie.qacc(g.reduction, "channels"), capacity=w.nbytes))
     result = np.zeros((g.outputs, g.stride), dtype="int8")
     result[:, : g.reduction] = w
     return relay.const(result)
@@ -280,11 +341,14 @@ def make(call, occurrence, work, constants, spec, state):
     x = _parameter(0, call.args[0])
     if g.packing:
         axes = _axes(work, g)
-        key = ("crt", occurrence.weight.constant_id, axes, g.outputs, g.stride)
+        key = ("crt", occurrence.weight.constant_id, axes, g.packing, g.weight_shape)
         if key not in constants:
             constants[key] = packed(work, g, original.data.numpy())
         arg = constants[key]
         weight = view = _parameter(1, arg)
+        if g.lanes == "channels":
+            view = relay.transpose(view, axes=(0, 2, 1, 3))
+            view = relay.reshape(view, (g.outputs, g.reduction))
         if g.stride > g.reduction:
             view = relay.strided_slice(view, begin=[0, 0], end=[g.outputs, g.reduction])
         if not g.dense:

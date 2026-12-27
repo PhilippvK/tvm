@@ -23,7 +23,7 @@ from typing import Optional, Tuple
 from ..._schema import _Node
 from ...target.catalog import CatalogProfile
 from ..model import Resources
-from .crt import CRTContraction, _geometry
+from .crt import CRTContraction, _geometry, qacc_geometry
 from .choices import Implementation
 
 
@@ -75,9 +75,12 @@ def pie_menu(
     hardware_limit=None,
     direct_qnn=False,
     packed_controls=False,
+    qacc=False,
 ):
     """Enumerate both memory paths, scalar and PIE bodies, and all launch modes.
 
+    With qacc=True, include the two full-K 16-lane mappings and account for
+    the complete private accumulator and activation panel of each worker.
     Pass a report for the source graph. Ordinary non-contraction calls retain
     their compiler controls. Requests for unavailable points are recorded with
     a reason. The resulting profile lists only reachable kernels. Supplying a
@@ -93,6 +96,8 @@ def pie_menu(
         raise ValueError("ESP32-P4 needs one or two workers")
     if type(direct_qnn) is not bool or type(packed_controls) is not bool:
         raise ValueError("direct_qnn and packed_controls must be boolean")
+    if type(qacc) is not bool:
+        raise ValueError("qacc must be boolean")
     resources = Resources(
         "crt", workers, scratch_bytes, {"all": (0, 1)} if workers == 2 else {}, workers == 2
     )
@@ -113,6 +118,32 @@ def pie_menu(
             k = g.stride if g.private else g.channels
             kernels = pie.choices(k, hardware_limit=hardware_limit)
             for launch in (0, 1, 2):
+                if qacc:
+                    for lanes in ("channels", "positions"):
+                        geom, issue = qacc_geometry(work, g, method, lanes)
+                        if call.weight is None:
+                            issue = "dynamic"
+                        elif launch > workers:
+                            issue = "capacity"
+                        elif not issue and launch > geom.iterations:
+                            issue = "work"
+                        elif not issue and max(1, launch) * geom.private > scratch_bytes:
+                            issue = "scratch"
+                        entry = pie.qacc(g.reduction, lanes)
+                        if not issue:
+                            entries[entry.id] = entry
+                        points.append(
+                            PIEPoint(
+                                call.id,
+                                method,
+                                launch,
+                                "qacc_" + lanes,
+                                16,
+                                g.reduction,
+                                entry.id,
+                                issue,
+                            )
+                        )
                 reason = None
                 if call.weight is None:
                     reason = "dynamic"
