@@ -267,6 +267,63 @@ def test_signed_convolution(tmp_path, channels, kernel, stride, pad, zero, metho
     compiled(tmp_path, fc.build_crt_candidate(ex, mapping), x, expected, 2)
 
 
+def test_qnn_pie_menu_is_opt_in():
+    from tvm.driver import flex
+
+    mod, _, _ = conv(3, 3, 1, (1, 1, 1, 1), -128)
+    report = flex.describe(flex.Model(mod, {}))
+    assert not fc.pie_menu(report, workers=2, scratch_bytes=2048).per_call
+    menu = fc.pie_menu(report, workers=2, scratch_bytes=2048, direct_qnn=True, packed_controls=True)
+    (key,) = menu.per_call
+    choices = menu.per_call[key]
+    assert len(choices) == 12 and all(i.qnn == "direct" and not i.fuse for i in choices)
+    assert len(menu.points) == 72
+    for point in menu.points:
+        if point.method == "direct" and point.mode != "c":
+            assert point.reason == "channel"
+    assert all(c.crt.pack_weights for c in choices if c.crt.method == "direct")
+    assert all(c.crt.pack_weights is None for c in choices if c.crt.method == "local")
+    with pytest.raises(ValueError):
+        fc.pie_menu(report, direct_qnn="no")
+    with pytest.raises(ValueError):
+        fc.pie_menu(report, packed_controls=1)
+
+
+@pytest.mark.parametrize(
+    "channels,kernel,stride,pad",
+    [(3, 3, 1, (1, 1, 1, 1)), (16, 3, 2, (0, 0, 1, 1)), (16, 1, 2, (0, 0, 0, 0))],
+)
+def test_shared_weight_rows(tmp_path, channels, kernel, stride, pad):
+    from tvm.flex.dispatch import Resources
+
+    mod, x, expected = conv(channels, kernel, stride, pad, -17)
+    scalar = fc.CRTContraction("direct", 2, None, pack_weights=True)
+    assert "pack_weights" not in fc.CRTContraction("direct").to_dict()
+    assert fc.CRTContraction(**scalar.to_dict()) == scalar
+    with pytest.raises(ValueError):
+        fc.CRTContraction("local", 2, None, pack_weights=True)
+    with pytest.raises(ValueError):
+        fc.CRTContraction("direct", 2, K16, pack_weights=True)
+    control = replace(crt(), crt=scalar)
+    packed = []
+    for impl in (control, crt()):
+        ex = extract(
+            tmp_path,
+            mod,
+            {"call0": [impl]},
+            pass_config=DOUBLE,
+            resources=Resources("crt", 2, 2048, {"all": (0, 1)}, True),
+        )
+        task, mapping = choose(ex)
+        key = next((link.variant, "call0") for link in ex.links if link.task == task.id)
+        weights = ex._primitives[key].arguments[1].data.numpy()
+        packed.append(weights)
+        assert not weights[:, channels * kernel ** 2 :].any()
+        assert bool(task.private_bytes) == (impl.crt.method == "local")
+        compiled(tmp_path, fc.build_crt_candidate(ex, mapping), x, expected, 2)
+    np.testing.assert_array_equal(*packed)
+
+
 def test_qnn_selected_replay(tmp_path):
     """Use a synthetic cost solely to exercise measured-plan replay."""
     mod, x, expected = dense_chain()

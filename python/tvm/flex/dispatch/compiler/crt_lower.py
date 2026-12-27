@@ -214,7 +214,9 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None):
                         "I": out % g.depthwise if split else ch,
                     }
                     right_value = (
-                        weights[out, base + ch] if dot else weights[tuple(axes[d] for d in layout)]
+                        weights[out, base + ch]
+                        if g.packing
+                        else weights[tuple(axes[d] for d in layout)]
                     )
                 accumulator[index] = accumulator[index] + left_value.astype(
                     "int32"

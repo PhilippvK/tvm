@@ -17,7 +17,7 @@
 
 """Static CRT contractions, fixed worker contracts and offline constant layout."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 from typing import Optional
 
@@ -33,17 +33,24 @@ class CRTContraction(_Node):
     Direct dots traverse contiguous input channels without copying the input.
     Local dots gather one row (one channel of taps for depthwise) per worker.
     An omitted kernel selects scalar C with the same access pattern.
+    For a matched direct scalar control, pack_weights=True requests the
+    same padded output-major rows as local and PIE kernels, without a patch.
     """
 
     method: str
     launch: int = 0
     kernel: Optional[str] = None
+    pack_weights: Optional[bool] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.method not in ("direct", "local") or self.launch not in (0, 1, 2):
             raise ValueError("use direct or local and caller (0), one or two tasks")
         if self.kernel is not None and not self.kernel.strip():
             raise ValueError("expected a kernel name")
+        if self.pack_weights is not None and (
+            self.pack_weights is not True or self.method != "direct" or self.kernel
+        ):
+            raise ValueError("pack_weights=True is only for direct scalar CRT controls")
 
 
 @dataclass(frozen=True)
@@ -107,12 +114,12 @@ def _geometry(work, spec, *, direct=False):
     # No signed C accumulation may overflow even on arbitrary int8 operands.
     if k * 128 * 128 > 2 ** 31 - 1:
         raise ValueError("CRT contraction may overflow int32")
-    stride = (k + 15) // 16 * 16 if spec.method == "local" else k
+    stride = (k + 15) // 16 * 16 if spec.method == "local" or spec.pack_weights else k
     if stride * y[-1] >= 2 ** 31:
         raise ValueError("packed weights exceed int32 addressing")
     # Local buffers reserve the alignment prefix in the actual TIR allocation.
     scratch = stride + 15 if spec.method == "local" else 0
-    packing = "CRT-OK" if scratch or spec.kernel else None
+    packing = "CRT-OK" if scratch or spec.kernel or spec.pack_weights else None
     return Geometry(rows, y[-1], x[-1], kh, kw, dw, dense, k, stride, scratch, packing)
 
 

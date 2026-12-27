@@ -48,40 +48,65 @@ class PIEMenu:
     profile: CatalogProfile
     resources: Resources
     points: Tuple[PIEPoint, ...]
+    qnn_calls: Tuple[str, ...] = ()
+    packed_controls: bool = False
 
     @property
     def per_call(self):
         result = {}
         for p in self.points:
             if p.reason is None:
-                impl = Implementation(crt=CRTContraction(p.method, p.launch, p.kernel))
+                pack = (
+                    True if self.packed_controls and p.method == "direct" and not p.kernel else None
+                )
+                impl = Implementation(
+                    crt=CRTContraction(p.method, p.launch, p.kernel, pack_weights=pack),
+                    qnn="direct" if p.call in self.qnn_calls else None,
+                )
                 result.setdefault(p.call, []).append(impl)
         return {key: tuple(values) for key, values in result.items()}
 
 
-def pie_menu(report, *, workers=1, scratch_bytes=0, hardware_limit=None):
+def pie_menu(
+    report,
+    *,
+    workers=1,
+    scratch_bytes=0,
+    hardware_limit=None,
+    direct_qnn=False,
+    packed_controls=False,
+):
     """Enumerate both memory paths, scalar and PIE bodies, and all launch modes.
 
     Pass a report for the source graph. Ordinary non-contraction calls retain
     their compiler controls. Requests for unavailable points are recorded with
     a reason. The resulting profile lists only reachable kernels. Supplying a
     HW limit does not install a runtime state-saving policy.
+
+    direct_qnn enables signed reductions with symmetric weights. Fusion is
+    still an explicit per-call choice. packed_controls makes even direct
+    scalar controls traverse the same offline weight rows as PIE.
     """
     from ...intrin import pie
 
     if type(workers) is not int or workers not in (1, 2):
         raise ValueError("ESP32-P4 needs one or two workers")
+    if type(direct_qnn) is not bool or type(packed_controls) is not bool:
+        raise ValueError("direct_qnn and packed_controls must be boolean")
     resources = Resources(
         "crt", workers, scratch_bytes, {"all": (0, 1)} if workers == 2 else {}, workers == 2
     )
-    entries, points = {}, []
+    entries, points, qnn_calls = {}, [], []
     for call in report.occurrences:
         work = report.workloads[call.workload_id]
         if work.op not in ("conv2d", "depthwise_conv2d", "dense"):
             continue
+        direct = direct_qnn and bool(work.quantization)
+        if direct:
+            qnn_calls.append(call.id)
         for method in ("direct", "local"):
             try:
-                g = _geometry(work, CRTContraction(method))
+                g = _geometry(work, CRTContraction(method), direct=direct)
             except ValueError as err:
                 points.append(PIEPoint(call.id, method, 0, "c", 0, 0, None, str(err)))
                 continue
@@ -110,4 +135,10 @@ def pie_menu(report, *, workers=1, scratch_bytes=0, hardware_limit=None):
                     points.append(
                         PIEPoint(call.id, method, launch, variant.mode, variant.body, k, key, issue)
                     )
-    return PIEMenu(pie.profile(entries.values(), workers=workers), resources, tuple(points))
+    return PIEMenu(
+        pie.profile(entries.values(), workers=workers),
+        resources,
+        tuple(points),
+        tuple(qnn_calls),
+        packed_controls,
+    )
