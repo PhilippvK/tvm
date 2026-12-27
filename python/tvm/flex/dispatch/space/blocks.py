@@ -59,11 +59,19 @@ def check_kernel(block, kernel, state):
         raise ValueError(f"{block.name_hint} metadata disagrees with the frozen kernel")
     op = kernel.instruction.op
     extents = tuple(int(iv.dom.extent) for iv in block.iter_vars)
-    if len(extents) != 3 or extents[1] % op.n or extents[2] % op.k:
-        raise ValueError(f"{kernel.id} requires complete reduction and column tiles")
-    m, n, k = extents
+    layout = kernel.instruction.layout
+    if layout.lhs_order == "km":
+        if len(extents) != 4 or extents[2] != op.m or extents[3] % op.k:
+            raise ValueError(f"{kernel.id} requires complete position tiles")
+        groups, n, lanes, k = extents
+        shapes = [(groups, k, lanes), (n, k // op.k, 1, op.k), (groups, n, lanes)]
+    else:
+        if len(extents) != 3 or extents[1] % op.n or extents[2] % op.k:
+            raise ValueError(f"{kernel.id} requires complete reduction and column tiles")
+        m, n, k = extents
+        width = 1 if layout.rhs_order == "kn" else op.k
+        shapes = [(m, k), (n // op.n, k // width, op.n, width), (m, n)]
     buffers = [r.buffer for r in (*block.reads, *block.writes)]
-    shapes = [(m, k), (n // op.n, k // op.k, op.n, op.k), (m, n)]
     if [tuple(map(int, b.shape)) for b in buffers] != shapes or [b.dtype for b in buffers] != [
         op.lhs,
         op.rhs,

@@ -217,7 +217,7 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
         else:
             args = (0, packed)
             weight = view = _parameter(1, packed)
-            packing = "NK-nk"
+            packing = "NK-" + kernel.instruction.layout.rhs_order
         params = [data, weight]
         body = packed_call(data, view, state, candidate, kernel, work, call.span)
     fn = relay.Function(params, body)

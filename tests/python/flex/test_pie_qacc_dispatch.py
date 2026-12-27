@@ -1,0 +1,117 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Automatic Relay, TOPI and MetaSchedule paths for the two QACC orientations."""
+
+import numpy as np
+import pytest
+import tvm
+from tvm import relay, tir
+from tvm.driver import flex
+from tvm.flex.intrin import pie
+
+from crt_fixtures import code, compiled
+from test_intrin_pie_loops import target
+
+AXES = ("channels", "positions")
+
+
+@pytest.mark.parametrize("axis", AXES)
+@pytest.mark.parametrize("pointwise", [False, True])
+def test_auto_aot_qacc(tmp_path, axis, pointwise):
+    """Regular Relay lowering should select, pack and execute both tile orientations."""
+    m, n, k = 32, 32, 54 if pointwise else 27
+    entry = pie.qacc(27, axis)
+    spec = target(tmp_path, [entry])
+    rng = np.random.default_rng(411)
+    values = rng.integers(-128, 128, (m, k), dtype="int8")
+    w = rng.integers(-128, 128, (n, k), dtype="int8")
+    expected = values.astype("int32") @ w.astype("int32").T
+    if pointwise:
+        values = values.reshape(1, 4, 8, k)
+        expected = expected.reshape(1, 4, 8, n)
+    x = relay.var("x", shape=values.shape, dtype="int8")
+    if pointwise:
+        y = relay.nn.conv2d(
+            x,
+            relay.const(w.T.reshape(1, 1, k, n)),
+            data_layout="NHWC",
+            kernel_layout="HWIO",
+            out_dtype="int32",
+        )
+    else:
+        y = relay.nn.dense(x, relay.const(w), out_dtype="int32")
+    mod = tvm.IRModule.from_expr(y)
+    assert flex.assess(flex.Model(mod, {}), target=spec).layers[0].selected == entry.id
+    factory = relay.build(
+        mod,
+        target=spec,
+        runtime=relay.backend.Runtime("crt", {"system-lib": True}),
+        executor=relay.backend.Executor("aot"),
+    )
+    assert "esp.vmulas.s8.qacc" in code(tmp_path, factory)
+    compiled(tmp_path, factory, values, expected, 0)
+
+
+@pytest.mark.parametrize("axis", AXES)
+def test_qacc_trace_and_ms_space(tmp_path, axis):
+    from tvm.flex.dispatch import compiler as fc, space
+    from compiler_fixtures import native, one_dense
+
+    entry = pie.qacc(27, axis)
+    spec = target(tmp_path, [entry])
+    ex = fc.extract(
+        one_dense(m=64, n=32, k=27),
+        spec,
+        numerical="signed-int8-acc32",
+        toolchain="esp-gcc",
+        protocol="p4-test",
+        runtime=relay.backend.Runtime("crt", {"system-lib": True}),
+        executor=relay.backend.Executor("aot"),
+    )
+    task = next(t for t in ex.study.tasks if t.schedule == "tensorize")
+    assert task.packing == ("NK-kn" if axis == "channels" else "NK-nk")
+    mod = ex.tasks[task.id].dispatched[0]
+    kernel = fc.kernel_trace(ex, task.id)
+    sch = tir.Schedule(mod)
+    kernel.apply_to_schedule(sch, remove_postproc=False)
+    assert "esp.vmulas.s8.qacc" in tvm.build(sch.mod, target="c").get_source()
+    # A synthetic price exercises native database serialization, checked
+    # selection and a full host run. It is not a hardware observation.
+    db = tvm.meta_schedule.database.MemoryDatabase()
+    observation = native(db, ex, task, 1, trace=kernel)
+    chosen = fc.build(ex, fc.select(ex, [observation], database=db), database=db)
+    x = (np.arange(64 * 27, dtype="int8") - 3).reshape((64, 27))
+    expected = (
+        x.astype("int32") @ np.arange(32 * 27, dtype="int8").reshape(32, 27).astype("int32").T
+    )
+    compiled(tmp_path, chosen, x, expected, 0)
+    generated = []
+    for ctx in space.create(ex, space.Config(max_schedules=8), seed=22).contexts:
+        report = ctx.generate()
+        assert not report.rejected
+        for item in report.candidates:
+            if not item.task.startswith(entry.id + ".search."):
+                continue
+            replay = tir.Schedule(mod)
+            item.trace.apply_to_schedule(replay, remove_postproc=False)
+            tvm.ir.assert_structural_equal(replay.mod, item.mod)
+            assert "esp.vmulas.s8.qacc" in tvm.build(replay.mod, target="c").get_source()
+            generated.append(
+                next(o.order for o in report.summary.outcomes if o.digest == item.digest)
+            )
+    assert set(generated) == {"mn", "nm"}

@@ -21,6 +21,32 @@ from tvm import te, tir
 from tvm.flex.intrin.match import target_checks
 
 _TAG = "flex_cpu.packed_dense"
+_POSITION_TAG = "flex_cpu.packed_positions"
+
+
+def _positions(data, weight, m, n, k, reduction, attrs):
+    """Expose the transposed activation panel and a contiguous 16-position result."""
+    panel = te.compute(
+        (m // 16, reduction, 16),
+        lambda g, r, p: data[16 * g + p, r],
+        name="flex_positions",
+    )
+    r = te.reduce_axis((0, reduction), "r")
+    values = te.compute(
+        (m // 16, n, 16),
+        lambda g, j, p: te.sum(
+            panel[g, r, p].astype("int32") * weight[j, r // k, 0, r % k].astype("int32"), axis=r
+        ),
+        name="flex_packed_dense",
+        attrs=attrs,
+    )
+    return te.compute(
+        (m, n),
+        lambda i, j: values[i // 16, j, i % 16],
+        name="flex_scatter_positions",
+        tag=_POSITION_TAG,
+        attrs=attrs,
+    )
 
 
 def packed_dense(data, weight, state, entry_id):
@@ -34,14 +60,30 @@ def packed_dense(data, weight, state, entry_id):
         raise ValueError("packed dense requires a matrix and a rank-four packed weight")
     m, reduction = map(int, data.shape)
     blocks, tiles, n, k = map(int, weight.shape)
-    if m % op.m or (data.dtype, weight.dtype, n, k, reduction) != (
-        op.lhs,
-        op.rhs,
-        op.n,
-        op.k,
-        tiles * k,
+    channels = kernel.instruction.layout.rhs_order == "kn"
+    if (
+        m % op.m
+        or reduction % op.k
+        or (data.dtype, weight.dtype, n, k, reduction)
+        != (
+            op.lhs,
+            op.rhs,
+            op.n,
+            1 if channels else op.k,
+            tiles * k,
+        )
     ):
         raise ValueError("packed dense shape or dtype disagrees with intrinsic")
+    attrs = {
+        "flex.kernel_id": kernel.id,
+        "flex.kernel_digest": kernel.digest,
+        "flex.instruction": kernel.instruction.digest,
+        "flex.family": kernel.family,
+        "flex.options": kernel.options.to_json(),
+        "flex.runtime": state.runtime.mode,
+    }
+    if kernel.instruction.layout.lhs_order == "km":
+        return _positions(data, weight, m, blocks, k, reduction, attrs)
     r = te.reduce_axis((0, reduction), "r")
 
     def compute(i, j):
@@ -54,14 +96,7 @@ def packed_dense(data, weight, state, entry_id):
         compute,
         name="flex_packed_dense",
         tag=_TAG,
-        attrs={
-            "flex.kernel_id": kernel.id,
-            "flex.kernel_digest": kernel.digest,
-            "flex.instruction": kernel.instruction.digest,
-            "flex.family": kernel.family,
-            "flex.options": kernel.options.to_json(),
-            "flex.runtime": state.runtime.mode,
-        },
+        attrs=attrs,
     )
 
 
@@ -69,19 +104,25 @@ def _te_intrinsic(binding):
     from tvm.flex.intrin.tensorize import update
 
     op = binding.kernel.instruction.op
-    a = te.placeholder((op.k,), op.lhs, "tile_a")
-    b = te.placeholder((op.n, op.k), op.rhs, "tile_b")
+    layout = binding.kernel.instruction.layout
+    columns = layout.rhs_order == "kn"
+    positions = layout.lhs_order == "km"
+    lanes = op.m if positions else op.n
+    a = te.placeholder((op.k, lanes) if positions else (op.k,), op.lhs, "tile_a")
+    b = te.placeholder((op.k, lanes, 1) if columns else (op.n, op.k), op.rhs, "tile_b")
     r = te.reduce_axis((0, op.k), "k")
-    c = te.compute(
-        (op.n,),
-        lambda j: te.sum(a[r].astype(op.accumulator) * b[j, r].astype(op.accumulator), axis=r),
-        name="tile_acc",
-    )
+
+    def product(j):
+        x = a[r, j] if positions else a[r]
+        w = b[r, j, 0] if columns else b[0 if positions else j, r]
+        return te.sum(x.astype(op.accumulator) * w.astype(op.accumulator), axis=r)
+
+    c = te.compute((lanes,), product, name="tile_acc")
 
     def emit(ins, outs):
         acc = outs[0]
-        zeros = [acc.vstore([j], tir.const(0, op.accumulator)) for j in range(op.n)]
-        reset = tir.SeqStmt(zeros) if op.n > 1 else zeros[0]
+        zeros = [acc.vstore([j], tir.const(0, op.accumulator)) for j in range(lanes)]
+        reset = tir.SeqStmt(zeros) if lanes > 1 else zeros[0]
         step = update(binding, ins[0], ins[1], acc)
         return tir.SeqStmt([reset, step]), reset, step
 
@@ -98,7 +139,7 @@ def schedule_packed_dense(outs, state):
     schedule = te.create_schedule([out.op for out in outs])
     for stage in schedule.stages:
         op = stage.op
-        if op.tag != _TAG:
+        if op.tag not in (_TAG, _POSITION_TAG):
             continue
         try:
             binding = register(state, str(op.attrs["flex.kernel_id"]))
@@ -108,6 +149,20 @@ def schedule_packed_dense(outs, state):
             raise ValueError("kernel definition changed after compute construction")
         tile = binding.kernel.instruction.op
         i, j = op.axis
+        if op.tag == _POSITION_TAG:
+            values = op.input_tensors[0]
+            panel = values.op.input_tensors[0]
+            group, slot = stage.split(i, factor=tile.m)
+            stage.reorder(group, j, slot)
+            schedule[panel].compute_at(stage, group)
+            inner = schedule[values]
+            inner.compute_at(stage, j)
+            batch, channel, lane = values.op.axis
+            ro, ri = inner.split(values.op.reduce_axis[0], factor=tile.k)
+            inner.reorder(batch, channel, ro, lane, ri)
+            inner.tensorize(lane, _te_intrinsic(binding))
+            stage.pragma(group, binding.artifact.pragma, binding.artifact.payload)
+            continue
         jo, ji = stage.split(j, factor=tile.n)
         ro, ri = stage.split(op.reduce_axis[0], factor=tile.k)
         stage.reorder(i, jo, ro, ji, ri)
