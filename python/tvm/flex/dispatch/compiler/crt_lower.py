@@ -34,19 +34,73 @@ static inline int32_t flex_crt_prefix16(int8_t* p) {
 """
 
 
-def check_operands(ex, task, call, arrays, args):
+def check_operands(ex, task, call, graph, args):
     """Regenerate the packed constant when installing the chosen implementation."""
     work = ex.assessment.report.workloads[call.workload_id]
-    _, g, _ = validate(ex.assessment.resolution, ex.study.snapshot.resources, task, work)
+    spec, g, _ = validate(ex.assessment.resolution, ex.study.snapshot.resources, task, work)
+    if work.quantization:
+        _check_qnn(ex, task, call, graph, args, spec)
+        return
     if len(args) != 2 or type(args[0]) is not int or args[0] != 0:
         raise ValueError("unexpected CRT data binding")
     if not g.packing:
         valid = type(args[1]) is int and args[1] == 1
     else:
-        expected = packed(work, g, arrays[call.arguments[1].source])
+        expected = packed(work, g, graph.arrays[call.arguments[1].source])
         valid = isinstance(args[1], relay.Constant) and tvm.ir.structural_equal(args[1], expected)
     if not valid:
         raise ValueError("stale CRT weight bytes")
+
+
+def _check_qnn(ex, task, call, graph, args, spec):
+    """Regenerate the packed row, compensation, bias and all fixed-point operands at replay."""
+    from .choices import Implementation
+    from .extraction import _infer_one
+    from .fusion import compose
+    from .materialize import primitive
+
+    nodes = {
+        edge.source: node
+        for node, edge in graph.refs.items()
+        if isinstance(node, relay.Call) and hasattr(edge, "source")
+    }
+    occurrences = ex.assessment.report.occurrences
+    fused = task.options.get("fusion")
+    start = next(i for i, v in enumerate(occurrences) if v.id == call.id)
+    members = occurrences[start : start + (3 if fused else 1)]
+    calls = [nodes[v.id] for v in members]
+    parts = []
+    with ex.target, tvm.transform.PassContext(opt_level=0, config=dict(ex.config)):
+        for i, (v, node) in enumerate(zip(members, calls)):
+            impl = Implementation(crt=spec, qnn="direct") if i == 0 else Implementation()
+            part = primitive(
+                node, v, ex.assessment, graph, {}, impl, ex.target, ex.runtime, ex.config
+            )
+            parts.append(_infer_one(part))
+        expected = (compose(parts, calls, fused) if fused else parts[0]).arguments
+    if len(args) != len(expected) or any(
+        (type(a) is not int or a != b)
+        if isinstance(b, int)
+        else (not isinstance(a, relay.Constant) or not tvm.ir.structural_equal(a, b))
+        for a, b in zip(args, expected)
+    ):
+        raise ValueError("stale CRT QNN operands")
+
+
+def _finish(original, work, fused):
+    from .epilogue import pointwise_store
+
+    sch = tir.Schedule(original)
+    blocks = list(sch.get_child_blocks(sch.get_block("root")))
+    matches = [
+        i for i, block in enumerate(blocks) if sch.get(block).name_hint.startswith("flex_qnn_")
+    ]
+    if len(matches) != 1:
+        raise ValueError("expected one direct QNN reduction")
+    tail = blocks[matches[0] :]
+    if not fused and len(tail) == 1:
+        return None
+    return pointwise_store(sch, tail, len(work.outputs[0].shape), "int8" if fused else "int32")
 
 
 def lower(ex, task, original):
@@ -67,22 +121,26 @@ def lower(ex, task, original):
     spec, g, entry = validate(state, ex.study.snapshot.resources, task, work)
     dot = artifact(state, entry.id) if entry else None
     tile = entry.instruction.op.k if entry else None
-    fn = _program(original["main"], work, spec, g, dot, tile)
+    finish = _finish(original, work, "fusion" in task.options) if work.quantization else None
+    fn = _program(original["main"], work, spec, g, dot, tile, finish=finish)
     return tvm.IRModule({"main": fn})
 
 
-def _program(fn, work, spec, g, dot, tile):
+def _program(fn, work, spec, g, dot, tile, *, finish=None):
     buffers = [fn.buffer_map[v] for v in fn.params]
     w_shape = (g.outputs, g.stride) if g.packing else work.inputs[1].shape
     shapes = (work.inputs[0].shape, w_shape, work.outputs[0].shape)
-    if len(buffers) != 3 or any(
+    output = buffers[-1].dtype if finish else "int32"
+    data = buffers[:2] + buffers[-1:]
+    if (not work.quantization and len(buffers) != 3) or any(
         b.strides or tuple(map(int, b.shape)) != shape or b.dtype != dtype
-        for b, shape, dtype in zip(buffers, shapes, ("int8", "int8", "int32"))
+        for b, shape, dtype in zip(data, shapes, ("int8", "int8", output))
     ):
         raise ValueError("unexpected CRT buffer ABI")
-    x, b, y = buffers
+    x, b, _ = data
     ib = tir.ir_builder.create()
-    image, weights, result = map(ib.buffer_ptr, buffers)
+    image, weights, result = map(ib.buffer_ptr, data)
+    pad = work.quantization[0].zero_point[0] if work.quantization else 0
     a = work.attributes
     if not g.dense:
         _, ih, iw, c = shapes[0]
@@ -109,12 +167,12 @@ def _program(fn, work, spec, g, dot, tile):
     def products(index, ptr, start, out, weight_offset, span):
         with ib.for_range(0, span // tile, name="block") as block:
             base = block * tile
-            result[index] = tir.call_extern(
+            accumulator[index] = tir.call_extern(
                 "int32",
                 dot.symbol,
                 ptr.access_ptr("r", offset=start + base),
                 b.access_ptr("r", offset=out * g.stride + weight_offset + base),
-                result[index],
+                accumulator[index],
             )
 
     def gather(row, out, patch, prefix):
@@ -125,7 +183,9 @@ def _program(fn, work, spec, g, dot, tile):
                 else:
                     ic = out // g.depthwise if g.depthwise else ch
                     # if_then_else is lazy even for asymmetric border padding.
-                    value = tir.if_then_else(valid, image[batch, iy, ix, ic], tir.const(0, "int8"))
+                    value = tir.if_then_else(
+                        valid, image[batch, iy, ix, ic], tir.const(pad, "int8")
+                    )
                 patch[prefix + base + ch] = value
 
         taps(row, out, write)
@@ -134,8 +194,8 @@ def _program(fn, work, spec, g, dot, tile):
                 patch[prefix + g.reduction + pos] = tir.const(0, "int8")
 
     def direct(row, out, index):
-        def update(ry, rx, batch, iy, ix, base, valid):
-            if dot:
+        def update(ry, rx, batch, iy, ix, base, valid, border=False):
+            if dot and not border:
                 pos = row * g.channels if g.dense else ((batch * ih + iy) * iw + ix) * c
                 products(index, x, pos, out, base, g.channels)
                 return
@@ -145,7 +205,7 @@ def _program(fn, work, spec, g, dot, tile):
                     right_value = weights[out, ch]
                 else:
                     ic = out // g.depthwise if g.depthwise else ch
-                    left_value = image[batch, iy, ix, ic]
+                    left_value = tir.const(pad, "int8") if border else image[batch, iy, ix, ic]
                     split = g.depthwise and work.inputs[1].shape[layout.index("I")] != 1
                     axes = {
                         "H": ry,
@@ -153,14 +213,19 @@ def _program(fn, work, spec, g, dot, tile):
                         "O": ic if split else out,
                         "I": out % g.depthwise if split else ch,
                     }
-                    right_value = weights[tuple(axes[d] for d in layout)]
-                result[index] = result[index] + left_value.astype("int32") * right_value.astype(
+                    right_value = (
+                        weights[out, base + ch] if dot else weights[tuple(axes[d] for d in layout)]
+                    )
+                accumulator[index] = accumulator[index] + left_value.astype(
                     "int32"
-                )
+                ) * right_value.astype("int32")
 
         def guarded(ry, rx, batch, iy, ix, base, valid):
             with ib.if_scope(valid):
                 update(ry, rx, batch, iy, ix, base, valid)
+            if pad and any(a["padding"]):
+                with ib.else_scope():
+                    update(ry, rx, batch, iy, ix, base, valid, border=True)
 
         taps(row, out, update if g.dense else guarded)
 
@@ -180,7 +245,12 @@ def _program(fn, work, spec, g, dot, tile):
                 gather(row, None, patch, prefix)
         with ib.for_range(0, g.outputs, name="oc") as out:
             index = (row, out) if g.dense else (row // (oh * ow), row // ow % oh, row % ow, out)
-            result[index] = tir.const(0, "int32")
+            dest = index
+            accumulator = result
+            if finish:
+                accumulator = ib.allocate("int32", 1, name="acc", scope="global")
+                index = 0
+            accumulator[index] = tir.const(0, "int32")
             if g.private:
                 if g.depthwise:
                     gather(row, out, patch, prefix)
@@ -188,11 +258,13 @@ def _program(fn, work, spec, g, dot, tile):
                     products(index, patch.asobject(), prefix, out, 0, g.stride)
                 else:
                     with ib.for_range(0, g.stride, name="k") as k:
-                        result[index] = result[index] + patch[prefix + k].astype("int32") * weights[
-                            out, k
-                        ].astype("int32")
+                        accumulator[index] = accumulator[index] + patch[prefix + k].astype(
+                            "int32"
+                        ) * weights[out, k].astype("int32")
             else:
                 direct(row, out, index)
+            if finish:
+                result[dest] = finish(accumulator[index], dest)
     body = ib.get()
     if spec.launch:
         if not isinstance(body, tir.For) or body.kind != tir.ForKind.PARALLEL:

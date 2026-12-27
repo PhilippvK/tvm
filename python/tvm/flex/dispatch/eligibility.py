@@ -92,7 +92,7 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 expected = contract(view, anchor.weight is not None)
                 if (
                     task.canonicalize
-                    or task.kernel
+                    or (task.kernel and "crt" not in task.options)
                     or task.activation
                     or task.options.get("direct_qnn") != expected
                 ):
@@ -106,7 +106,7 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 expected = policy(assessment.report, [calls[n] for n in step.calls], task.layout)
                 if (
                     task.options["fusion"] != expected
-                    or task.kernel
+                    or (task.kernel and "crt" not in task.options)
                     or task.activation
                     or step.count != 1
                     or bool(task.options.get("tir.tflite_double_rounding"))
@@ -125,6 +125,8 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
             if "crt" in task.options:
                 from .compiler.crt import validate
 
+                if not anchor:
+                    continue
                 try:
                     work = assessment.report.workloads[calls[name].workload_id]
                     validate(assessment.resolution, available, task, work)

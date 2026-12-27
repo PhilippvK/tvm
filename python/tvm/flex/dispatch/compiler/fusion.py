@@ -150,7 +150,7 @@ def segments(report, region, option, occurrences, calls):
                 raise ValueError("fusion requires a constant bias")
             _check_bound(report, seq, bias.data.numpy())
             for part in option.implementations[i + 1 : i + n]:
-                if part.kernel or part.layout or part.im2col or part.qnn or part.fuse:
+                if part.kernel or part.layout or part.im2col or part.qnn or part.fuse or part.crt:
                     raise ValueError("conflicting implementation inside fused epilogue")
                 original = report.workloads[seq[0].workload_id].attributes.get("out_layout")
                 wanted = impl.layout.output if impl.layout else original
@@ -170,7 +170,16 @@ def compose(pieces, calls, info):
     params = list(base.function.params)
     args = list(base.arguments)
     body = base.function.body
-    for part, call, index in zip(pieces[1:], calls[1:], (info["bias_data"], 0)):
+    for pos, (part, call, index) in enumerate(zip(pieces[1:], calls[1:], (info["bias_data"], 0))):
+        if pos == 0 and base.compensation is not None:
+            from .qnn import checked_bias
+
+            # The raw dot already has a per-output add. Pass b - za*sum(w)
+            # as its only bias, keeping the checked requantize unchanged.
+            i = base.compensation
+            bias = call.args[1 - index].data.numpy().reshape(-1)
+            args[i] = relay.const(checked_bias(args[i].data.numpy(), bias))
+            continue
         fn = part.function
         body = relay.bind(fn.body, {fn.params[index]: body})
         for i, (param, arg) in enumerate(zip(fn.params, part.arguments)):

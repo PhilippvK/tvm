@@ -79,24 +79,36 @@ def contract(work, constant_weight):
     )
 
 
-def reduction(call, work, params, metadata):
-    """Factor a symmetric weight correction into one offline INT32 vector."""
+def correction(work, weight, channels):
+    """Return the signed dot correction in INT64, before bias composition."""
+    if work.op != "dense":
+        layout = work.attributes["kernel_layout"]
+        # Flatten O,I in that order. In a split depthwise kernel I is
+        # the multiplier, so the resulting rows are still in output order.
+        weight = weight.transpose(tuple(layout.index(c) for c in "OIHW")).reshape(channels, -1)
+    return -work.quantization[0].zero_point[0] * weight.sum(axis=1, dtype="int64")
+
+
+def checked_bias(offset, bias=0):
+    """Narrow only after checking every channel in widened arithmetic."""
+    value = offset.astype("int64") + bias
+    if np.any(value < -(2 ** 31)) or np.any(value > 2 ** 31 - 1):
+        raise ValueError("direct QNN offline correction would overflow")
+    return value.astype("int32")
+
+
+def raw_reduction(call, work, params, metadata):
+    """Expose the signed reduction and its compensation separately for CRT packing."""
     weight = call.args[1]
     policy = contract(work, isinstance(weight, relay.Constant))
     operands = list(params)
     attrs = call.attrs
     points = list(metadata)
-    correction = None
+    offset = None
     if policy["correction"] != "centered":
         points[:2] = [relay.const(0), relay.const(0)]
     if policy["correction"] == "offline":
-        w = weight.data.numpy()
         za = work.quantization[0].zero_point[0]
-        if work.op != "dense":
-            layout = work.attributes["kernel_layout"]
-            # Flatten O,I in that order. In a split depthwise kernel I is
-            # the multiplier, so the resulting rows are still in output order.
-            w = w.transpose(tuple(layout.index(c) for c in "OIHW")).reshape(policy["channels"], -1)
         if policy["padding"] == "prepad":
             # The factored dot uses input zero point 0. Real zero at every
             # excluded sample must still contribute za before compensation.
@@ -107,10 +119,14 @@ def reduction(call, work, params, metadata):
             options = {str(k): attrs[k] for k in attrs.keys()}
             options["padding"] = (0, 0, 0, 0)
             attrs = tvm.ir.make_node(str(attrs.type_key), **options)
-        correction = -za * w.sum(axis=1, dtype="int64")
-        if np.any(correction < -(2 ** 31)) or np.any(correction > 2 ** 31 - 1):
-            raise ValueError("direct QNN offline correction would overflow")
+        offset = correction(work, weight.data.numpy(), policy["channels"])
     body = relay.Call(call.op, operands + points, attrs, call.type_args, call.span)
-    if correction is not None:
-        body = relay.nn.bias_add(body, relay.const(correction.astype("int32")), axis=policy["axis"])
+    return body, policy, offset
+
+
+def reduction(call, work, params, metadata):
+    """Factor a symmetric weight correction into one offline INT32 vector."""
+    body, policy, offset = raw_reduction(call, work, params, metadata)
+    if offset is not None:
+        body = relay.nn.bias_add(body, relay.const(checked_bias(offset)), axis=policy["axis"])
     return body, policy

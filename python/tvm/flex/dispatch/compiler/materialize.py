@@ -39,6 +39,7 @@ class Primitive:
     physical: Optional[str]
     direct: Optional[dict] = None
     fusion: Optional[dict] = None
+    compensation: Optional[int] = None
 
 
 def _parameter(index, expr):
@@ -162,6 +163,8 @@ def primitive(call, occurrence, assessment, graph, constants, impl, target, runt
     if impl.crt is not None:
         from .crt import make
 
+        if bool(work.quantization) != bool(impl.qnn):
+            raise ValueError("CRT requires an explicit direct QNN choice for quantized reductions")
         return make(call, occurrence, work, constants, impl.crt, assessment.resolution)
     if impl.im2col is not None:
         from .im2col import make

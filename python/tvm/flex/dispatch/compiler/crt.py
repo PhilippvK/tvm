@@ -61,11 +61,15 @@ class Geometry:
     packing: Optional[str]
 
 
-def _geometry(work, spec):
+def _geometry(work, spec, *, direct=False):
+    if direct:
+        from .qnn import contract as qnn_contract
+
+        if qnn_contract(work, True)["correction"] == "centered":
+            raise ValueError("CRT direct QNN requires symmetric weights")
     if (
-        len(work.inputs) != 2
+        (not direct and (len(work.inputs) != 2 or work.quantization))
         or work.op not in ("dense", "conv2d", "depthwise_conv2d")
-        or work.quantization
         or (work.inputs[0].dtype, work.inputs[1].dtype, work.outputs[0].dtype)
         != ("int8", "int8", "int32")
     ):
@@ -148,7 +152,11 @@ def stack_threshold(report, specs, resources):
         for alt in alternatives:
             for name, impl in zip(region.calls, alt.implementations):
                 if impl.crt:
-                    g = _geometry(calls[name], impl.crt)
+                    if bool(calls[name].quantization) != bool(impl.qnn):
+                        raise ValueError(
+                            "choose direct QNN explicitly for quantized CRT contractions"
+                        )
+                    g = _geometry(calls[name], impl.crt, direct=bool(impl.qnn))
                     if g.private * max(1, impl.crt.launch) > resources.scratch_bytes:
                         raise ValueError("insufficient CRT scratch for all private rows")
                     threshold = max(threshold, g.private + 1)
@@ -156,7 +164,7 @@ def stack_threshold(report, specs, resources):
 
 
 def contract(state, work, spec):
-    g = _geometry(work, spec)
+    g = _geometry(work, spec, direct=bool(work.quantization))
     if state.runtime.mode != "crt" or state.kind != "c":
         raise ValueError("CRT contraction requires C/CRT")
     if not spec.kernel:
@@ -217,6 +225,8 @@ def validate(state, resources, task, work):
         or task.schedule != "fixed"
         or task.layout
         or task.activation
+        or bool(work.quantization) != ("direct_qnn" in task.options)
+        or task.canonicalize == bool(work.quantization)
         or task.options.get("tir.aot_preserve_parallel_for") is not True
         or task.options.get("tir.aot_require_parallel_num_tasks") is not True
         or task.options.get("tir.max_stack_alloca", 0) <= private
@@ -272,12 +282,34 @@ def make(call, occurrence, work, constants, spec, state):
     else:
         weight = view = _parameter(1, original)
         arg = 1
-    expr = relay.Call(call.op, [x, view], call.attrs, call.type_args, call.span)
-    return Primitive(relay.Function([x, weight], expr), (0, arg), g.packing, work.id)
+    params, args = [x, weight], [0, arg]
+    direct, compensation = None, None
+    if work.quantization:
+        from .qnn import raw_reduction, checked_bias
+
+        metadata = list(call.args)[2:]
+        if not all(isinstance(v, relay.Constant) for v in metadata):
+            raise ValueError("direct QNN requires constant quantization parameters")
+        expr, direct, offset = raw_reduction(call, work, [x, view], metadata)
+        if offset is not None:
+            compensation = len(params)
+            args.append(relay.const(checked_bias(offset)))
+            params.append(_parameter(compensation, args[-1]))
+            expr = relay.nn.bias_add(expr, params[-1], axis=direct["axis"])
+    else:
+        expr = relay.Call(call.op, [x, view], call.attrs, call.type_args, call.span)
+    return Primitive(
+        relay.Function(params, expr),
+        tuple(args),
+        g.packing,
+        work.id,
+        direct,
+        compensation=compensation,
+    )
 
 
 def build_crt_candidate(extraction, tasks, *, mod_name="default"):
-    """Build an unmeasured, complete fixed path using one task per original call."""
+    """Build a fixed path. Repeat a fused task ID for every original call it covers."""
     from .fixed import build_candidate
 
     if (

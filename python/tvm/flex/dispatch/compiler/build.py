@@ -124,7 +124,7 @@ class _Materializer:
                 if len(step.calls) > 1:
                     if (
                         step.calls[0] != name
-                        or not (plan or choice)
+                        or not (plan or choice or "crt" in task.options)
                         or "fusion" not in task.options
                     ):
                         raise ValueError("unsupported composite invocation")
@@ -209,7 +209,7 @@ class _Materializer:
                     assignment.record if assignment else None,
                     code,
                     covered=covered,
-                    candidate=choice.id if choice else None,
+                    candidate=choice.id if choice else (task.id if covered and not plan else None),
                 )
                 # A composite code digest is checked after joining its exclusive source calls.
                 if previous is not None and (
@@ -286,7 +286,7 @@ class _Materializer:
             if "crt" in self.tasks[use.task].options:
                 from .crt_lower import check_operands
 
-                check_operands(ex, self.tasks[use.task], call, graph.arrays, args)
+                check_operands(ex, self.tasks[use.task], call, graph, args)
             activation = isinstance(layout, ActivationLayout)
             data_index = layout.index if activation else 0
             inputs = []

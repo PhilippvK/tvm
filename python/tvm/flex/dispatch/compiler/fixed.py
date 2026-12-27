@@ -37,7 +37,10 @@ def build_candidate(ex, tasks, name, mod_name):
     report = ex.assessment.report
     steps, bodies = [], {}
     source = {v: k for k, v in ex.source.preserved.items()}
+    covered = set()
     for call, _, options in layers(report, ex.study):
+        if call.id in covered:
+            continue
         key = tasks[source[call.id]]
         found = [
             (v, s)
@@ -47,8 +50,11 @@ def build_candidate(ex, tasks, name, mod_name):
         if len(found) != 1:
             raise ValueError(f"unknown fixed task {key} at {source[call.id]}")
         opt, step = found[0]
-        if opt.blocked or step.calls != (call.id,):
+        if opt.blocked or step.calls[0] != call.id:
             raise ValueError(f"ineligible task {key}")
+        if any(tasks[source[member]] != key for member in step.calls[1:]):
+            raise ValueError("inconsistent fixed task for fused calls")
+        covered.update(step.calls)
         steps.append(step)
         bodies[name, call.id] = ex._primitives[opt.id, call.id]
     proposal = Variant(name, region.id, region.interface, steps)

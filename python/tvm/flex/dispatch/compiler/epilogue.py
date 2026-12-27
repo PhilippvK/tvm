@@ -76,33 +76,40 @@ def _scalar(original):
     blocks = list(sch.get_child_blocks(sch.get_block("root")))
     if len(blocks) < 4 or sch.get(blocks[1]).name_hint != "flex_patch_conv":
         raise ValueError("unexpected patch reduction")
-    (region,) = sch.get(blocks[1]).writes
-    for block in blocks[2:-1]:
+    return pointwise_store(sch, blocks[1:], 4, "int8", per_axis=True)
+
+
+def pointwise_store(sch, blocks, rank, dtype, *, per_axis=False):
+    """Splice a scalar dot into the extracted store without reimplementing Q31 arithmetic."""
+    (region,) = sch.get(blocks[0]).writes
+    for block in blocks[1:-1]:
         sch.compute_inline(block)
     store = sch.get(blocks[-1]).body
-    if not isinstance(store, tir.BufferStore) or store.value.dtype != "int8":
-        raise ValueError("expected an INT8 epilogue store")
+    if not isinstance(store, tir.BufferStore) or store.value.dtype != dtype:
+        raise ValueError(f"expected a {dtype} epilogue store")
     axes = store.indices
-    if len(axes) != 4 or any(not isinstance(a, tir.Var) for a in axes):
-        raise ValueError("expected pointwise NHWC output")
+    if len(axes) != rank or any(not isinstance(a, tir.Var) for a in axes):
+        raise ValueError("expected pointwise output")
     acc = tir.Var("accumulator", "int32")
     loads = []
     shifts = []
-    per_axis = ir.Op.get("tir.q_multiply_shift_per_axis")
+    shift_op = ir.Op.get("tir.q_multiply_shift_per_axis")
 
     def replace(node):
         if isinstance(node, tir.BufferLoad) and node.buffer.same_as(region.buffer):
             if not ir.structural_equal(node.indices, axes):
-                raise ValueError("non-pointwise convolution consumer")
+                raise ValueError("non-pointwise reduction consumer")
             loads.append(node)
             return acc
-        if isinstance(node, tir.Call) and node.op.same_as(per_axis):
+        if isinstance(node, tir.Call) and node.op.same_as(shift_op):
             shifts.append(node)
         return None
 
     value = tir.stmt_functor.ir_transform(store, None, replace).value
-    if len(loads) != 1 or len(shifts) != 1:
+    if per_axis and len(shifts) != 1:
         raise ValueError("expected a single per-axis requantization")
+    if len(loads) != 1:
+        raise ValueError("expected a single pointwise reduction consumer")
 
     def finish(tile, index):
         replacements = {a: tir.Cast(a.dtype, i) for a, i in zip(axes, index)}

@@ -55,12 +55,11 @@ class Implementation(_Node):
                 self.im2col,
                 self.cpu_ids,
                 self.activation,
-                self.qnn,
-                self.fuse,
+                self.fuse and self.qnn != "direct",
                 self.patch,
             )
         ):
-            raise ValueError("use the CRT descriptor for the whole implementation")
+            raise ValueError("CRT accepts only its descriptor and an optional direct QNN epilogue")
         if self.patch and any(
             (self.kernel, self.layout, self.im2col, self.activation, self.qnn, self.fuse)
         ):
