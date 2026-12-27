@@ -240,6 +240,8 @@ def _project(ex, route):
 def _resolve_graph(ex, observations, database, prices, baseline):
     if not ex.independent:
         raise ValueError("extract with per_call to request independent graph choices")
+    if any("crt_residual" in task.options for task in ex.study.tasks):
+        raise ValueError("residual DAGs require fixed build_crt_candidate replay")
     if (ex.deployment is not None) != (prices.affinity is not None):
         raise ValueError("stale placement timing contract")
     if prices.affinity:

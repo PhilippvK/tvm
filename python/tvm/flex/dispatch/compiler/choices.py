@@ -23,6 +23,7 @@ from typing import Optional, Tuple
 from ..._schema import _Node
 from .spatial import Im2Col, PatchPanel
 from .crt import CRTContraction
+from .residual import CRTResidual
 from ..model import CONTROLS, ActivationLayout, ConvLayout, Region, _calls, _required, _unique
 
 
@@ -39,15 +40,20 @@ class Implementation(_Node):
     fuse: Optional[str] = field(default=None, metadata={"omit_none": True})
     patch: Optional[PatchPanel] = field(default=None, metadata={"omit_none": True})
     crt: Optional[CRTContraction] = field(default=None, metadata={"omit_none": True})
+    residual: Optional[CRTResidual] = field(default=None, metadata={"omit_none": True})
 
     @property
     def compute_key(self):
         """Two placements may share the same unscheduled input TIR."""
         if self.crt:
             return replace(self, crt=replace(self.crt, launch=0)).to_json()
+        if self.residual:
+            return replace(self, residual=CRTResidual()).to_json()
         return (replace(self, cpu_ids=None) if self.cpu_ids else self).to_json()
 
     def _check(self):
+        if self.residual and replace(self, residual=None) != Implementation():
+            raise ValueError("CRT residual requires an independent descriptor")
         if self.crt and any(
             (
                 self.kernel,
@@ -118,7 +124,7 @@ class Alternative(_Node):
         return self.id if self.id in CONTROLS else None
 
     def mode(self, impl):
-        if impl.crt or self.control == "default":
+        if impl.crt or impl.residual or self.control == "default":
             return "fixed"
         if self.control == "trivial":
             return "identity"

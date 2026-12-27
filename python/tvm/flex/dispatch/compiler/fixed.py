@@ -57,6 +57,10 @@ def build_candidate(ex, tasks, name, mod_name):
         covered.update(step.calls)
         steps.append(step)
         bodies[name, call.id] = ex._primitives[opt.id, call.id]
+    # A closed join may span another independent producer. Schedule by the
+    # position of each step's result, even if its first input was visited earlier.
+    order = {call.id: i for i, call in enumerate(report.occurrences)}
+    steps.sort(key=lambda step: order[step.calls[-1]])
     proposal = Variant(name, region.id, region.interface, steps)
     issues = tuple(
         check_variant(

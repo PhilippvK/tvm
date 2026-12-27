@@ -135,9 +135,35 @@ def _check_bound(report, sequence, bias):
 
 def segments(report, region, option, occurrences, calls):
     """Partition an extraction column. Every source ID is covered exactly once."""
+    residuals = {}
+    absorbed = set()
+    if any(impl.residual for impl in option.implementations):
+        from .choices import Implementation
+        from .residual import regions
+
+        choices = dict(zip(region.calls, option.implementations))
+        available = {ids[0]: (ids, info) for ids, info in regions(report)}
+        for name, impl in choices.items():
+            if not impl.residual:
+                continue
+            if name not in available:
+                raise ValueError("unsupported residual anchor")
+            names, info = available[name]
+            for other in names[1:]:
+                if other not in choices or choices[other] != Implementation():
+                    raise ValueError("conflicting implementation inside residual")
+            residuals[names[-1]] = (names, impl, info)
+            absorbed.update(names[:-1])
     i = 0
     while i < len(region.calls):
         impl = option.implementations[i]
+        if region.calls[i] in absorbed:
+            i += 1
+            continue
+        if region.calls[i] in residuals:
+            yield residuals[region.calls[i]]
+            i += 1
+            continue
         n = 3 if impl.fuse else 1
         names = region.calls[i : i + n]
         info = None
@@ -150,7 +176,15 @@ def segments(report, region, option, occurrences, calls):
                 raise ValueError("fusion requires a constant bias")
             _check_bound(report, seq, bias.data.numpy())
             for part in option.implementations[i + 1 : i + n]:
-                if part.kernel or part.layout or part.im2col or part.qnn or part.fuse or part.crt:
+                if (
+                    part.kernel
+                    or part.layout
+                    or part.im2col
+                    or part.qnn
+                    or part.fuse
+                    or part.crt
+                    or part.residual
+                ):
                     raise ValueError("conflicting implementation inside fused epilogue")
                 original = report.workloads[seq[0].workload_id].attributes.get("out_layout")
                 wanted = impl.layout.output if impl.layout else original

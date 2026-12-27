@@ -322,7 +322,9 @@ def build_crt_candidate(extraction, tasks, *, mod_name="default"):
     if (
         not extraction.independent
         or extraction.deployment is not None
-        or not any("crt" in t.options for t in extraction.study.tasks)
+        or not any(
+            "crt" in t.options or "crt_residual" in t.options for t in extraction.study.tasks
+        )
     ):
-        raise ValueError("expected independent CRT contractions")
+        raise ValueError("expected independent CRT contractions or residuals")
     return build_candidate(extraction, tasks, "graph.crt", mod_name)

@@ -116,6 +116,10 @@ def lower(ex, task, original):
         or ex.target.kind.name != "c"
     ):
         raise ValueError("stale CRT input TIR or parallel codegen policy")
+    if "crt_residual" in task.options:
+        from .residual import lower as lower_residual
+
+        return lower_residual(ex, task, original)
     work = ex.assessment.report.workloads[task.bindings[0].workload]
     state = ex.assessment.resolution
     spec, g, entry = validate(state, ex.study.snapshot.resources, task, work)

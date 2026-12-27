@@ -28,6 +28,7 @@ from ...workload import Edge
 from ...workload.weights import constant_id
 from ..model import VERSION, Snapshot, _Document, _required
 from .source import SourceMap
+from .residual import ResidualReceipt
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class Use(NamedTuple):
     epilogue: Optional[PatchEpilogue] = None
     covered: Optional[Tuple[str, ...]] = None
     candidate: Optional[str] = None
+    residual: Optional[ResidualReceipt] = None
 
     @property
     def output(self):
@@ -77,6 +79,7 @@ class Invocation(_Node):
     epilogue: Optional[PatchEpilogue] = field(default=None, metadata={"omit_none": True})
     covered: Optional[Tuple[str, ...]] = field(default=None, metadata={"omit_none": True})
     candidate: Optional[str] = field(default=None, metadata={"omit_none": True})
+    residual: Optional[ResidualReceipt] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         _required(self, "task", "code", "symbol")
@@ -90,9 +93,12 @@ class Invocation(_Node):
             raise ValueError("incomplete source invocation")
         if self.epilogue and (self.call is None or self.record is not None):
             raise ValueError("an epilogue requires a fixed source invocation")
+        if self.residual and (not self.covered or len(self.inputs) != 2 or not self.candidate):
+            raise ValueError("invalid residual coverage")
+        count = 11 if self.residual else 3
         if self.covered is not None and (
-            len(self.covered) != 3
-            or len(set(self.covered)) != 3
+            len(self.covered) != count
+            or len(set(self.covered)) != count
             or self.call != self.covered[0]
             or self.epilogue
             or (self.record is None and self.candidate is None)

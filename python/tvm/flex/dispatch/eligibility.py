@@ -99,7 +99,14 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                     yield "direct_qnn"
             except ValueError:
                 yield "direct_qnn"
-        if "fusion" in task.options:
+        if "crt_residual" in task.options:
+            from .compiler.residual import validate
+
+            try:
+                validate(assessment, available, step, task)
+            except (TypeError, ValueError, KeyError) as err:
+                yield f"residual: {err}"
+        elif "fusion" in task.options:
             from .compiler.fusion import policy
 
             try:

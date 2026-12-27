@@ -164,6 +164,11 @@ def _bind(
         options["im2col"] = impl.im2col.to_dict()
         scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
     execution = None
+    if impl.residual:
+        from .residual import bind
+
+        execution = bind(assessment.resolution, resources, impl.residual)
+        options["crt_residual"] = impl.residual.to_dict()
     if impl.crt:
         from .crt import bind
 
@@ -256,7 +261,10 @@ def _pool(groups, independent, state, resources, executor, target, config):
         if impl.im2col and impl.im2col.workers > 1
     }
     if any(
-        impl.crt for group in groups for opt in group.alternatives for impl in opt.implementations
+        impl.crt or impl.residual
+        for group in groups
+        for opt in group.alternatives
+        for impl in opt.implementations
     ):
         from .crt import check_pool
 
@@ -364,8 +372,14 @@ def _lower(bodies, target, config, joins=None):
         if joins:
             from .fusion import compose
 
-            for key, (pieces, calls, info) in joins.items():
-                typed[key] = compose([typed[p] for p in pieces], calls, info)
+            for key, (pieces, calls, info, members) in joins.items():
+                parts = [typed[p] for p in pieces]
+                if info["kind"] == "signed_residual":
+                    from .residual import compose as compose_residual
+
+                    typed[key] = compose_residual(parts, calls, info, members)
+                else:
+                    typed[key] = compose(parts, calls, info)
     extracted = _extract_flex_primitives([p.function for p in typed.values()], target, config)
     if len(extracted) != len(typed):
         raise ValueError("incomplete FLEX extraction")
@@ -406,6 +420,9 @@ def extract(
     For parallel local patches use the full unpinned native thread pool.
     For C/AOT and an explicit CRT pool use Implementation(crt=CRTContraction(...))
     with per_call. Launch counts 0, 1 and 2 mean caller, one task and a pinned pair.
+    For fixed C/AOT replay, merge crt_residual_menu(report) into per_call to
+    offer closed signed ADD joins. These steps can span other producers.
+    Use build_crt_candidate with the chosen task repeated across each join.
     Call GraphSelection.check_runtime on the executing thread before launch.
     Conversion prices for fixed groups may be a fixed
     duration in microseconds or a mapping by Conversion.id. Unpriced work
@@ -466,7 +483,7 @@ def extract(
         raise ValueError("spatial patch choices require per_call and a CPU deployment")
     if placed:
         if any(
-            impl.crt
+            impl.crt or impl.residual
             for group in groups
             for opt in group.alternatives
             for impl in opt.implementations
@@ -577,6 +594,8 @@ def extract(
             for opt in options:
                 pieces = {}
                 for name, impl in zip(region.calls, opt.implementations):
+                    if impl.residual:
+                        impl = replace(impl, residual=None)
                     if impl.fuse:
                         impl = replace(impl, fuse=None)
                     key = (name, impl.compute_key)
@@ -602,6 +621,7 @@ def extract(
                             tuple(pieces[n] for n in members),
                             tuple(calls[n] for n in members),
                             info,
+                            tuple(occurrences[n] for n in members),
                         )
         components = _lower(bodies, target, config, joins)
     abi = _abi(target, executor, runtime)

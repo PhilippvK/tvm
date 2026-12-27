@@ -26,7 +26,7 @@ from tvm import relay
 from tvm.flex.dispatch import compiler as fc
 
 from qnn_fixtures import COVER, DOUBLE, FUSE, dense_chain
-from crt_fixtures import K16, code, extract, rows, widths
+from crt_fixtures import K16, code, compiled, extract, rows, widths
 
 
 def crt(method="local", launch=2, kernel=K16, fused=True):
@@ -95,90 +95,6 @@ def test_asymmetric_weights_need_another_contract(tmp_path):
     )
     with pytest.raises(ValueError, match="symmetric"):
         graph(tmp_path, tvm.IRModule.from_expr(y), crt(fused=False))
-
-
-def compiled(tmp_path, factory, x, expected, launch):
-    """Run the actual packed C entry with reversed worker order, two input alignments and guards."""
-    import subprocess
-    import tarfile
-
-    source = code(tmp_path, factory)
-    assert widths(source) == ([launch] if launch else [])
-    files = []
-    with tarfile.open(tmp_path / "model.tar") as model:
-        for member in model:
-            if "codegen/host/src/" in member.name and member.name.endswith(".c"):
-                path = tmp_path / member.name.split("/")[-1]
-                path.write_bytes(model.extractfile(member).read())
-                files.append(path)
-    driver = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <tvm/runtime/c_backend_api.h>
-int tvmgen_default_run(TVMValue*,int*,int,TVMValue*,int*,void*);
-static int launches;
-int TVMBackendParallelLaunch(FTVMParallelLambda f,void* data,int n) {
-  TVMParallelGroupEnv env={.num_task=n};
-  launches += n;
-  for (int id=n-1;id>=0;--id) if (f(id,&env,data)) return -1;
-  return 0;
-}
-int main(void) {
-  _Alignas(16) int8_t src[IN_BYTES+16],dst[OUT_BYTES+32];
-  int64_t in_shape[]={IN_SHAPE}, out_shape[]={OUT_SHAPE};
-  for (int off=0;off<=1;++off) {
-    memset(dst,0x55,sizeof dst);
-    if(fread(src+off,1,IN_BYTES,stdin)!=IN_BYTES) return 1;
-    DLTensor input={src+off,{kDLCPU,0},RANK,{kDLInt,8,1},in_shape,0,0};
-    DLTensor output={dst+16,{kDLCPU,0},RANK,{kDLInt,OUT_BITS,1},out_shape,0,0};
-    TVMValue args[]={{.v_handle=&input},{.v_handle=&output}},out;
-    int types[]={kTVMDLTensorHandle,kTVMDLTensorHandle},type;
-    launches=0;
-    if(tvmgen_default_run(args,types,2,&out,&type,NULL) || launches!=LAUNCH) return 2;
-    for(int i=0;i<16;++i) if(dst[i]!=0x55 || dst[16+OUT_BYTES+i]!=0x55) return 3;
-    if(fwrite(dst+16,1,OUT_BYTES,stdout)!=OUT_BYTES) return 4;
-  }
-  return 0;
-}
-"""
-    binary = tmp_path / "run"
-    subprocess.run(
-        [
-            "cc",
-            "-O2",
-            "-std=c11",
-            "-fno-strict-aliasing",
-            "-fsanitize=undefined",
-            "-fno-sanitize-recover=all",
-            "-Werror=incompatible-pointer-types",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
-            "-DIN_SHAPE=" + ",".join(map(str, x.shape)),
-            "-DOUT_SHAPE=" + ",".join(map(str, expected.shape)),
-            f"-DIN_BYTES={x.nbytes}",
-            f"-DOUT_BYTES={expected.nbytes}",
-            f"-DOUT_BITS={expected.dtype.itemsize*8}",
-            f"-DRANK={x.ndim}",
-            f"-DLAUNCH={launch}",
-            "-I",
-            tvm.micro.get_standalone_crt_dir() + "/include",
-            *files,
-            "-x",
-            "c",
-            "-",
-            "-o",
-            binary,
-        ],
-        input=driver,
-        text=True,
-        check=True,
-    )
-    data = subprocess.run(
-        [binary], input=x.tobytes() * 2, stdout=subprocess.PIPE, check=True
-    ).stdout
-    assert len(data) == expected.nbytes * 2
-    for actual in np.frombuffer(data, dtype=expected.dtype).reshape(2, *expected.shape):
-        np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize(

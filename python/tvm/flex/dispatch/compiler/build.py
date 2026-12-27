@@ -29,6 +29,7 @@ from .history import checked_programs
 from .source import prepare
 from .parallel import CPUDeployment, fixed_program, placements, validate_weights
 from .audit import Manifest, Use, audit, ordered_uses
+from .residual import receipt as residual_receipt
 
 
 class _Materializer:
@@ -115,6 +116,7 @@ class _Materializer:
                     raise ValueError(f"{name} has no selected implementation")
                 step = next(step for step in variants[vid].steps if name in step.calls)
                 task = tasks[step.task]
+                residual = residual_receipt(task)
                 covered = None
                 if choice and (
                     task.id != choice.task
@@ -124,7 +126,7 @@ class _Materializer:
                 if len(step.calls) > 1:
                     if (
                         step.calls[0] != name
-                        or not (plan or choice or "crt" in task.options)
+                        or not (plan or choice or "crt" in task.options or residual)
                         or "fusion" not in task.options
                     ):
                         raise ValueError("unsupported composite invocation")
@@ -166,7 +168,7 @@ class _Materializer:
                     else:
                         program = fixed_program(ex, task, original, ids)
                     scheduled = _tir_digest(program)
-                elif "crt" in task.options:
+                elif "crt" in task.options or residual:
                     from .crt_lower import lower
 
                     program = lower(ex, task, original)
@@ -210,6 +212,7 @@ class _Materializer:
                     code,
                     covered=covered,
                     candidate=choice.id if choice else (task.id if covered and not plan else None),
+                    residual=residual,
                 )
                 # A composite code digest is checked after joining its exclusive source calls.
                 if previous is not None and (
@@ -227,6 +230,13 @@ class _Materializer:
                     self.required.update(
                         edge.id for edge in variants[vid].charges if edge.kind == "conversion"
                     )
+        # A skip may be seen before the producer of the second input. Delay the
+        # invocation until the join's original output becomes available.
+        for head, tail in self.tails.items():
+            if self.bindings[head][-1].residual:
+                self.bindings[tail] = self.bindings.pop(head)
+                self.absorbed.remove(tail)
+                self.absorbed.add(head)
         self.views = {}
 
     def _convert(self, edge, value, before, after):
@@ -283,6 +293,15 @@ class _Materializer:
                 continue
             work = report.workloads[call.workload_id]
             function, args, layout, region, use = self.bindings[call.id]
+            if use.residual:
+                members = {source.preserved[name] for name in use.covered}
+                inputs = tuple(
+                    c.arguments[0]
+                    for c in report.occurrences
+                    if c.id in members and c.operator == "cast"
+                )
+                if args != inputs or any(e in formats for e in inputs):
+                    raise ValueError("stale residual operands or input layouts")
             if "crt" in self.tasks[use.task].options:
                 from .crt_lower import check_operands
 
@@ -291,6 +310,9 @@ class _Materializer:
             data_index = layout.index if activation else 0
             inputs = []
             for index in args:
+                if use.residual:
+                    inputs.append(values[index])
+                    continue
                 if not isinstance(index, int):
                     inputs.append(index)
                     continue
