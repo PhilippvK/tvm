@@ -29,7 +29,9 @@ from tvm.flex.dispatch import compiler as fc
 from crt_fixtures import code, compiled, extract, widths
 
 
-def model(*, fanout=False, broadcast=False, gap=False, rounding=True, shift=20, dynamic=False):
+def model(
+    *, fanout=False, broadcast=False, gap=False, rounding=True, shift=20, dynamic=False, swap=False
+):
     a = relay.var("a", shape=(1, 3, 5), dtype="int8")
     b = relay.var("b", shape=(1, 3, 1 if broadcast else 5), dtype="int8")
 
@@ -50,6 +52,8 @@ def model(*, fanout=False, broadcast=False, gap=False, rounding=True, shift=20, 
     z = relay.var("z", shape=(), dtype="int32") if dynamic else relay.const(-5)
     lhs = branch(a, z, 0.25)
     rhs = branch(relay.negative(b) if gap else b, relay.const(4), 0.125)
+    if swap:
+        lhs, rhs = rhs, lhs
     y = scale(relay.add(lhs, rhs), 0.5 / (1 << shift), 0.25, -8, "int8")
     result = relay.clip(y, -104, 100)
     if fanout:
@@ -156,7 +160,8 @@ def test_stale_operands_and_pool(tmp_path):
 
 
 @pytest.mark.parametrize("launch", [0, 2])
-def test_odd_tail_negative_ties_clips(tmp_path, launch):
+@pytest.mark.parametrize("swap", [False, True])
+def test_odd_tail_negative_ties_clips(tmp_path, launch, swap):
     a = np.array(
         [-128, -111, -3, -5, -4, -5, -3, -5, -6, -6, -6, 50, 80, 110, 127], "int8"
     ).reshape(1, 3, 5)
@@ -165,9 +170,13 @@ def test_odd_tail_negative_ties_clips(tmp_path, launch):
     # steps away from zero before applying the output zero point and clip.
     twice = 2 * (a.astype("int32") + 5) + b.astype("int32") - 4
     expected = (np.sign(twice) * ((np.abs(twice) + 1) // 2) - 8).clip(-104, 100).astype("int8")
-    mod = model()
+    mod = model(swap=swap)
     ex = extract(tmp_path, mod, offers(mod))
     factory = fc.build_crt_candidate(ex, mapping(ex, launch))
-    compiled(tmp_path, factory, (a, b), expected, launch)
+    # IRModule.from_expr orders its free inputs by first visit.
+    inputs = (b, a) if swap else (a, b)
+    (inv,) = factory.flex_manifest.invocations
+    assert inv.residual.zero_points == ((4, -5, -8) if swap else (-5, 4, -8))
+    compiled(tmp_path, factory, inputs, expected, launch)
     with pytest.raises(ValueError, match="fixed build_crt_candidate"):
         fc.select_graph(ex, [])
