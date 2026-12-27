@@ -24,7 +24,7 @@ from tvm import relay, tir
 from tvm.driver import flex
 from tvm.flex.intrin import pie
 
-from crt_fixtures import code, compiled
+from crt_fixtures import code, compiled, esp_assembly
 from test_intrin_pie_loops import target
 
 AXES = ("channels", "positions")
@@ -115,3 +115,39 @@ def test_qacc_trace_and_ms_space(tmp_path, axis):
                 next(o.order for o in report.summary.outcomes if o.digest == item.digest)
             )
     assert set(generated) == {"mn", "nm"}
+
+
+@pytest.mark.parametrize("winner", [0, 1, 2])
+def test_common_profile_uses_selected_physical_layout(tmp_path, winner):
+    """Different prices must switch the code and weight view, irrespective of entry priority."""
+    from tvm.flex.dispatch import compiler as fc
+    from compiler_fixtures import native, one_dense
+
+    entries = [pie.choices(32)[0].entry, pie.qacc(32, "channels"), pie.qacc(32, "positions")]
+    ex = fc.extract(
+        one_dense(m=32, n=32, k=32),
+        target(tmp_path, entries),
+        numerical="signed-int8-acc32",
+        toolchain="esp-gcc",
+        protocol="p4-test",
+        runtime=relay.backend.Runtime("crt", {"system-lib": True}),
+        executor=relay.backend.Executor("aot"),
+    )
+    tasks = {t.kernel.id: t for t in ex.study.tasks if t.schedule == "tensorize"}
+    assert set(tasks) == {e.id for e in entries}
+    expected = tasks[entries[winner].id]
+    db = tvm.meta_schedule.database.MemoryDatabase()
+    observations = [
+        native(db, ex, task, 1 if task.id == expected.id else 5, trace=fc.kernel_trace(ex, task.id))
+        for task in tasks.values()
+    ]
+    factory = fc.build(ex, fc.select(ex, observations, database=db), database=db)
+    (inv,) = factory.flex_manifest.invocations
+    assert inv.task == expected.id
+    rng = np.random.default_rng(411)
+    x = rng.integers(-128, 128, (32, 32), dtype="int8")
+    w = np.arange(32 * 32, dtype="int8").reshape(32, 32)
+    compiled(tmp_path, factory, x, x.astype("int32") @ w.astype("int32").T, 0)
+    asm = esp_assembly(tmp_path, factory)
+    assert ("esp.vmulas.s8.qacc" in asm) == (winner != 0)
+    assert ("esp.vmulas.s8.xacc" in asm) == (winner == 0)
