@@ -55,6 +55,24 @@ def implementation_checks(entry):
         return
     if entry.options.row_group is not None:
         yield Rejection("options", "row grouping requires a full-reduction kernel")
+    if provider == "pie_qacc_i8_v1":
+        from .pie import qacc
+
+        try:
+            template = qacc(op.k, "channels" if op.m == 1 else "positions")
+        except ValueError as err:
+            yield Rejection("shape", str(err))
+            return
+        if (
+            entry.family != template.family
+            or entry.instruction != template.instruction
+            or entry.abi != template.abi
+            or entry.implementation != template.implementation
+            or entry.requirements != template.requirements
+            or entry.options != replace(template.options, inline=entry.options.inline)
+        ):
+            yield Rejection("implementation", "invalid QACC tile, layout, ABI or generator options")
+        return
     ime = provider == "ime1_gemm_i8_v1"
     expected_layout = Layout(strides="strided") if ime else Layout()
     if entry.instruction.layout != expected_layout:
@@ -131,7 +149,11 @@ def target_checks(entry, resolution, *, compute_only=False):
         if name not in isa.extensions:
             yield Rejection("extension", name)
     # Do not let a weaker external descriptor bypass the device contract.
-    if entry.implementation.provider in ("pie_dot_i8_v1", "pie_dot_i8_loop_v1") and (
+    if entry.implementation.provider in (
+        "pie_dot_i8_v1",
+        "pie_dot_i8_loop_v1",
+        "pie_qacc_i8_v1",
+    ) and (
         core.name != "esp32_p4"
         or resolution.kind != "c"
         or resolution.runtime.mode != "crt"
@@ -150,7 +172,7 @@ def target_checks(entry, resolution, *, compute_only=False):
         or resolution.options.get("mtriple") != "riscv32-unknown-elf"
     ):
         yield Rejection(
-            "target", "PIE dot requires ESP32-P4 RV32 C/CRT with one worker or a pinned pair"
+            "target", "PIE requires ESP32-P4 RV32 C/CRT with one worker or a pinned pair"
         )
     if entry.implementation.provider == "arm_smlad_v1" and (
         resolution.options.get("mcpu") not in ("cortex-m4", "cortex-m7")

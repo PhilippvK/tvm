@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""An invertible, size-preserving NK to [N/n, K/k, n, k] tile permutation."""
+"""Invertible, size-preserving NK and KN weight tile permutations."""
 
 import numpy as np
 
@@ -25,16 +25,28 @@ from .schema import Layout
 def _check(array, kernel, rank):
     # The IME adapter accepts row strides for A and C only. Its B tile
     # follows exactly the same contiguous NK permutation as the vector tile.
+    op = kernel.instruction.op
+    if array.ndim != rank or array.dtype != np.dtype(op.rhs) or not array.size:
+        raise ValueError(f"expected a nonempty rank-{rank} array of {op.rhs} weights")
     layout = (
         Layout(strides="strided")
         if kernel.implementation.provider in ("ime1_gemm_i8_v1", "x60_panel_v1", "x60_import_v1")
         else Layout()
     )
+    if kernel.implementation.provider == "pie_qacc_i8_v1":
+        from .match import implementation_checks
+
+        if list(implementation_checks(kernel)):
+            raise ValueError("invalid QACC packing contract")
+        # A KN tile is a sequence of K contiguous output-channel vectors.
+        # Keep Relay's [N/n,K/k,n,k] type by using storage tiles of k=1.
+        layout = kernel.instruction.layout
+        if layout.rhs_order == "kn":
+            if array.shape[1] % op.k:
+                raise ValueError("expected complete K tiles for KN weights")
+            return op.n, 1
     if kernel.instruction.layout != layout:
         raise ValueError("the tile packer requires contiguous NK weights")
-    op = kernel.instruction.op
-    if array.ndim != rank or array.dtype != np.dtype(op.rhs) or not array.size:
-        raise ValueError(f"expected a nonempty rank-{rank} array of {op.rhs} weights")
     return op.n, op.k
 
 

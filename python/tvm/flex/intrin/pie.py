@@ -25,6 +25,37 @@ from .catalog import Catalog, builtin_catalog
 from .schema import Implementation, Kernel, PIELoop
 
 
+PROVIDERS = ("pie_dot_i8_v1", "pie_dot_i8_loop_v1", "pie_qacc_i8_v1")
+
+
+def qacc(k, lanes):
+    """Declare one K-by-16 broadcast contraction without materializing code.
+
+    With channel lanes weights run along the inner dimension of a KN tile.
+    With position lanes the local image panel is KM and weights stay NK.
+    """
+    from .schema import ABI, Instruction, Layout, Operation, Requirements
+
+    if type(k) is not int or not 1 <= k <= (2 ** 31 - 1) // (128 * 128):
+        raise ValueError("QACC needs a positive K with signed INT32 dot products")
+    if lanes == "channels":
+        op = Operation("multi_dot", 1, 16, k, "int8", "int8", "int32", "update")
+        layout = Layout(rhs_order="kn")
+    elif lanes == "positions":
+        op = Operation("gemv", 16, 1, k, "int8", "int8", "int32", "update")
+        layout = Layout(lhs_order="km")
+    else:
+        raise ValueError("QACC lanes must represent channels or positions")
+    return Kernel(
+        f"pie_i8_qacc_{lanes}_k{k}",
+        "pie",
+        Instruction(op, layout),
+        ABI("int8", "int8", "int32", "pointer", "void"),
+        Implementation("pair", "pie_qacc_i8_v1"),
+        Requirements(kinds=("c",), runtimes=("crt",), extensions=("pie",)),
+    )
+
+
 def aligned_dot():
     """Update a signed dot temporary, or fall through to the bytewise loop.
 
@@ -149,9 +180,7 @@ def profile(entries, *, workers=1):
         )
     entries = tuple(entries)
     for entry in entries:
-        if entry.implementation.provider not in ("pie_dot_i8_v1", "pie_dot_i8_loop_v1") or list(
-            implementation_checks(entry)
-        ):
+        if entry.implementation.provider not in PROVIDERS or list(implementation_checks(entry)):
             raise ValueError(f"invalid PIE entry {entry.id}")
     catalog = Catalog(
         tuple(replace(e, priority=len(entries) - idx) for idx, e in enumerate(entries))

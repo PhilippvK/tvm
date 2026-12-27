@@ -92,6 +92,44 @@ def _matrix_description(op):
     return builder.get()
 
 
+def _broadcast_description(op):
+    """A K-vector times contiguous groups of sixteen independent signed lanes."""
+    k = op.k
+    channels = op.n == 16
+    with IRBuilder() as builder:
+        with T.prim_func():
+            T.func_name("desc")
+            a = T.arg("a", T.Buffer((k,) if channels else (k, 16), op.lhs, offset_factor=1))
+            # Retain Relay's trailing unit axis for KN weights. This avoids
+            # an external buffer remap and an IndexMap in the replay trace.
+            b = T.arg("b", T.Buffer((k, 16, 1) if channels else (k,), op.rhs, offset_factor=1))
+            c = T.arg("c", T.Buffer((16,), op.accumulator, offset_factor=1))
+            with T.block("root"):
+                if channels:
+                    T.reads(c[0:16], a[0:k], b[0:k, 0:16, 0])
+                else:
+                    T.reads(c[0:16], a[0:k, 0:16], b[0:k])
+                T.writes(c[0:16])
+                taps = T.serial(k) if k > 1 else nullcontext(0)
+                with T.serial(16) as j, taps as r:
+                    with T.block("update"):
+                        vj = T.axis.spatial(16, j)
+                        vr = T.axis.reduce(k, r) if k > 1 else 0
+                        left = a[vr] if channels else a[vr, vj]
+                        right = b[vr, vj, 0] if channels else b[vr]
+                        T.reads(c[vj], left, right)
+                        T.writes(c[vj])
+                        value = c[vj] + left.astype("int32") * right.astype("int32")
+                        T.buffer_store(c, value, [vj])
+    return builder.get()
+
+
+def _tile_description(kernel):
+    if kernel.implementation.provider == "pie_qacc_i8_v1":
+        return _broadcast_description(kernel.instruction.op)
+    return _description(kernel.instruction.op)
+
+
 def _description(op):
     """Emit the actual varying block axes. TVM blockization drops unit bindings."""
     if op.m > 1:
@@ -120,7 +158,7 @@ def _description(op):
 
 @lru_cache(maxsize=64)
 def _pair(binding):
-    desc = _description(binding.kernel.instruction.op)
+    desc = _tile_description(binding.kernel)
     root = desc.body.block
     a, b, c = [desc.buffer_map[v] for v in desc.params]
     body = update(binding, a, b, c)
@@ -157,7 +195,7 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
 
 def tensorized_tile(binding):
     """A complete update tile for independent correctness checks or later measurement."""
-    desc = _description(binding.kernel.instruction.op)
+    desc = _tile_description(binding.kernel)
     schedule = tir.Schedule(ir.IRModule({"main": desc.with_attr("global_symbol", "flex_tile")}))
     loop = schedule.get_loops(schedule.get_block("update"))[0]
     schedule.tensorize(loop, binding.name)

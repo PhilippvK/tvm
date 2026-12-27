@@ -45,6 +45,7 @@ _PROVIDERS = frozenset(
         Implementation("kernel", "dot_i8_loop_v1"),
         Implementation("kernel", "pie_dot_i8_v1"),
         Implementation("kernel", "pie_dot_i8_loop_v1"),
+        Implementation("pair", "pie_qacc_i8_v1"),
         Implementation("pair", "multi_i8_v1"),
         Implementation("kernel", "dot_f32_v1"),
         Implementation("kernel", "arm_smlad_v1"),
