@@ -31,12 +31,8 @@ import tvm
 from tvm import relay
 from tvm.flex.dispatch import Resources
 from tvm.flex.dispatch import compiler as fc
-from tvm.flex.dispatch.compiler.routing import layers
-from tvm.flex.intrin import pie
-from tvm.relay.backend import Runtime, Executor
 
-K16 = "pie_i8_dot16"
-K48 = "pie_i8_sw32_k48"
+from crt_fixtures import K16, K48, code, extract, rows, widths
 
 
 def network(first="regular", second=False, channels=5, dtype="int8", rows=5):
@@ -96,50 +92,6 @@ def network(first="regular", second=False, channels=5, dtype="int8", rows=5):
 
 def variant(n, method="direct", kernel=None):
     return fc.Implementation(crt=fc.CRTContraction(method, n, kernel))
-
-
-def extract(tmp_path, mod, options, *, workers=2, **override):
-    path = tmp_path / "p4.json"
-    entries = [v.entry for v in pie.choices(48) if v.entry]
-    path.write_text(pie.profile(entries, workers=workers).to_json())
-    target = f"c -device=flex_cpu -profile={path} -intrinsics=pie -num-cores={workers}"
-    res = (
-        Resources("crt", 2, 128, {"all": (0, 1)}, True)
-        if workers == 2
-        else Resources("crt", 1, 128)
-    )
-    kw = dict(
-        numerical="signed-int8-acc32",
-        toolchain="esp-gcc",
-        protocol="p4-test",
-        per_call=options,
-        resources=res,
-        runtime=Runtime("crt", {"system-lib": True}),
-        executor=Executor("aot"),
-    )
-    return fc.extract(mod, target, **{**kw, **override})
-
-
-def rows(ex):
-    return {
-        call.id: [t for _, _, t in opts if not t.use_meta_schedule]
-        for call, _, opts in layers(ex.assessment.report, ex.study)
-    }
-
-
-def code(tmp_path, factory):
-    path = tmp_path / "model.tar"
-    tvm.micro.export_model_library_format(factory, str(path))
-    with tarfile.open(path) as a:
-        return "\n".join(
-            a.extractfile(p).read().decode()
-            for p in a.getnames()
-            if "codegen/host/src/" in p and p.endswith(".c")
-        )
-
-
-def widths(c):
-    return list(map(int, re.findall(r"if \(TVMBackendParallelLaunch\([^\n]+, (\d+)\)", c)))
 
 
 @pytest.mark.parametrize(
@@ -480,3 +432,31 @@ def test_packed_crt_abi_and_argument_counts(tmp_path):
         text=True,
         check=True,
     )
+
+
+def test_fixed_memory_planner(tmp_path):
+    """The memory planner affects the artifact. Pin it before extraction and at replay."""
+
+    def with_plan(value):
+        return extract(
+            tmp_path,
+            network(),
+            {"call0": [variant(2, "local", K48)]},
+            pass_config={"tir.usmp.algorithm": value},
+        )
+
+    def fixed(ex):
+        return next(t for t in rows(ex)["call0"] if "crt" in t.options)
+
+    ex = with_plan("hill_climb")
+    task = fixed(ex)
+    assert task.options["tir.usmp.algorithm"] == "hill_climb"
+    assert task.options["tir.usmp.enable"] is True
+    assert task.id != fixed(with_plan("greedy_by_size")).id
+    assert widths(code(tmp_path, fc.build_crt_candidate(ex, {"call0": task.id}))) == [2]
+    with pytest.raises(ValueError, match="USMP"):
+        with_plan("unknown")
+    for key, value in [("tir.usmp.algorithm", "greedy_by_size"), ("tir.usmp.enable", False)]:
+        bad = replace(ex, config={**ex.config, key: value})
+        with pytest.raises(ValueError, match="USMP"):
+            fc.build_crt_candidate(bad, {"call0": task.id})

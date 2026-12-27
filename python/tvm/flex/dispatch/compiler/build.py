@@ -69,6 +69,9 @@ class _Materializer:
         cpu_ids = placements(ex.call_cpu_ids, ex.source, ex.deployment)
         self.programs = {}
         self.tasks = tasks
+        for key in ("tir.usmp.algorithm", "tir.usmp.enable"):
+            if any(t.options.get(key) != ex.config.get(key) for t in tasks.values()):
+                raise ValueError("stale USMP memory planner")
         abi = _abi(ex.target, ex.executor, ex.runtime)
         if any(t.abi != abi for t in tasks.values()):
             raise ValueError("stale executor, target or runtime ABI")

@@ -241,6 +241,7 @@ def _bind(
 
 
 _ROUNDING = "tir.tflite_double_rounding"
+_USMP = "tir.usmp.algorithm"
 _LEGALIZE = "relay.qnn.disable_legalize_ops"
 _QNN_OPS = ("qnn.dense", "qnn.conv2d")
 
@@ -291,12 +292,17 @@ def _pool(groups, independent, state, resources, executor, target, config):
 def _policy(mod, pass_config, disable_qnn_legalize):
     """Make numerical options explicit for both canonicalization and final codegen."""
     supplied = dict(pass_config or {})
-    if set(supplied) - {_ROUNDING, _LEGALIZE}:
+    if set(supplied) - {_ROUNDING, _LEGALIZE, _USMP}:
         raise ValueError("unsupported pass configuration for planned lowering")
     if _ROUNDING in supplied and not isinstance(supplied[_ROUNDING], bool):
         raise ValueError(f"{_ROUNDING} must be a boolean")
     current = tvm.transform.PassContext.current().config
     config = {}
+    if _USMP in supplied:
+        if supplied[_USMP] not in ("greedy_by_size", "greedy_by_conflicts", "hill_climb"):
+            raise ValueError("unknown USMP memory planner")
+        config[_USMP] = supplied[_USMP]
+        config["tir.usmp.enable"] = True
     if mod.get_attr(_ROUNDING) and _ROUNDING in supplied and not supplied[_ROUNDING]:
         raise ValueError("cannot disable required TFLite double rounding")
     if mod.get_attr(_ROUNDING) or supplied.get(_ROUNDING, current.get(_ROUNDING)):
@@ -440,6 +446,10 @@ def extract(
     runtime = runtime or mod.get_attr("runtime") or Runtime("cpp")
     executor = executor or mod.get_attr("executor") or Executor("graph")
     config = _policy(mod, pass_config, disable_qnn_legalize)
+    if _USMP in config and (
+        runtime.name != "crt" or executor.name != "aot" or target.kind.name != "c"
+    ):
+        raise ValueError("a planned USMP memory planner requires C/AOT and CRT")
     with tvm.transform.PassContext(opt_level=0, config=config):
         original, graph, a = _checked_graph(mod, params, target, runtime, config)
         _, graph, a, source = prepare(original, graph, a, target, runtime, config)
