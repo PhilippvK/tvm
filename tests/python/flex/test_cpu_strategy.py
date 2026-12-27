@@ -25,6 +25,18 @@ from tvm.relay.backend.te_compiler import get_valid_implementations, select_impl
 from tvm.target import Target
 
 
+@pytest.mark.parametrize("kind", ["c", "llvm"])
+def test_native_identity_schedule(kind):
+    """SimplifyExpr may leave a primitive whose output is just its input."""
+    data = te.placeholder((1, 8, 8, 16), dtype="int8")
+    copy = te.compute(data.shape, lambda *i: data[i], name="identity", tag="injective")
+    schedule = tvm.target.get_native_generic_func("schedule_injective")
+    with Target(f"{kind} -device=flex_cpu -profile=host_scalar"):
+        mod = tvm.lower(schedule([copy]), [data, copy])
+    assert "T.parallel(" not in mod.script()
+    assert "T.vectorized(" not in mod.script()
+
+
 def args(expr):
     body = relay.transform.InferType()(tvm.IRModule.from_expr(expr))["main"].body
     inputs = [

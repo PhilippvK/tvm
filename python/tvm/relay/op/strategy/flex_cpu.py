@@ -18,7 +18,7 @@
 """Dedicated strategies for -device=flex_cpu on the C and LLVM target kinds."""
 
 from tvm import topi
-from tvm.target import override_native_generic_func
+from tvm.target import get_native_generic_func, override_native_generic_func
 from tvm.topi import flex_cpu
 
 from .. import op as _op
@@ -28,6 +28,12 @@ from . import generic
 def _schedule(attrs, outs, target):
     with target:
         return flex_cpu.schedule(outs)
+
+
+# A primitive simplified to an identity has no Relay anchor. ScheduleBuilder
+# calls the native one-argument GenericFunc directly for this case. Inheriting
+# the CPU default here would add an unrequested parallel copy to a CRT graph.
+get_native_generic_func("schedule_injective").register(flex_cpu.schedule, ["flex_cpu"])
 
 
 # Relay builds per-op GenericFuncs from these schedule registrations.
