@@ -208,3 +208,31 @@ def test_optimized_c_link_reports_static_symbols_separately(tmp_path):
     result = session.verify()
     assert len(result.imports) == 1
     assert set(result.crt.symbols + result.crt.absent_static_symbols) == {result.imports[0].symbol}
+
+
+def test_host_link_supports_softmax_and_requantize_math(tmp_path):
+    """The host CRT validator must resolve libm symbols in complete classifiers."""
+    import numpy as np
+    from tvm.flex.dispatch.validation.crt import _compile, _invoke
+
+    host = tmp_path / "codegen/host"
+    for sub in ("include", "src"):
+        (host / sub).mkdir(parents=True)
+    (host / "include/tvmgen_default.h").write_text(
+        """struct tvmgen_default_inputs { float* x; };
+struct tvmgen_default_outputs { float* y; };
+int tvmgen_default_run(struct tvmgen_default_inputs*, struct tvmgen_default_outputs*);
+"""
+    )
+    (host / "src/ops.c").write_text(
+        """#include <math.h>
+#include <tvmgen_default.h>
+int tvmgen_default_run(struct tvmgen_default_inputs *p, struct tvmgen_default_outputs *q) {
+    *q->y = roundf(expf(*p->x));
+    return 0;
+}
+"""
+    )
+    case = v.Case((np.array([1.0], "float32"),), (np.array([3.0], "float32"),))
+    library = _compile(tmp_path, "c", case, v.Protocol())
+    _invoke(str(library), case, v.Protocol())

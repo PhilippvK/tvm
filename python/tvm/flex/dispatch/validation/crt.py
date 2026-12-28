@@ -130,6 +130,7 @@ def _compile(root, interface, case, protocol, launches=None):
         "-x",
         "c",
         "-",
+        "-lm",
         "-Wl,-z,defs",
         "-Wl,--unique=.rodata.tvm",
         "-o",
