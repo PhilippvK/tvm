@@ -19,7 +19,7 @@
 
 from tvm import tir
 
-from ...intrin.tensorize import register
+from ...intrin.tensorize import register, remove_overwritten_init
 
 
 def kernel_trace(extraction, task_id):
@@ -78,6 +78,17 @@ def tensorize_update(sch, block, binding, *, column=-1):
         sch.decompose_reduction(block, outer[0])
     sch.tensorize(tile, binding.name, preserve_unit_iters=False)
     return spatial[0]
+
+
+def lower_replayed_tile(ex, task, mod, *, embed_import):
+    """Run provider-specific lowering only on a verified native schedule."""
+    if task.kernel is None or task.kernel.provider != "pie_qacc_i8_v1":
+        return mod
+    state = ex.assessment.resolution
+    if state.profile.catalog.get(task.kernel.id).instruction.op.reduction != "initialize":
+        return mod
+    binding = register(state, task.kernel.id, embed_import=embed_import)
+    return remove_overwritten_init(mod, binding)
 
 
 def checked_binding(ex, task, record):

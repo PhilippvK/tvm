@@ -107,6 +107,13 @@ def test_tensorized_tile(tmp_path, k, axis, reduction):
     binding = binding_for(tmp_path, k, axis, reduction)
     module = tensorized_tile(binding)
     assert binding.artifact.symbol in module.script()
+    # A full write-only tile needs neither a memory clear nor an accumulator reload.
+    stores = []
+    tir.stmt_functor.post_order_visit(
+        module["main"].body,
+        lambda node: stores.append(node) if isinstance(node, tir.BufferStore) else None,
+    )
+    assert not stores
     func = tir.TensorIntrin.get(binding.name)
     assert len(func.desc.body.block.reads) == (3 if reduction == "update" else 2)
     assert ("esp.ld.qacc" in binding.artifact.source) == (reduction == "update")
@@ -208,6 +215,75 @@ def test_rv32_qacc(tmp_path, k, axis, reduction):
     if k > 2:
         assert "esp.vmulas.s8.qacc.ld.ip" in text
     assert "esp.lp." not in text and "esp.zero.xacc" not in text
+
+
+@cross
+@pytest.mark.parametrize("axis", AXES)
+@pytest.mark.parametrize("reduction", ["update", "initialize"])
+def test_tensorized_tile_assembly(tmp_path, axis, reduction):
+    """Include TIR's caller, where a lifted zero loop can turn into memset."""
+    from tvm._ffi.libinfo import find_include_path
+
+    binding = binding_for(tmp_path, 144, axis, reduction)
+    source = tvm.build(tensorized_tile(binding), target="c").get_source()
+    assembly = subprocess.run(
+        [
+            GCC,
+            "-march=" + ARCH + "_xespv2p1",
+            "-mabi=ilp32f",
+            "-O2",
+            *("-I" + p for p in find_include_path()),
+            "-x",
+            "c",
+            "-S",
+            "-",
+            "-o",
+            "-",
+        ],
+        input=source,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert "memset" not in assembly
+    assert assembly.count("esp.zero.qacc") == 1
+    assert assembly.count("esp.ld.qacc.") == (4 if reduction == "update" else 0)
+    assert assembly.count("esp.st.qacc.") == 4
+
+
+@pytest.mark.parametrize("axis", AXES)
+def test_fresh_tile_requires_exact_init_and_call(tmp_path, axis):
+    from tvm.flex.intrin.tensorize import _tile_description, remove_overwritten_init
+
+    binding = binding_for(tmp_path, 27, axis, "initialize")
+    schedule = tir.Schedule(_tile_description(binding.kernel))
+    loop = schedule.get_loops(schedule.get_block("update"))[0]
+    schedule.tensorize(loop, binding.name, preserve_unit_iters=False)
+    original = schedule.mod
+    fn = original["main"]
+    before = tvm.ir.structural_hash(fn)
+    lowered = remove_overwritten_init(original, binding)
+    assert tvm.ir.structural_hash(lowered["main"]) != before
+    assert tvm.ir.structural_hash(original["main"]) == before
+    assert tir.analysis.verify_well_formed(lowered)
+    other = binding_for(tmp_path, 16, axis, "initialize")
+    with pytest.raises(ValueError, match="initializ"):
+        remove_overwritten_init(original, other)
+
+    for wrong_lane in (False, True):
+
+        def change(node):
+            index = node.indices[0]
+            return tir.BufferStore(
+                node.buffer,
+                tir.const(0 if wrong_lane else 1, "int32"),
+                [15 - index if wrong_lane else index],
+            )
+
+        body = tir.stmt_functor.ir_transform(fn.body, None, change, ["tir.BufferStore"])
+        corrupt = tvm.IRModule({"main": fn.with_body(body)})
+        with pytest.raises(ValueError, match="initializ"):
+            remove_overwritten_init(corrupt, binding)
 
 
 def test_independent_tensorized_blocks(tmp_path):

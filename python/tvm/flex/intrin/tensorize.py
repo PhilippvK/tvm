@@ -216,6 +216,92 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
     return binding
 
 
+def _zero_tile(region):
+    """Canonical serial zero loop lifted by Blockize for one QACC output slice."""
+    dtype = region.region[-1].min.dtype
+    zero, lanes = tir.const(0, dtype), tir.const(16, dtype)
+    i, v = tir.Var("i", dtype), tir.Var("v", dtype)
+    indices = [r.min for r in region.region]
+    indices[-1] += v
+    point = tir.BufferRegion(
+        region.buffer, [ir.Range.from_min_extent(idx, tir.const(1, dtype)) for idx in indices]
+    )
+    store = tir.BufferStore(region.buffer, tir.const(0, "int32"), indices)
+    axis = tir.IterVar(ir.Range(zero, lanes), v, tir.IterVar.DataPar)
+    block = tir.Block([axis], [], [point], "init", store)
+    return tir.For(i, zero, lanes, tir.ForKind.SERIAL, tir.BlockRealize([i], True, block))
+
+
+def _overwrites_tile(block, impl):
+    """Match the actual call, destination region and initializer, independent of names."""
+    if len(block.match_buffers) != 3 or len(block.reads) != 2 or len(block.writes) != 1:
+        return False
+    output = block.writes[0]
+    regions = [view.source for view in block.match_buffers]
+    if (
+        not output.region
+        or output.buffer.dtype != "int32"
+        or any(not isinstance(r.extent, tir.IntImm) for r in output.region)
+        or [int(r.extent) for r in output.region] != [1] * (len(output.region) - 1) + [16]
+        or not ir.structural_equal(regions, [*block.reads, output])
+        or any(r.buffer.data.same_as(output.buffer.data) for r in block.reads)
+        or any(
+            int(v.dom.extent) != 1 for v in block.iter_vars if v.iter_type == tir.IterVar.CommReduce
+        )
+        or not ir.structural_equal(block.init, _zero_tile(output))
+    ):
+        return False
+    # Tensorize binds each ABI argument to a view of the scheduled buffer.
+    # Its offsets can be int64 even when the intrinsic used int32 indices.
+    variables = {}
+    for arg, view in zip(impl.params, block.match_buffers):
+        buf = impl.buffer_map[arg]
+        variables[buf.data] = view.buffer.data
+        variables[buf.elem_offset] = view.buffer.elem_offset
+    expected = tir.stmt_functor.ir_transform(impl.body.block.body, None, variables.get, ["tir.Var"])
+    return ir.structural_equal(block.body, expected)
+
+
+def remove_overwritten_init(mod, binding):
+    """Remove a redundant outer init only after replay of a full-K write-only tile.
+
+    TVM 0.18 tensorizes the body and keeps the original block's lifted init.
+    Keep the raw trace replayable and refuse any unexpected call or zero loop.
+    """
+    kernel = binding.kernel
+    if (
+        kernel.implementation.provider != "pie_qacc_i8_v1"
+        or kernel.instruction.op.reduction != "initialize"
+    ):
+        return mod
+    _, impl = _pair(binding)
+    matched = 0
+
+    def rewrite(block):
+        nonlocal matched
+        if block.init is None or not _overwrites_tile(block, impl):
+            return None
+        matched += 1
+        return tir.Block(
+            block.iter_vars,
+            block.reads,
+            block.writes,
+            block.name_hint,
+            block.body,
+            alloc_buffers=block.alloc_buffers,
+            match_buffers=block.match_buffers,
+            annotations=block.annotations,
+        )
+
+    fn = mod["main"]
+    body = tir.stmt_functor.ir_transform(fn.body, None, rewrite, ["tir.Block"])
+    if matched != 1:
+        raise ValueError("expected one complete initializing QACC tile")
+    result = mod.clone()
+    result.update_func(result.get_global_var("main"), fn.with_body(body))
+    return result
+
+
 def tensorized_tile(binding):
     """A complete contraction tile for independent correctness checks or measurement."""
     desc = _tile_description(binding.kernel)
@@ -230,4 +316,4 @@ def tensorized_tile(binding):
             "pragma_" + binding.artifact.pragma,
             binding.artifact.payload,
         )
-    return schedule.mod
+    return remove_overwritten_init(schedule.mod, binding)

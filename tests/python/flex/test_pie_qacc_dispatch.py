@@ -99,13 +99,25 @@ def test_qacc_trace_and_ms_space(tmp_path, axis, reduction):
     db = tvm.meta_schedule.database.MemoryDatabase()
     observation = native(db, ex, task, 1, trace=kernel)
     chosen = fc.build(ex, fc.select(ex, [observation], database=db), database=db)
+
+    def check_clear(factory):
+        source = code(tmp_path, factory)
+        assert "esp.vmulas.s8.qacc" in source
+        assert ("esp.ld.qacc" in source) == (reduction == "update")
+        clear = any(
+            "flex_packed_dense" in line and "] = 0;" in line for line in source.splitlines()
+        )
+        assert clear == (reduction == "update")
+
+    check_clear(chosen)
     x = (np.arange(64 * 27, dtype="int8") - 3).reshape((64, 27))
     expected = (
         x.astype("int32") @ np.arange(32 * 27, dtype="int8").reshape(32, 27).astype("int32").T
     )
     compiled(tmp_path, chosen, x, expected, 0)
     generated = []
-    for ctx in space.create(ex, space.Config(max_schedules=8), seed=22).contexts:
+    space_set = space.create(ex, space.Config(max_schedules=8), seed=22)
+    for ctx in space_set.contexts:
         report = ctx.generate()
         assert not report.rejected
         for item in report.candidates:
@@ -115,9 +127,20 @@ def test_qacc_trace_and_ms_space(tmp_path, axis, reduction):
             item.trace.apply_to_schedule(replay, remove_postproc=False)
             tvm.ir.assert_structural_equal(replay.mod, item.mod)
             assert "esp.vmulas.s8.qacc" in tvm.build(replay.mod, target="c").get_source()
-            generated.append(
-                next(o.order for o in report.summary.outcomes if o.digest == item.digest)
-            )
+            order = next(o.order for o in report.summary.outcomes if o.digest == item.digest)
+            if order not in generated and reduction == "initialize":
+                # The shared postprocessor imports C on an outer loop. Check
+                # both orderings after replay without changing the trace itself.
+                expanded = space_set.extraction
+                search = next(t for t in expanded.study.tasks if t.id == item.task)
+                history = tvm.meta_schedule.database.MemoryDatabase()
+                measured = native(history, expanded, search, 1, trace=item.trace)
+                selected = fc.select(expanded, [measured], database=history)
+                factory = fc.build(expanded, selected, database=history)
+                check_clear(factory)
+                compiled(tmp_path, factory, x, expected, 0)
+                tvm.ir.assert_structural_equal(replay.mod, item.mod)
+            generated.append(order)
     assert set(generated) == {"mn", "nm"}
 
 

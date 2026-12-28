@@ -31,7 +31,7 @@ from ..result import Result
 from ..selection import select as _select
 from .affinity import incoming_key
 from .extraction import _tir_digest
-from .kernel import checked_binding
+from .kernel import checked_binding, lower_replayed_tile
 from .spatial import patch_schedule
 from .source import SourceMap
 
@@ -335,6 +335,9 @@ def _resolve(ex, observations, database, baseline):
                     ):
                         problems.append("im2col_schedule")
                     else:
+                        scheduled_mod = lower_replayed_tile(
+                            ex, task, scheduled_mod, embed_import=group is None
+                        )
                         programs[o.id] = scheduled_mod
                         scheduled[o.id] = _tir_digest(scheduled_mod)
             except (tvm.error.TVMError, ValueError, TypeError, IndexError):
