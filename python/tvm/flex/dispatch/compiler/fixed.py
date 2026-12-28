@@ -21,7 +21,7 @@ from dataclasses import replace
 from typing import Mapping
 
 
-def build_candidate(ex, tasks, name, mod_name):
+def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None):
     """Check all calls and edges again before installing any fixed implementation."""
     from types import MappingProxyType
     from ..eligibility import check_variant
@@ -80,6 +80,13 @@ def build_candidate(ex, tasks, name, mod_name):
     study = replace(
         ex.study, regions=(replace(region, fallback=proposal.id),), variants=(proposal,)
     )
-    return build_default(
-        replace(ex, study=study, _primitives=MappingProxyType(bodies)), mod_name=mod_name
-    )
+    selected = replace(ex, study=study, _primitives=MappingProxyType(bodies))
+    if crt_schedules is not None:
+        from .build import _build
+
+        contractions = {t.id for t in study.tasks if "crt" in t.options}
+        required = {source[s.calls[0]] for s in steps if s.task in contractions}
+        if not required or not isinstance(crt_schedules, Mapping) or set(crt_schedules) != required:
+            raise ValueError("supply one native CRT schedule per selected contraction")
+        return _build(selected, None, {}, mod_name, crt_schedules=crt_schedules)
+    return build_default(selected, mod_name=mod_name)

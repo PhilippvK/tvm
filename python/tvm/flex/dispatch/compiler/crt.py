@@ -413,8 +413,13 @@ def make(call, occurrence, work, constants, spec, state):
     )
 
 
-def build_crt_candidate(extraction, tasks, *, mod_name="default"):
-    """Build a fixed path. Repeat a fused task ID for every original call it covers."""
+def build_crt_candidate(extraction, tasks, *, mod_name="default", schedules=None):
+    """Build a dispatched path, optionally replaying a native trace per contraction.
+
+    Repeat a fused task ID for every original call it covers. When supplied,
+    schedules maps only the first source call of each CRT contraction to
+    the CRTSchedule returned by crt_space. Fixed controls omit schedules.
+    """
     from .fixed import build_candidate
 
     if (
@@ -425,4 +430,4 @@ def build_crt_candidate(extraction, tasks, *, mod_name="default"):
         )
     ):
         raise ValueError("expected independent CRT contractions or residuals")
-    return build_candidate(extraction, tasks, "graph.crt", mod_name)
+    return build_candidate(extraction, tasks, "graph.crt", mod_name, crt_schedules=schedules)

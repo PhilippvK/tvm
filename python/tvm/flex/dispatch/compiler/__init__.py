@@ -25,6 +25,7 @@ from .kernel import kernel_trace
 from .fusion import fused_trace
 from .choices import Alternative, Group, Implementation
 from .crt import CRTContraction, build_crt_candidate
+from .crt_schedule import CRTSchedule, CRTSpace, crt_space
 from .residual import CRTResidual, ResidualReceipt, crt_residual_menu
 from .pie import PIEMenu, PIEPoint, pie_menu
 from .source import SourceMap

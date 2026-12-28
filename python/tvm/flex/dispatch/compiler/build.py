@@ -44,6 +44,7 @@ class _Materializer:
         candidate=None,
         patch_epilogue=None,
         preflight=None,
+        crt_schedules=None,
     ):
         saved = {}
         if fixed is not None:
@@ -142,6 +143,7 @@ class _Materializer:
                     self.tails[name] = step.calls[-1]
                     covered = tuple(source_names[c] for c in step.calls)
                 scheduled = None
+                crt_point = None
                 original = ex.tasks[task.id].dispatched[0]
                 program = None
                 if ex.deployment is not None:
@@ -172,6 +174,12 @@ class _Materializer:
                     from .crt_lower import lower
 
                     program = lower(ex, task, original)
+                    if crt_schedules is not None and "crt" in task.options:
+                        from .crt_schedule import replay
+
+                        source = source_names[name]
+                        crt_point = crt_schedules[source]
+                        program = replay(ex, task, source, program, crt_point)
                     scheduled = _tir_digest(program)
                 elif choice:
                     program = replayed[choice.id]
@@ -211,7 +219,9 @@ class _Materializer:
                     assignment.record if assignment else None,
                     code,
                     covered=covered,
-                    candidate=choice.id if choice else (task.id if covered and not plan else None),
+                    candidate=crt_point.key
+                    if crt_point
+                    else (choice.id if choice else (task.id if covered and not plan else None)),
                     residual=residual,
                 )
                 # A composite code digest is checked after joining its exclusive source calls.
@@ -368,6 +378,7 @@ def _build(
     candidate=None,
     patch_epilogue=None,
     preflight=None,
+    crt_schedules=None,
 ):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
@@ -399,6 +410,7 @@ def _build(
         candidate=candidate,
         patch_epilogue=patch_epilogue,
         preflight=preflight,
+        crt_schedules=crt_schedules,
     )
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
