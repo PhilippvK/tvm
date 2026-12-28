@@ -222,6 +222,127 @@ class ResidualKernel(Record):
 
 
 @dataclass(frozen=True)
+class Machine(Record):
+    """Additional capabilities a leaf needs beyond its extension list."""
+
+    arch: str = ""
+    xlen: int = 0
+    endian: str = ""
+    core: str = ""
+    triple: str = ""
+    workers: Tuple[int, ...] = ()
+    pinned: Tuple[int, ...] = ()
+
+    def _check(self):
+        if self.xlen not in (0, 32, 64) or self.endian not in ("", "little", "big"):
+            raise ValueError("invalid machine constraints")
+        for group, start in ((self.workers, 1), (self.pinned, 0)):
+            if len(set(group)) != len(group) or any(v < start for v in group):
+                raise ValueError("invalid worker or CPU set")
+
+
+@dataclass(frozen=True)
+class Leaf(Record):
+    """One typed external leaf. Full-span families specialize K only.
+
+    alignment is for private panels and accumulators under compiler control.
+    requirements.alignment applies to the actual arguments of a leaf.
+    granule sets the padded reduction multiple for a dot.
+    A counted loop covers step K elements per trip after a fixed prefix.
+    """
+
+    extent: str = "fixed"
+    alignment: int = 1
+    granule: int = 1
+    minimum: int = 1
+    maximum: int = 131071
+    step: int = 0
+    prefix: int = 0
+    machine: Machine = Machine()
+    identity: str = ""
+
+    def _check(self):
+        if self.extent not in ("fixed", "physical", "logical"):
+            raise ValueError("expected a fixed, physical or logical reduction")
+        if not 1 <= self.alignment <= 4096 or self.alignment & (self.alignment - 1):
+            raise ValueError("private alignment must be a power of two up to 4096")
+        if not 1 <= self.minimum <= self.maximum < 2 ** 31 or not 1 <= self.granule < 2 ** 31:
+            raise ValueError("invalid K bounds")
+        if self.step < 0 or self.prefix < 0 or (self.prefix and not self.step):
+            raise ValueError("invalid counted reduction")
+        if self.identity and not re.fullmatch(r"[a-f0-9]{64}", self.identity):
+            raise ValueError("invalid trusted leaf identity")
+
+
+@dataclass(frozen=True)
+class Transform(Record):
+    """A gather-transpose or a proved double-rounding output transform.
+
+    For a gather, rows is the number of source positions read in a call,
+    columns the number of contiguous channel bytes. For a terminal stage,
+    rows is the number of positions and columns counts channels to scatter.
+    A one-channel epilogue directly stores with a stride.
+    """
+
+    id: str
+    family: str
+    operation: str
+    rows: int
+    columns: int
+    symbol: str
+    scatter: str = ""
+    requirements: Requirements = Requirements(kinds=("c",), runtimes=("crt",))
+    machine: Machine = Machine()
+    alignment: int = 1
+    priority: int = 0
+    identity: str = ""
+
+    def _check(self):
+        identifier(self.id, "transform")
+        identifier(self.family, "family")
+        identifier(self.symbol, "C symbol")
+        if self.operation not in ("gather_transpose_i8", "requantize_q31_double_i8"):
+            raise ValueError("unsupported transform semantics")
+        if not 1 <= self.rows <= 1024 or not 1 <= self.columns <= 1024:
+            raise ValueError("invalid transform shape")
+        if self.scatter:
+            identifier(self.scatter, "scatter")
+        if bool(self.scatter) != (
+            self.operation == "requantize_q31_double_i8" and self.columns > 1
+        ):
+            raise ValueError("invalid output scatter contract")
+        if not 1 <= self.alignment <= 4096 or self.alignment & (self.alignment - 1):
+            raise ValueError("invalid transform alignment")
+        if self.identity and not re.fullmatch(r"[a-f0-9]{64}", self.identity):
+            raise ValueError("invalid transform identity")
+
+    def function(self, pad):
+        if self.operation == "gather_transpose_i8":
+            if not -128 <= pad <= 127:
+                raise ValueError("invalid padding value")
+            return f"{self.symbol}{pad+128}"
+        return self.symbol
+
+
+@dataclass(frozen=True)
+class ReductionLoop(Record):
+    """One parameterization of an explicitly generated inner loop."""
+
+    mode: str
+    body: int
+    limit: Optional[int] = None
+
+    def _check(self):
+        if self.body <= 0:
+            raise ValueError("a loop body must have positive size")
+        if self.mode == "sw":
+            if self.limit is not None:
+                raise ValueError("software loops have no HW iteration limit")
+        elif self.mode != "hw" or self.limit is None or self.limit < 1:
+            raise ValueError("hardware loops require an explicit iteration limit")
+
+
+@dataclass(frozen=True)
 class PIELoop(Record):
     """Elements per explicit loop body and the caller's opt-in HW loop budget."""
 
@@ -250,6 +371,7 @@ class Codegen(Record):
     explicit_unroll: bool = False
     # Number of output row panels sharing one packed weight panel.
     row_group: Optional[int] = field(default=None, metadata={"omit_none": True})
+    loop: Optional[ReductionLoop] = field(default=None, metadata={"omit_none": True})
     pie: Optional[PIELoop] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
@@ -266,7 +388,7 @@ class Codegen(Record):
 
 @dataclass(frozen=True)
 class Implementation(Record):
-    """A versioned built-in provider ID. Manifests never contain executable Python."""
+    """A versioned provider ID. Manifests never contain executable Python."""
 
     mode: str
     provider: str
@@ -294,6 +416,7 @@ class Kernel(Record):
     priority: int = 0
     version: int = VERSION
     object_sha256: Optional[str] = field(default=None, metadata={"omit_none": True})
+    leaf: Optional[Leaf] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.version != VERSION:

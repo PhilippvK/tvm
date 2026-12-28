@@ -55,6 +55,7 @@ def select_catalog(profile, families):
         source = builtin_catalog()
     chosen = Catalog(
         tuple(e for e in source.entries if e.family in families),
+        transforms=tuple(e for e in source.transforms or () if e.family in families),
         residuals=tuple(e for e in source.residuals or () if e.family in families),
     )
     if isinstance(profile, CatalogProfile):

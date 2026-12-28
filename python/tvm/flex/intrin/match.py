@@ -43,6 +43,16 @@ def implementation_checks(entry):
     """Distinguish expressible descriptors from the exact contracts of compiled providers."""
     op = entry.instruction.op
     provider = entry.implementation.provider
+    if entry.leaf is not None:
+        from .library import validate
+
+        try:
+            validate(entry)
+        except ValueError as err:
+            yield Rejection("implementation", str(err))
+        return
+    if entry.options.loop is not None:
+        yield Rejection("options", "explicit reduction loops require a declared leaf")
     if entry.options.pie is not None and provider not in ("pie_dot_i8_loop_v1", "pie_qacc_i8_v1"):
         yield Rejection("options", "PIE loop options require the corresponding generator")
     if provider in ("x60_panel_v1", "x60_import_v1"):
@@ -153,6 +163,11 @@ def target_checks(entry, resolution, *, compute_only=False):
     for name in req.extensions:
         if name not in isa.extensions:
             yield Rejection("extension", name)
+    if entry.leaf is not None:
+        from .library import machine_matches
+
+        if not machine_matches(entry.leaf.machine, resolution):
+            yield Rejection("target", "deployment violates the leaf machine contract")
     # Do not let a weaker external descriptor bypass the device contract.
     if entry.implementation.provider in (
         "pie_dot_i8_v1",

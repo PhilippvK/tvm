@@ -35,6 +35,7 @@ from .schema import (
     Record,
     Requirements,
     ResidualKernel,
+    Transform,
 )
 
 
@@ -67,13 +68,19 @@ class Catalog(Record):
     residuals: Optional[Tuple[ResidualKernel, ...]] = field(
         default=None, metadata={"omit_none": True}
     )
+    transforms: Optional[Tuple[Transform, ...]] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.version != VERSION:
             raise ValueError(f"unsupported catalog version {self.version}")
         by_id = {}
         for entry in self.entries:
-            if entry.implementation not in _PROVIDERS:
+            if entry.leaf is not None:
+                if any(entry.implementation.provider == impl.provider for impl in _PROVIDERS):
+                    raise ValueError("a leaf cannot override a builtin provider")
+                if not entry.leaf.identity:
+                    raise ValueError("unbound external kernel")
+            elif entry.implementation not in _PROVIDERS:
                 raise ValueError(f"unknown provider, mode or revision for {entry.id}")
             if by_id.setdefault(entry.id, entry) != entry:
                 raise ValueError(f"conflicting catalog entries for {entry.id}")
@@ -84,10 +91,25 @@ class Catalog(Record):
                 raise ValueError(f"conflicting catalog entries for {entry.id}")
         object.__setattr__(self, "residuals", tuple(adds[k] for k in sorted(adds)) or None)
 
+        transforms = {}
+        for stage in self.transforms or ():
+            if (
+                not stage.identity
+                or stage.id in by_id
+                or stage.id in adds
+                or transforms.setdefault(stage.id, stage) != stage
+            ):
+                raise ValueError(f"unbound or conflicting transform {stage.id}")
+        object.__setattr__(
+            self, "transforms", tuple(transforms[k] for k in sorted(transforms)) or None
+        )
+
     def merge(self, other):
         """Combine two catalogs without shadowing a different definition."""
         return Catalog(
-            self.entries + other.entries, residuals=(self.residuals or ()) + (other.residuals or ())
+            self.entries + other.entries,
+            transforms=(self.transforms or ()) + (other.transforms or ()),
+            residuals=(self.residuals or ()) + (other.residuals or ()),
         )
 
     def get(self, entry_id):

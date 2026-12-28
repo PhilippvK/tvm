@@ -172,7 +172,11 @@ def source_code(kernel, symbol, *, external=False):
     for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
         t = _CTYPES[dtype]
         lines.append(f"  const {t}* {name} = {name}_ptr;")
-    if provider == "ime1_gemm_i8_v1":
+    if kernel.leaf is not None:
+        from .library import body as generate
+
+        body = generate(kernel)
+    elif provider == "ime1_gemm_i8_v1":
         body = _ime1_lines()
     elif provider == "rvv_multi_i8_v1":
         body = _rvv_multi_lines()
