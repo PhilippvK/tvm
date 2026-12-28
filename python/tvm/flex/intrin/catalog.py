@@ -17,11 +17,11 @@
 
 """Small, immutable intrinsic catalogs. Lookups never load code or populate TVM registries."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Tuple
+from typing import Optional, Tuple
 
 from .schema import (
     ABI,
@@ -34,6 +34,7 @@ from .schema import (
     Operation,
     Record,
     Requirements,
+    ResidualKernel,
 )
 
 
@@ -63,6 +64,9 @@ class Catalog(Record):
 
     entries: Tuple[Kernel, ...] = ()
     version: int = VERSION
+    residuals: Optional[Tuple[ResidualKernel, ...]] = field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def _check(self):
         if self.version != VERSION:
@@ -74,10 +78,17 @@ class Catalog(Record):
             if by_id.setdefault(entry.id, entry) != entry:
                 raise ValueError(f"conflicting catalog entries for {entry.id}")
         object.__setattr__(self, "entries", tuple(by_id[k] for k in sorted(by_id)))
+        adds = {}
+        for entry in self.residuals or ():
+            if entry.id in by_id or adds.setdefault(entry.id, entry) != entry:
+                raise ValueError(f"conflicting catalog entries for {entry.id}")
+        object.__setattr__(self, "residuals", tuple(adds[k] for k in sorted(adds)) or None)
 
     def merge(self, other):
         """Combine two catalogs without shadowing a different definition."""
-        return Catalog(self.entries + other.entries)
+        return Catalog(
+            self.entries + other.entries, residuals=(self.residuals or ()) + (other.residuals or ())
+        )
 
     def get(self, entry_id):
         """Resolve exactly one entry by ID."""

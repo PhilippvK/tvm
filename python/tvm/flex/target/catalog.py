@@ -53,9 +53,12 @@ def select_catalog(profile, families):
         source = profile.catalog
     else:
         source = builtin_catalog()
-    chosen = Catalog(tuple(e for e in source.entries if e.family in families))
+    chosen = Catalog(
+        tuple(e for e in source.entries if e.family in families),
+        residuals=tuple(e for e in source.residuals or () if e.family in families),
+    )
     if isinstance(profile, CatalogProfile):
         return replace(profile, catalog=chosen)
-    if not chosen.entries:
+    if not chosen.entries and not chosen.residuals:
         return profile
     return CatalogProfile(**{**profile.to_dict(), "version": 2, "catalog": chosen})

@@ -261,6 +261,29 @@ def entries_for(resolution, family):
     return tuple(sorted(found, key=lambda k: (-k.priority, k.id)))
 
 
+def residual_checks(entry, resolution):
+    """Only contiguous byte loads are guaranteed by the fixed CRT join."""
+    req = entry.requirements
+    core = resolution.profile.core
+    family = next((f for f in resolution.profile.families if f.name == entry.family), None)
+    if not family or entry.family not in resolution.requested:
+        yield Rejection("request", entry.family)
+    elif family.group != "all" or core.groups:
+        yield Rejection("affinity", "a restricted execution group requires a placement adapter")
+    elif not set(family.requires).issubset(core.isa.extensions):
+        yield Rejection("extension", entry.family)
+    if resolution.kind != "c" or resolution.kind not in req.kinds:
+        yield Rejection("backend", resolution.kind)
+    if resolution.runtime.mode != "crt" or resolution.runtime.mode not in req.runtimes:
+        yield Rejection("runtime", resolution.runtime.mode)
+    if not set(req.extensions).issubset(core.isa.extensions):
+        yield Rejection("extension", entry.id)
+    if not {"int8", "int32"}.issubset(core.isa.scalar_dtypes):
+        yield Rejection("dtype", entry.id)
+    if req.scope != "global" or req.workspace or req.alignment > 1:
+        yield Rejection("storage", entry.id)
+
+
 def inventory(resolution):
     """Report statically available families without inferring workload compatibility."""
     enabled = []
@@ -268,9 +291,15 @@ def inventory(resolution):
     for family in resolution.requested:
         entries = entries_for(resolution, family)
         errors = [tuple(target_checks(e, resolution)) for e in entries]
+        if resolution.profile.version == 2:
+            errors.extend(
+                tuple(residual_checks(e, resolution))
+                for e in resolution.profile.catalog.residuals or ()
+                if e.family == family
+            )
         if any(not reasons for reasons in errors):
             enabled.append(family)
-        elif not entries:
+        elif not errors:
             unavailable[family] = "no registered kernel implementation"
         else:
             unavailable[family] = ", ".join(dict.fromkeys(r.code for rs in errors for r in rs))
@@ -385,7 +414,8 @@ def select(resolution, work, occurrence, layer):
     valid = {}
     for family in resolution.requested:
         entries = entries_for(resolution, family)
-        if not entries:
+        # A family with only residual tiles is matched after joint QNN fusion.
+        if not entries and family in resolution.unavailable:
             candidates.append(
                 Candidate(
                     family, None, None, (Rejection("unavailable", resolution.unavailable[family]),)

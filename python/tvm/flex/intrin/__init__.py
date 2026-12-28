@@ -27,5 +27,6 @@ from .schema import (
     Layout,
     Operation,
     Requirements,
+    ResidualKernel,
 )
 from .catalog import Catalog, builtin_catalog, load_catalog

@@ -190,6 +190,38 @@ class Requirements(Record):
 
 
 @dataclass(frozen=True)
+class ResidualKernel(Record):
+    """Data-only tile for a two-input, signed, independently rescaled residual.
+
+    The provider ID is resolved by the caller. A profile cannot supply executable
+    code. Both read operands and the result are contiguous and may be unaligned.
+    """
+
+    id: str
+    family: str
+    provider: str
+    lanes: int
+    requirements: Requirements = Requirements(kinds=("c",), runtimes=("crt",))
+    operation: str = "quantized_add"
+    dtype: str = "int8"
+    rounding: str = "tflite_double"
+    abi: str = "c_ptr_ptr_out"
+
+    def _check(self):
+        for field in ("id", "family", "provider"):
+            identifier(getattr(self, field), field)
+        if self.lanes <= 1 or self.lanes > 2 ** 31 - 1:
+            raise ValueError("invalid residual tile width")
+        if (self.operation, self.dtype, self.rounding, self.abi) != (
+            "quantized_add",
+            "int8",
+            "tflite_double",
+            "c_ptr_ptr_out",
+        ):
+            raise ValueError("unsupported residual operation or ABI")
+
+
+@dataclass(frozen=True)
 class PIELoop(Record):
     """Elements per explicit loop body and the caller's opt-in HW loop budget."""
 
