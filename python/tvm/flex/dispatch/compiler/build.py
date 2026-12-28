@@ -45,6 +45,7 @@ class _Materializer:
         patch_epilogue=None,
         preflight=None,
         crt_schedules=None,
+        residual_providers=None,
     ):
         saved = {}
         if fixed is not None:
@@ -180,6 +181,16 @@ class _Materializer:
                         source = source_names[name]
                         crt_point = crt_schedules[source]
                         program = replay(ex, task, source, program, crt_point)
+                    elif (
+                        residual
+                        and crt_schedules is not None
+                        and source_names[name] in crt_schedules
+                    ):
+                        from .residual_space import replay as replay_residual
+
+                        source = source_names[name]
+                        crt_point = crt_schedules[source]
+                        program = replay_residual(ex, task, source, crt_point, residual_providers)
                     scheduled = _tir_digest(program)
                 elif choice:
                     program = replayed[choice.id]
@@ -379,6 +390,7 @@ def _build(
     patch_epilogue=None,
     preflight=None,
     crt_schedules=None,
+    residual_providers=None,
 ):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
@@ -411,6 +423,7 @@ def _build(
         patch_epilogue=patch_epilogue,
         preflight=preflight,
         crt_schedules=crt_schedules,
+        residual_providers=residual_providers,
     )
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)

@@ -92,7 +92,9 @@ def _requirements(extraction, manifest):
     return matched, tuple(launches), packed
 
 
-def verify_crt_candidate(extraction, tasks, case, *, protocol=None, mlf=None, schedules=None):
+def verify_crt_candidate(
+    extraction, tasks, case, *, protocol=None, mlf=None, schedules=None, residual_providers=None
+):
     """Build and check a concrete C/CRT model against independent reference outputs.
 
     Supply a Case in model argument order. Use the same task map as
@@ -113,7 +115,9 @@ def verify_crt_candidate(extraction, tasks, case, *, protocol=None, mlf=None, sc
     size = sum(b.nbytes for b in case.inputs + case.outputs)
     if protocol.max_argument_bytes is not None and size > protocol.max_argument_bytes:
         raise ValueError("argument storage exceeds the protocol limit")
-    factory = build_crt_candidate(extraction, tasks, schedules=schedules)
+    factory = build_crt_candidate(
+        extraction, tasks, schedules=schedules, residual_providers=residual_providers
+    )
     manifest = factory.flex_manifest
     matched, launches, packed = _requirements(extraction, manifest)
     with TemporaryDirectory(prefix="flex-crt-") as root:

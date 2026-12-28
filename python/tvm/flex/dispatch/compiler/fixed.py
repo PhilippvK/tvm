@@ -21,7 +21,7 @@ from dataclasses import replace
 from typing import Mapping
 
 
-def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None):
+def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None, residual_providers=None):
     """Check all calls and edges again before installing any fixed implementation."""
     from types import MappingProxyType
     from ..eligibility import check_variant
@@ -86,7 +86,20 @@ def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None):
 
         contractions = {t.id for t in study.tasks if "crt" in t.options}
         required = {source[s.calls[0]] for s in steps if s.task in contractions}
-        if not required or not isinstance(crt_schedules, Mapping) or set(crt_schedules) != required:
+        joins = {t.id for t in study.tasks if "crt_residual" in t.options}
+        optional = {source[s.calls[0]] for s in steps if s.task in joins}
+        if (
+            not isinstance(crt_schedules, Mapping)
+            or not crt_schedules
+            or not required <= set(crt_schedules) <= required | optional
+        ):
             raise ValueError("supply one native CRT schedule per selected contraction")
-        return _build(selected, None, {}, mod_name, crt_schedules=crt_schedules)
+        return _build(
+            selected,
+            None,
+            {},
+            mod_name,
+            crt_schedules=crt_schedules,
+            residual_providers=residual_providers,
+        )
     return build_default(selected, mod_name=mod_name)

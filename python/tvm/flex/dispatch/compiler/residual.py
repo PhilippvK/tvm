@@ -48,6 +48,17 @@ class CRTResidual(_Node):
 
 
 @dataclass(frozen=True)
+class ResidualArithmetic:
+    """Matched TIR constants in lhs, rhs, output order, with the final signed clip."""
+
+    multipliers: Tuple[int, int, int]
+    shifts: Tuple[int, int, int]
+    zero_points: Tuple[int, int, int]
+    left_shift: int
+    clip: Tuple[int, int]
+
+
+@dataclass(frozen=True)
 class ResidualReceipt(_Node):
     """Original operand order, quantization and placement of a closed join."""
 
@@ -276,19 +287,29 @@ def compose(pieces, calls, info, occurrences):
     return replace(pieces[0], function=mod["main"], arguments=tuple(operands), fusion=info)
 
 
+def inline_join(sch):
+    """Share the exact fused expression between fixed and native schedules."""
+    blocks = list(sch.get_child_blocks(sch.get_block("root")))
+    for block in blocks[:-1]:
+        sch.compute_inline(block)
+    return blocks[-1]
+
+
+def distribute(sch, loops, launch):
+    """Divide whole elements or tiles into disjoint slices on the CRT."""
+    flat = sch.fuse(*loops) if len(loops) > 1 else loops[0]
+    if launch:
+        sch.parallel(flat)
+        sch.annotate(flat, "tir.parallel_num_tasks", launch)
+    return flat
+
+
 def lower(ex, task, original):
     """One linear output loop. The CRT divides even odd lengths into disjoint slices."""
     if not ex.config.get("tir.tflite_double_rounding"):
         raise ValueError("stale residual rounding policy")
     spec = receipt(task)
     sch = tir.Schedule(original)
-    blocks = list(sch.get_child_blocks(sch.get_block("root")))
-    for block in blocks[:-1]:
-        sch.compute_inline(block)
-    loops = sch.get_loops(blocks[-1])
-    flat = sch.fuse(*loops) if len(loops) > 1 else loops[0]
+    flat = distribute(sch, sch.get_loops(inline_join(sch)), spec.launch)
     _require(int(sch.get(flat).extent) == prod(spec.shape))
-    if spec.launch:
-        sch.parallel(flat)
-        sch.annotate(flat, "tir.parallel_num_tasks", spec.launch)
     return sch.mod

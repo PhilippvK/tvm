@@ -23,7 +23,7 @@ Only the ordered OC loop and the disjoint output groups are scheduled. This
 keeps the private panel and the vector scatter's eight-channel dependence.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import isfinite
 from statistics import median
@@ -195,31 +195,14 @@ def replay(ex, task, call, program, point):
     return tvm.IRModule({"main": result["main"].without_attr(_CONTRACT)})
 
 
-@dataclass(frozen=True)
-class CRTSpace:
-    """A finite, deterministic context. Times in a TuningRecord are seconds."""
-
-    contract: str
-    context: ms.TuneContext
-    factors: tuple
-    launch: int
-    extent: int
-
-    def candidates(self):
-        schedules = self.context.generate_design_space()
-        if len(schedules) != len(self.factors):
-            raise ValueError("unexpected CRT design space")
-        return tuple(
-            _point(self.contract, factor, sch) for factor, sch in zip(self.factors, schedules)
-        )
+class _CRTRecords:
+    """Common database checks for finite native spaces, independent of the schedule rule."""
 
     def commit(self, db, point, run_secs):
         times = [float(v) for v in run_secs]
         if not times or not all(isfinite(x) and x > 0 for x in times):
             raise ValueError("CRT observations require positive measured times")
-        if point.factor not in self.factors:
-            raise ValueError("unproposed CRT factor")
-        _verify(self.context.mod, self.launch, self.extent, point)
+        self._verify(point)
         db.commit_tuning_record(
             ms.database.TuningRecord(
                 point.trace,
@@ -253,10 +236,8 @@ class CRTSpace:
             point = matches[0]
             if point.key in found:
                 raise ValueError("duplicate CRT measurement")
-            loaded = CRTSchedule(
-                point.contract, point.factor, point.program, point.key, point.mod, record.trace
-            )
-            _verify(self.context.mod, self.launch, self.extent, loaded)
+            loaded = replace(point, trace=record.trace)
+            self._verify(loaded)
             found[point.key] = (median(times), loaded)
         return tuple(sorted(found.values(), key=lambda x: (x[0], x[1].key)))
 
@@ -265,6 +246,30 @@ class CRTSpace:
         if not ranked:
             raise ValueError("missing matching CRT measurements")
         return ranked[0][1]
+
+
+@dataclass(frozen=True)
+class CRTSpace(_CRTRecords):
+    """A finite, deterministic context. Times in a TuningRecord are seconds."""
+
+    contract: str
+    context: ms.TuneContext
+    factors: tuple
+    launch: int
+    extent: int
+
+    def candidates(self):
+        schedules = self.context.generate_design_space()
+        if len(schedules) != len(self.factors):
+            raise ValueError("unexpected CRT design space")
+        return tuple(
+            _point(self.contract, factor, sch) for factor, sch in zip(self.factors, schedules)
+        )
+
+    def _verify(self, point):
+        if not isinstance(point, CRTSchedule) or point.factor not in self.factors:
+            raise ValueError("unproposed CRT factor")
+        return _verify(self.context.mod, self.launch, self.extent, point)
 
 
 def crt_space(ex, task_id, call, *, factors=(1, 2), seed=1):

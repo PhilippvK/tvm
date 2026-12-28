@@ -413,12 +413,16 @@ def make(call, occurrence, work, constants, spec, state):
     )
 
 
-def build_crt_candidate(extraction, tasks, *, mod_name="default", schedules=None):
-    """Build a dispatched path, optionally replaying a native trace per contraction.
+def build_crt_candidate(
+    extraction, tasks, *, mod_name="default", schedules=None, residual_providers=None
+):
+    """Build a dispatched path, optionally replaying native CRT schedules.
 
     Repeat a fused task ID for every original call it covers. When supplied,
-    schedules maps only the first source call of each CRT contraction to
-    the CRTSchedule returned by crt_space. Fixed controls omit schedules.
+    schedules maps the first source call of every selected CRT contraction to
+    its CRTSchedule. Closed joins optionally select a ResidualSchedule using
+    the same trusted residual_providers mapping as crt_residual_space.
+    Omitted joins retain their scalar lowering. Fixed controls omit schedules.
     """
     from .fixed import build_candidate
 
@@ -430,4 +434,13 @@ def build_crt_candidate(extraction, tasks, *, mod_name="default", schedules=None
         )
     ):
         raise ValueError("expected independent CRT contractions or residuals")
-    return build_candidate(extraction, tasks, "graph.crt", mod_name, crt_schedules=schedules)
+    if residual_providers is not None and schedules is None:
+        raise ValueError("residual providers require explicit schedule replay")
+    return build_candidate(
+        extraction,
+        tasks,
+        "graph.crt",
+        mod_name,
+        crt_schedules=schedules,
+        residual_providers=residual_providers,
+    )
