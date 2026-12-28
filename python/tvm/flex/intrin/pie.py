@@ -28,15 +28,17 @@ from .schema import Implementation, Kernel, PIELoop
 PROVIDERS = ("pie_dot_i8_v1", "pie_dot_i8_loop_v1", "pie_qacc_i8_v1")
 
 
-def qacc(k, lanes, *, reduction="update"):
+def qacc(k, lanes, *, reduction="update", loop=None):
     """Declare one K-by-16 broadcast contraction without materializing code.
 
     With channel lanes weights run along the inner dimension of a KN tile.
     With position lanes the local image panel is KM and weights stay NK.
     "initialize" overwrites all lanes and must cover the whole reduction.
     "update" accepts an existing accumulator, including a partial sum.
+    A PIELoop counts scalar products in its body, 16 per QACC step.
+    The default uses software control with eight steps and an exact tail.
     """
-    from .schema import ABI, Instruction, Layout, Operation, Requirements
+    from .schema import ABI, Codegen, Instruction, Layout, Operation, Requirements
 
     if type(k) is not int or not 1 <= k <= (2 ** 31 - 1) // (128 * 128):
         raise ValueError("QACC needs a positive K with signed INT32 dot products")
@@ -51,13 +53,26 @@ def qacc(k, lanes, *, reduction="update"):
     else:
         raise ValueError("QACC lanes must represent channels or positions")
     suffix = "_init" if reduction == "initialize" else ""
+    if loop is not None:
+        if not isinstance(loop, PIELoop):
+            raise ValueError("use a PIELoop for the QACC loop")
+        # Two resident register pairs are drained outside the loop.
+        trips = (k - 2) // (loop.body // 16)
+        if trips < 1:
+            raise ValueError("QACC reduction too short for the requested loop body")
+        if loop.mode == "hw" and trips > loop.limit:
+            raise ValueError("QACC hardware loop exceeds iteration limit")
+        suffix += f"_{loop.mode}{loop.body}"
     return Kernel(
         f"pie_i8_qacc_{lanes}{suffix}_k{k}",
         "pie",
         Instruction(op, layout),
         ABI("int8", "int8", "int32", "pointer", "void"),
         Implementation("pair", "pie_qacc_i8_v1"),
-        Requirements(kinds=("c",), runtimes=("crt",), extensions=("pie",)),
+        Requirements(
+            kinds=("c",), runtimes=("crt",), extensions=_extensions(loop) if loop else ("pie",)
+        ),
+        options=Codegen(pie=loop),
     )
 
 
@@ -227,6 +242,16 @@ def _assembly(loop, tail):
     yield ".option pop"
 
 
+def hardware_requirements():
+    """Make the compiler extension and runtime ownership explicit for either accumulator."""
+    yield "#if !defined(__riscv_xesploop)"
+    yield '#error "ESP32-P4 HW loops require xesploop"'
+    yield "#endif"
+    yield "#if !defined(TVM_FLEX_PIE_HWLOOP_ENTER) || !defined(TVM_FLEX_PIE_HWLOOP_LEAVE)"
+    yield '#error "Supply bounded HWLOOP state ownership on the executing core"'
+    yield "#endif"
+
+
 def loop_dot(entry):
     """Full-K signed dot with guarded operands and a modulo-2**32 update.
 
@@ -245,12 +270,7 @@ def loop_dot(entry):
     yield '#error "ESP32-P4 PIE requires an RV32 xespv2p1 or newer compiler"'
     yield "#endif"
     if loop.mode == "hw":
-        yield "#if !defined(__riscv_xesploop)"
-        yield '#error "ESP32-P4 HW loops require xesploop"'
-        yield "#endif"
-        yield "#if !defined(TVM_FLEX_PIE_HWLOOP_ENTER) || !defined(TVM_FLEX_PIE_HWLOOP_LEAVE)"
-        yield '#error "Supply bounded HWLOOP state ownership on the executing core"'
-        yield "#endif"
+        yield from hardware_requirements()
     yield "if ((((uintptr_t)a | (uintptr_t)b) & 15u) == 0) {"
     yield "  const int8_t *lhs = a, *rhs = b;"
     yield f"  unsigned left = {count}u;"

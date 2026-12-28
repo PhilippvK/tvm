@@ -179,7 +179,7 @@ def source_code(kernel, symbol, *, external=False):
     elif provider == "pie_qacc_i8_v1":
         from .qacc import generate
 
-        body = generate(kernel.instruction.op)
+        body = generate(kernel.instruction.op, kernel.options.pie)
     elif provider == "pie_dot_i8_loop_v1":
         from .pie import loop_dot
 

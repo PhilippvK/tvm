@@ -41,10 +41,13 @@ def _transfer(op):
         yield f"esp.{op}.qacc.{half}.128.ip %[p], {step}"
 
 
-def _instructions(k, count, tail, update):
+def _instructions(k, count, tail, update, steps, hardware):
+    if hardware:
+        # Preserve a linker alignment relocation before suppressing relaxation.
+        yield ".balign 4"
     yield ".option push"
     yield ".option norvc"
-    yield ".p2align 2"
+    yield ".option norelax" if hardware else ".p2align 2"
     yield "esp.zero.qacc"
     if update:
         yield from _transfer("ld")
@@ -53,11 +56,18 @@ def _instructions(k, count, tail, update):
     if k > 1:
         yield from _step(2, first=True)
     if count:
-        yield "1:"
-        for q in (0, 2) * 4:
+        yield "esp.lp.setup 0, %[count], 2f" if hardware else "1:"
+        for q in (0, 2) * (steps // 2):
             yield from _step(q)
-        yield "addi %[count], %[count], -1"
-        yield "bnez %[count], 1b"
+        if hardware:
+            # ESP-IDF #19025. Inclusive integer end, at least six 32-bit
+            # body instructions, no compressed or coprocessor instruction last.
+            if steps == 2:
+                yield "addi zero, zero, 0"
+            yield "2: addi zero, zero, 0"
+        else:
+            yield "addi %[count], %[count], -1"
+            yield "bnez %[count], 1b"
     for i in range(tail):
         yield from _step(2 * (i % 2))
     # Drain the last one or two resident taps without speculative loads.
@@ -68,11 +78,13 @@ def _instructions(k, count, tail, update):
     yield ".option pop"
 
 
-def generate(op):
+def generate(op, loop=None):
     """Only vector loads and QACC transfers need 16-byte alignment."""
     k = op.k
     update = op.reduction == "update"
-    count, tail = divmod(max(0, k - 2), 8)
+    steps = loop.body // 16 if loop else 8
+    hardware = loop is not None and loop.mode == "hw"
+    count, tail = divmod(max(0, k - 2), steps)
     vector, scalar = ("b", "a") if op.n == 16 else ("a", "b")
     yield f"const int8_t* vector = {vector};"
     yield f"const int8_t* scalar = {scalar};"
@@ -80,6 +92,10 @@ def generate(op):
     yield "#if !defined(__riscv_xespv) || __riscv_xespv < 2001000 || __riscv_xlen != 32"
     yield '#error "ESP32-P4 PIE needs RV32 xespv2p1 or newer"'
     yield "#endif"
+    if hardware:
+        from .pie import hardware_requirements
+
+        yield from hardware_requirements()
     yield "if ((((uintptr_t)vector | (uintptr_t)acc) & 15u) == 0) {"
     # PIE encodes only x8..x15 and x24..x31 for its addressing operands.
     # Use distinct call-clobbered registers, even under high register pressure.
@@ -89,14 +105,18 @@ def generate(op):
     yield '  register unsigned one __asm__("x28") = 1u;'
     if count:
         yield f"  unsigned count = {count}u;"
+    if hardware:
+        yield "  TVM_FLEX_PIE_HWLOOP_ENTER();"
     yield "  __asm__ volatile("
-    for insn in _instructions(k, count, tail, update):
+    for insn in _instructions(k, count, tail, update, steps, hardware):
         yield f'    "{insn}\\n\\t"'
     outputs = '[v] "+&r"(v), [s] "+&r"(s), [p] "+&r"(p)'
     if count:
         outputs += ', [count] "+&r"(count)'
     yield "    : " + outputs
     yield '    : [one] "r"(one) : "memory");'
+    if hardware:
+        yield "  TVM_FLEX_PIE_HWLOOP_LEAVE();"
     yield "  return;"
     yield "}"
     yield "#endif"

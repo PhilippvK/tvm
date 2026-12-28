@@ -43,7 +43,7 @@ def implementation_checks(entry):
     """Distinguish expressible descriptors from the exact contracts of compiled providers."""
     op = entry.instruction.op
     provider = entry.implementation.provider
-    if entry.options.pie is not None and provider != "pie_dot_i8_loop_v1":
+    if entry.options.pie is not None and provider not in ("pie_dot_i8_loop_v1", "pie_qacc_i8_v1"):
         yield Rejection("options", "PIE loop options require the corresponding generator")
     if provider in ("x60_panel_v1", "x60_import_v1"):
         from .x60 import panel_for
@@ -59,7 +59,12 @@ def implementation_checks(entry):
         from .pie import qacc
 
         try:
-            template = qacc(op.k, "channels" if op.m == 1 else "positions", reduction=op.reduction)
+            template = qacc(
+                op.k,
+                "channels" if op.m == 1 else "positions",
+                reduction=op.reduction,
+                loop=entry.options.pie,
+            )
         except ValueError as err:
             yield Rejection("shape", str(err))
             return
