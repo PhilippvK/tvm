@@ -101,7 +101,7 @@ def test_wrong_crt_history(tmp_path):
             alt.best(db)
         with pytest.raises(ValueError):
             fc.build_crt_candidate(other, other_mapping, schedules={"call0": a})
-    for factors in ([5], [0], [1, 1], [], [True], [3]):
+    for factors in ([5], [0], [1, 1], [], [True], [7]):
         with pytest.raises(ValueError):
             fc.crt_space(ex, t.id, "call0", factors=factors)
 
@@ -136,3 +136,9 @@ def test_xacc_dense_schedule_and_stale_record(tmp_path):
     db.commit_tuning_record(wrong)
     with pytest.raises(ValueError, match="unmatched"):
         sp.best(db)
+
+
+def test_policy_can_select_any_exact_oc_factor(tmp_path):
+    ex, t, mapping, x, y = layer(tmp_path)
+    (point,) = fc.crt_space(ex, t.id, "call0", factors=(3,)).candidates()
+    compiled(tmp_path, fc.build_crt_candidate(ex, mapping, schedules={"call0": point}), x, y, 2)

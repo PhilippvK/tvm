@@ -20,7 +20,7 @@
 The Relay task fixes the compute, packing, provider and numerical contract.
 The second workload is the actual AOT TIR, including the imported C kernel.
 Only the ordered OC loop and the disjoint output groups are scheduled. This
-keeps the private panel and the vector scatter's eight-channel dependence.
+keeps the private panel and the output transform's channel dependence.
 """
 
 from dataclasses import dataclass, replace
@@ -35,7 +35,6 @@ from ..model import _digest
 from .crt_lower import lower
 from .extraction import _tir_digest
 
-_FACTORS = (1, 2, 4, 8)
 _CONTRACT = "flex.crt_contract"
 
 
@@ -171,7 +170,7 @@ def _verify(mod, launch, extent, point):
     if not isinstance(point, CRTSchedule) or point.contract != str(mod["main"].attrs[_CONTRACT]):
         raise ValueError("wrong CRT schedule contract")
     factor = point.factor
-    if type(factor) is not int or factor not in _FACTORS or extent % factor:
+    if type(factor) is not int or factor < 1 or extent % factor:
         raise ValueError("unsupported CRT factor")
     expected = _point(point.contract, factor, _apply(tir.Schedule(mod, seed=1), launch, factor))
     if (
@@ -285,9 +284,9 @@ def crt_space(ex, task_id, call, *, factors=(1, 2), seed=1):
     if (
         not factors
         or len(set(factors)) != len(factors)
-        or any(type(f) is not int or f not in _FACTORS or extent % f for f in factors)
+        or any(type(f) is not int or f < 1 or extent % f for f in factors)
     ):
-        raise ValueError("use distinct exact OC factors from 1, 2, 4 and 8")
+        raise ValueError("use distinct positive factors dividing the output loop")
 
     def schedules(sch):
         # Schedule::Copy in 0.18 omits references below legacy Allocate/Let
