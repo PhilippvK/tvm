@@ -101,3 +101,15 @@ def test_only_c_tail_padding_is_allowed(monkeypatch):
         check(33, 17, b"W")
     with pytest.raises(ValueError, match="offline"):
         check(32, 17, bytes(4))
+
+
+def test_named_aot_output_is_checked_against_relay(tmp_path):
+    """The TFLite frontend can preserve the classifier's actual output name."""
+    from test_crt_qnn import crt, dense_chain, graph
+
+    mod, x, y = dense_chain()
+    mod["main"] = mod["main"].with_attr("output_tensor_names", ["Identity_int8"])
+    ex = graph(tmp_path, mod, crt())
+    _, tasks = choose(ex)
+    checked = v.verify_crt_candidate(ex, tasks, v.Case((x,), (y,)))
+    assert checked.crt.outputs == ("Identity_int8",)

@@ -249,18 +249,19 @@ def link(study, factory, matched, archive):
 def link_package(base, factory, matched, archive, case, protocol, packed, *, launches=None):
     """Audit the exported physical model. Only fixed candidates simulate parallel launches."""
     from tvm.micro import export_model_library_format
+    from tvm.micro.model_library_format import _get_outputs_from_ret_type
 
     export_model_library_format(factory, archive)
     root = Path(archive).parent
     functions = _metadata(archive, root)
     (main,) = functions["main"]
     # MLF JSON object keys are sorted. The model signature determines the ABI.
-    inputs = tuple(p.name_hint for p in base._typed["main"].params)
-    outputs = (
-        ("output",)
-        if len(case.outputs) == 1
-        else tuple(f"output{i}" for i in range(len(case.outputs)))
-    )
+    signature = base._typed["main"]
+    inputs = tuple(p.name_hint for p in signature.params)
+    declared = (signature.attrs or {}).get("output_tensor_names")
+    outputs = tuple(map(str, _get_outputs_from_ret_type(signature.checked_type.ret_type, declared)))
+    if len(outputs) != len(case.outputs) or (declared and len(declared) != len(outputs)):
+        raise ValueError("unexpected CRT output count")
     if len(inputs) != len(case.inputs):
         raise ValueError("unexpected CRT inputs")
     _ports(main["inputs"], inputs, case.inputs, "inputs")
