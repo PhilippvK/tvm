@@ -142,7 +142,7 @@ def _compile(root, interface, case, protocol, launches=None):
 
         # Use the generated portable branch and bind our callbacks locally
         # even if the Python process already loaded another TVM runtime.
-        cmd[1:1] = ["-DTVM_FLEX_PIE_PORTABLE_TEST=1", "-Wl,-Bsymbolic"]
+        cmd[1:1] = ["-DTVM_FLEX_REFERENCE_IMPL=1", "-Wl,-Bsymbolic"]
         shim = launch_shim(shim, launches)
     result = subprocess.run(
         cmd,

@@ -24,16 +24,16 @@ _TAG = "flex_cpu.packed_dense"
 _POSITION_TAG = "flex_cpu.packed_positions"
 
 
-def _positions(data, weight, m, n, k, reduction, attrs):
-    """Expose the transposed activation panel and a contiguous 16-position result."""
+def _positions(data, weight, m, n, k, reduction, attrs, lanes):
+    """Expose the transposed activation panel and a contiguous position tile."""
     panel = te.compute(
-        (m // 16, reduction, 16),
-        lambda g, r, p: data[16 * g + p, r],
+        (m // lanes, reduction, lanes),
+        lambda g, r, p: data[lanes * g + p, r],
         name="flex_positions",
     )
     r = te.reduce_axis((0, reduction), "r")
     values = te.compute(
-        (m // 16, n, 16),
+        (m // lanes, n, lanes),
         lambda g, j, p: te.sum(
             panel[g, r, p].astype("int32") * weight[j, r // k, 0, r % k].astype("int32"), axis=r
         ),
@@ -42,7 +42,7 @@ def _positions(data, weight, m, n, k, reduction, attrs):
     )
     return te.compute(
         (m, n),
-        lambda i, j: values[i // 16, j, i % 16],
+        lambda i, j: values[i // lanes, j, i % lanes],
         name="flex_scatter_positions",
         tag=_POSITION_TAG,
         attrs=attrs,
@@ -84,7 +84,7 @@ def packed_dense(data, weight, state, entry_id):
         "flex.runtime": state.runtime.mode,
     }
     if kernel.instruction.layout.lhs_order == "km":
-        return _positions(data, weight, m, blocks, k, reduction, attrs)
+        return _positions(data, weight, m, blocks, k, reduction, attrs, op.m)
     r = te.reduce_axis((0, reduction), "r")
 
     def compute(i, j):

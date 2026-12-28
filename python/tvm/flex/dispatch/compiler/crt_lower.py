@@ -21,24 +21,24 @@ import tvm
 from tvm import relay, tir
 
 from ...intrin.artifact import artifact
-from .crt import ACC_WORDS, packed, validate
+from .crt import packed, validate
 
 _PREFIX = """
-#ifndef TVM_FLEX_CRT_ALIGN16
-#define TVM_FLEX_CRT_ALIGN16
+#ifndef TVM_FLEX_CRT_ALIGN{a}
+#define TVM_FLEX_CRT_ALIGN{a}
 #include <stdint.h>
-static inline int32_t flex_crt_prefix16(int8_t* p) {
-  return (int32_t)((0u - (uintptr_t)p) & 15u);
-}
+static inline int32_t flex_crt_prefix{a}(int8_t* p) {{
+  return (int32_t)((0u - (uintptr_t)p) & {mask}u);
+}}
 #endif
 """
 
 _ACC_PREFIX = """
-#ifndef TVM_FLEX_CRT_ACC16
-#define TVM_FLEX_CRT_ACC16
-static inline int32_t flex_crt_acc16(int32_t* p) {
-  return (int32_t)(((0u - (uintptr_t)p) & 15u) >> 2);
-}
+#ifndef TVM_FLEX_CRT_ACC{a}
+#define TVM_FLEX_CRT_ACC{a}
+static inline int32_t flex_crt_acc{a}(int32_t* p) {{
+  return (int32_t)(((0u - (uintptr_t)p) & {mask}u) >> 2);
+}}
 #endif
 """
 
@@ -244,9 +244,9 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
                     )
                 index = base + ch
                 if lane is not None:
-                    if g.rows % 16:
+                    if g.rows % g.width:
                         value = tir.if_then_else(row < g.rows, value, tir.const(pad, "int8"))
-                    index = index * 16 + lane
+                    index = index * g.width + lane
                 patch[prefix + index] = value
 
         taps(row, out, write)
@@ -301,7 +301,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             prefix = ib.let(
                 "offset",
                 tir.call_pure_extern(
-                    "int32", "flex_crt_prefix16", patch.asobject().access_ptr("r")
+                    "int32", f"flex_crt_prefix{g.alignment}", patch.asobject().access_ptr("r")
                 ),
             )
             if not g.depthwise:
@@ -329,17 +329,17 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             if finish:
                 result[dest] = finish(accumulator[index], dest)
 
-    def zip_panel(group, panel, prefix):
-        from ...intrin.pie_tile import pack_symbol
+    def pack_panel(group, panel, prefix):
+        stage = g.gather
 
         # A negative offset selects the constant pad row. Compute each
         # position separately so a group can cross rows and batch boundaries.
-        def pack_eight(ry, rx, _batch, _iy, _ix, base, _valid):
-            with ib.for_range(0, channels // 16, name="chunk") as chunk:
-                with ib.for_range(0, 2, name="half") as half:
-                    first = group * 16 + half * 8
+        def pack_group(ry, rx, _batch, _iy, _ix, base, _valid):
+            with ib.for_range(0, channels // stage.columns, name="chunk") as chunk:
+                with ib.for_range(0, g.width // stage.rows, name="half") as half:
+                    first = group * g.width + half * stage.rows
                     offsets = []
-                    for lane in range(8):
+                    for lane in range(stage.rows):
                         row = first + lane
                         valid = row < g.rows
                         if g.dense:
@@ -348,88 +348,92 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
                             batch, iy, ix, inside = position(row, ry, rx)
                             valid = tir.all(valid, inside)
                             source = ((batch * ih + iy) * iw + ix) * channels
-                        offsets.append(tir.if_then_else(valid, source + chunk * 16, -1))
-                    start = prefix + (base + chunk * 16) * 16 + half * 8
+                        offsets.append(tir.if_then_else(valid, source + chunk * stage.columns, -1))
+                    start = prefix + (base + chunk * stage.columns) * g.width + half * stage.rows
                     ib.emit(
                         tir.call_extern(
                             "void",
-                            pack_symbol(pad),
+                            stage.function(pad),
                             x.access_ptr("r"),
                             panel.asobject().access_ptr("w", offset=start),
                             *offsets,
                         )
                     )
 
-        taps(group * 16, None, pack_eight)
+        taps(group * g.width, None, pack_group)
 
-    def qacc_tile(group):
-        """One output row with OC16 weights or 16 rows sharing one output channel."""
-        oc16 = g.lanes == "channels"
+    def broadcast_tile(group):
+        """Broadcast either the input at one position or the weight for one channel."""
+        channel_lanes = g.lanes == "channels"
         if spec.method == "local":
-            panel = ib.allocate(
-                "int8", g.private - 4 * ACC_WORDS - g.output_tile, name="panel", scope="global"
-            )
+            panel = ib.allocate("int8", g.panel_bytes, name="panel", scope="global")
             prefix = ib.let(
                 "offset",
                 tir.call_pure_extern(
-                    "int32", "flex_crt_prefix16", panel.asobject().access_ptr("r")
+                    "int32", f"flex_crt_prefix{g.alignment}", panel.asobject().access_ptr("r")
                 ),
             )
-            if oc16:
+            if channel_lanes:
                 gather(group, None, panel, prefix)
-            elif spec.pack_input:
-                zip_panel(group, panel, prefix)
+            elif g.gather:
+                pack_panel(group, panel, prefix)
             else:
-                with ib.for_range(0, 16, name="position") as p:
-                    gather(group * 16 + p, None, panel, prefix, p)
+                with ib.for_range(0, g.width, name="position") as p:
+                    gather(group * g.width + p, None, panel, prefix, p)
             lhs = panel.asobject().access_ptr("r", offset=prefix)
         else:
-            # Only dense and unpadded 1x1 OC16 have a contiguous input vector.
+            # Only dense and unpadded 1x1 channel tiles have a contiguous input vector.
             if g.dense:
                 offset = group * g.channels
             else:
                 y = group // (oh * ow) * ih + group // ow % oh * sy
                 offset = (y * iw + group % ow * sx) * c
             lhs = x.access_ptr("r", offset=offset)
-        acc = ib.allocate("int32", ACC_WORDS, name="acc", scope="global")
+        acc = ib.allocate("int32", g.accumulator_words, name="acc", scope="global")
         base = ib.let(
             "acc_base",
-            tir.call_pure_extern("int32", "flex_crt_acc16", acc.asobject().access_ptr("r")),
+            tir.call_pure_extern(
+                "int32", f"flex_crt_acc{g.alignment}", acc.asobject().access_ptr("r")
+            ),
         )
         if g.output_tile:
             slab = ib.allocate("int8", g.output_tile, name="slab", scope="global").asobject()
             start = ib.let(
                 "slab_offset",
-                tir.call_pure_extern("int32", "flex_crt_prefix16", slab.access_ptr("r")),
+                tir.call_pure_extern(
+                    "int32", f"flex_crt_prefix{g.alignment}", slab.access_ptr("r")
+                ),
             )
-        width = 16 if oc16 else 1
+        width = g.width if channel_lanes else 1
         with ib.for_range(0, g.outputs // width, name="oc") as oc:
             if not fresh:
-                with ib.for_range(0, 16, name="zero") as i:
+                with ib.for_range(0, g.width, name="zero") as i:
                     acc[base + i] = tir.const(0, "int32")
             rhs = b.access_ptr("r", offset=oc * width * g.reduction)
             dst = acc.asobject().access_ptr("w" if fresh else "rw", offset=base)
             ib.emit(tir.call_extern("void", dot.symbol, lhs, rhs, dst))
-            if spec.lane_epilogue:
-                output = group * 16 * g.outputs + oc
+            if g.epilogue:
+                stage = g.epilogue
+                columns = stage.columns
+                output = group * g.width * g.outputs + oc
                 if g.output_tile:
-                    block = slab.access_ptr("w", offset=start + oc % 8 * 16)
+                    block = slab.access_ptr("w", offset=start + oc % columns * g.width)
                     ib.emit(
                         tir.call_extern(
                             "void",
-                            "flex_pie_vector16",
+                            stage.symbol,
                             acc.asobject().access_ptr("rw", offset=base),
                             block,
                             *finish(oc),
                         )
                     )
-                    with ib.if_scope(oc % 8 == 7):
+                    with ib.if_scope(oc % columns == columns - 1):
                         ib.emit(
                             tir.call_extern(
                                 "void",
-                                "flex_pie_scatter8",
+                                stage.scatter,
                                 slab.access_ptr("r", offset=start),
-                                data[-1].access_ptr("w", offset=output - 7),
+                                data[-1].access_ptr("w", offset=output - (columns - 1)),
                                 g.outputs,
                             )
                         )
@@ -437,7 +441,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
                     ib.emit(
                         tir.call_extern(
                             "void",
-                            "flex_pie_hoisted16",
+                            stage.symbol,
                             acc.asobject().access_ptr("r", offset=base),
                             data[-1].access_ptr("w", offset=output),
                             g.outputs,
@@ -445,14 +449,14 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
                         )
                     )
                 return
-            with ib.for_range(0, 16, name="lane") as lane:
-                row = group if oc16 else group * 16 + lane
-                out = oc * 16 + lane if oc16 else oc
+            with ib.for_range(0, g.width, name="lane") as lane:
+                row = group if channel_lanes else group * g.width + lane
+                out = oc * g.width + lane if channel_lanes else oc
                 dest = (row, out) if g.dense else (row // (oh * ow), row // ow % oh, row % ow, out)
                 value = acc[base + lane]
                 if finish:
                     value = finish(value, dest)
-                if not oc16 and g.rows % 16:
+                if not channel_lanes and g.rows % g.width:
                     with ib.if_scope(row < g.rows):
                         result[dest] = value
                 else:
@@ -461,7 +465,7 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
     kind = "parallel" if spec.launch else "serial"
     with ib.for_range(0, g.iterations, name="row", kind=kind) as row:
         if g.lanes:
-            qacc_tile(row)
+            broadcast_tile(row)
         else:
             scalar_row(row)
     body = ib.get()
@@ -476,20 +480,18 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             body.body,
             annotations={"tir.parallel_num_tasks": spec.launch},
         )
-    transforms = ""
-    if spec.pack_input or spec.lane_epilogue:
-        from ...intrin import pie_tile
+    # Resolve only the transformations selected in the physical plan.
+    transforms = []
+    if g.gather or g.epilogue:
+        from ...intrin.library import helper
 
-        if spec.pack_input or g.output_tile:
-            transforms += pie_tile.transpose()
-        if spec.pack_input:
-            transforms += pie_tile.pack(pad)
-        if spec.lane_epilogue:
-            transforms += pie_tile.epilogue(vector=bool(g.output_tile))
+        definitions = [helper(stage, pad) for stage in (g.gather, g.epilogue) if stage]
+        transforms = list(dict.fromkeys(common for common, _ in definitions))
+        transforms.extend(source for _, source in definitions)
     payload = (
-        (_PREFIX if g.private else "")
-        + (_ACC_PREFIX if g.lanes else "")
-        + transforms
+        (_PREFIX.format(a=g.alignment, mask=g.alignment - 1) if g.private else "")
+        + (_ACC_PREFIX.format(a=g.alignment, mask=g.alignment - 1) if g.lanes else "")
+        + "".join(transforms)
         + (dot.source if dot else "")
     )
     if payload:

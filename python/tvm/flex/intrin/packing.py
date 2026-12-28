@@ -33,14 +33,14 @@ def _check(array, kernel, rank):
         if kernel.implementation.provider in ("ime1_gemm_i8_v1", "x60_panel_v1", "x60_import_v1")
         else Layout()
     )
-    if kernel.implementation.provider == "pie_qacc_i8_v1":
+    if kernel.instruction.layout.rhs_order == "kn" or kernel.instruction.layout.lhs_order == "km":
         from .match import implementation_checks
 
         if list(implementation_checks(kernel)):
-            raise ValueError("invalid QACC packing contract")
+            raise ValueError("invalid broadcast packing contract")
         reduction = array.shape[1] * (array.shape[3] if rank == 4 else 1)
         if op.reduction == "initialize" and reduction != op.k:
-            raise ValueError("fresh QACC weights require exactly one K tile")
+            raise ValueError("fresh broadcast weights require exactly one K tile")
         # A KN tile is a sequence of K contiguous output-channel vectors.
         # Keep Relay's [N/n,K/k,n,k] type by using storage tiles of k=1.
         layout = kernel.instruction.layout

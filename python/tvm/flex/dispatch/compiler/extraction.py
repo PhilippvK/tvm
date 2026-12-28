@@ -170,12 +170,13 @@ def _bind(
         execution = bind(assessment.resolution, resources, impl.residual)
         options["crt_residual"] = impl.residual.to_dict()
     if impl.crt:
-        from .crt import bind
+        from .crt import bind, contract
 
         work = assessment.report.workloads[occurrence.workload_id]
         execution, private = bind(assessment.resolution, resources, work, impl.crt)
         kernel = impl.crt.kernel
         options["crt"] = impl.crt.to_dict()
+        options["crt_plan"] = contract(assessment.resolution, work, impl.crt)[0].summary()
         if impl.crt.lane_epilogue and not expr.fusion:
             raise ValueError("lane requantization requires a fused QNN contraction")
         if expr.fusion:

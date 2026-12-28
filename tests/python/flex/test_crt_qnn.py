@@ -24,6 +24,7 @@ import pytest
 import tvm
 from tvm import relay
 from tvm.flex.dispatch import compiler as fc
+from leaf_fixtures import sweep
 
 from qnn_fixtures import COVER, DOUBLE, FUSE, dense_chain
 from crt_fixtures import K16, code, compiled, extract, rows, widths
@@ -189,21 +190,21 @@ def test_qnn_pie_menu_is_opt_in():
 
     mod, _, _ = conv(3, 3, 1, (1, 1, 1, 1), -128)
     report = flex.describe(flex.Model(mod, {}))
-    assert not fc.pie_menu(report, workers=2, scratch_bytes=2048).per_call
-    menu = fc.pie_menu(report, workers=2, scratch_bytes=2048, direct_qnn=True, packed_controls=True)
+    assert not sweep(report, workers=2, scratch_bytes=2048).per_call
+    menu = sweep(report, workers=2, scratch_bytes=2048, direct_qnn=True, packed_controls=True)
     (key,) = menu.per_call
     choices = menu.per_call[key]
     assert len(choices) == 12 and all(i.qnn == "direct" and not i.fuse for i in choices)
     assert len(menu.points) == 72
     for point in menu.points:
-        if point.method == "direct" and point.mode != "c":
+        if point.method == "direct" and point.kind != "scalar":
             assert point.reason == "channel"
     assert all(c.crt.pack_weights for c in choices if c.crt.method == "direct")
     assert all(c.crt.pack_weights is None for c in choices if c.crt.method == "local")
     with pytest.raises(ValueError):
-        fc.pie_menu(report, direct_qnn="no")
+        sweep(report, direct_qnn="no")
     with pytest.raises(ValueError):
-        fc.pie_menu(report, packed_controls=1)
+        sweep(report, packed_controls=1)
 
 
 @pytest.mark.parametrize(
@@ -214,7 +215,7 @@ def test_shared_weight_rows(tmp_path, channels, kernel, stride, pad):
     from tvm.flex.dispatch import Resources
 
     mod, x, expected = conv(channels, kernel, stride, pad, -17)
-    scalar = fc.CRTContraction("direct", 2, None, pack_weights=True)
+    scalar = fc.CRTContraction("direct", 2, None, pack_weights=True, alignment=16)
     assert "pack_weights" not in fc.CRTContraction("direct").to_dict()
     assert fc.CRTContraction(**scalar.to_dict()) == scalar
     with pytest.raises(ValueError):

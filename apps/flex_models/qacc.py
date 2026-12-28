@@ -88,7 +88,7 @@ def generate(op, loop=None):
     vector, scalar = ("b", "a") if op.n == 16 else ("a", "b")
     yield f"const int8_t* vector = {vector};"
     yield f"const int8_t* scalar = {scalar};"
-    yield "#if !defined(TVM_FLEX_PIE_PORTABLE_TEST) || defined(__riscv)"
+    yield "#if !defined(TVM_FLEX_REFERENCE_IMPL) || defined(__riscv)"
     yield "#if !defined(__riscv_xespv) || __riscv_xespv < 2001000 || __riscv_xlen != 32"
     yield '#error "ESP32-P4 PIE needs RV32 xespv2p1 or newer"'
     yield "#endif"

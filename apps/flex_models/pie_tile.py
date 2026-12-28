@@ -60,7 +60,7 @@ def transpose():
 #include <stdint.h>
 static inline __attribute__((always_inline)) void flex_pie_zip8x16(
     int8_t* dst, int32_t stride, {rows}) {{
-#if !defined(TVM_FLEX_PIE_PORTABLE_TEST) || defined(__riscv)
+#if !defined(TVM_FLEX_REFERENCE_IMPL) || defined(__riscv)
   if ((({addresses}) & 15u) == 0 && (((uintptr_t)dst | (uintptr_t)stride) & 7u) == 0) {{
     __asm__ volatile(
 {_asm(_zip_instructions())}
@@ -159,7 +159,7 @@ def _narrow():
 def _vector():
     outputs = ", ".join(f'[t{i}] "=&r"(t{i})' for i in range(8))
     return f"""
-#if !defined(TVM_FLEX_PIE_PORTABLE_TEST) || defined(__riscv)
+#if !defined(TVM_FLEX_REFERENCE_IMPL) || defined(__riscv)
   if ((((uintptr_t)acc | (uintptr_t)out) & 15u) == 0) {{
     int32_t t0,t1,t2,t3,t4,t5,t6,t7;
     __asm__ volatile(

@@ -100,7 +100,7 @@ def verify_crt_candidate(
     Supply a Case in model argument order. Use the same task map as
     build_crt_candidate, repeating a fused task for all covered calls. Optionally
     provide all native CRT schedules keyed by their source call. Link
-    the real AOT package on the host with portable PIE bodies and explicit
+    the real AOT package on the host with portable reference bodies and explicit
     worker callbacks. This cannot verify ISA execution or actual placement.
     No timing or tuning record is produced. Export only a checked archive.
     """

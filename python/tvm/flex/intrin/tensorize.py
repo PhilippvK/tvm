@@ -94,29 +94,30 @@ def _matrix_description(op):
 
 
 def _broadcast_description(op):
-    """A K-vector times contiguous groups of sixteen independent signed lanes."""
+    """A K-vector times contiguous groups of independent signed lanes."""
     k = op.k
-    channels = op.n == 16
+    channels = op.n > 1
+    width = max(op.m, op.n)
     fresh = op.reduction == "initialize"
     with IRBuilder() as builder:
         with T.prim_func():
             T.func_name("desc")
-            a = T.arg("a", T.Buffer((k,) if channels else (k, 16), op.lhs, offset_factor=1))
+            a = T.arg("a", T.Buffer((k,) if channels else (k, width), op.lhs, offset_factor=1))
             # Retain Relay's trailing unit axis for KN weights. This avoids
             # an external buffer remap and an IndexMap in the replay trace.
-            b = T.arg("b", T.Buffer((k, 16, 1) if channels else (k,), op.rhs, offset_factor=1))
-            c = T.arg("c", T.Buffer((16,), op.accumulator, offset_factor=1))
+            b = T.arg("b", T.Buffer((k, width, 1) if channels else (k,), op.rhs, offset_factor=1))
+            c = T.arg("c", T.Buffer((width,), op.accumulator, offset_factor=1))
             with T.block("root"):
-                partial = [] if fresh else [c[0:16]]
+                partial = [] if fresh else [c[0:width]]
                 if channels:
-                    T.reads(*partial, a[0:k], b[0:k, 0:16, 0])
+                    T.reads(*partial, a[0:k], b[0:k, 0:width, 0])
                 else:
-                    T.reads(*partial, a[0:k, 0:16], b[0:k])
-                T.writes(c[0:16])
+                    T.reads(*partial, a[0:k, 0:width], b[0:k])
+                T.writes(c[0:width])
                 taps = T.serial(k) if k > 1 or fresh else nullcontext(0)
-                with T.serial(16) as j, taps as r:
+                with T.serial(width) as j, taps as r:
                     with T.block("update"):
-                        vj = T.axis.spatial(16, j)
+                        vj = T.axis.spatial(width, j)
                         vr = T.axis.reduce(k, r) if k > 1 or fresh else 0
                         left = a[vr] if channels else a[vr, vj]
                         right = b[vr, vj, 0] if channels else b[vr]
@@ -134,7 +135,7 @@ def _broadcast_description(op):
 
 
 def _tile_description(kernel):
-    if kernel.implementation.provider == "pie_qacc_i8_v1":
+    if kernel.instruction.layout.rhs_order == "kn" or kernel.instruction.layout.lhs_order == "km":
         return _broadcast_description(kernel.instruction.op)
     return _description(kernel.instruction.op)
 
@@ -217,9 +218,9 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
 
 
 def _zero_tile(region):
-    """Canonical serial zero loop lifted by Blockize for one QACC output slice."""
+    """Canonical serial zero loop lifted by Blockize for one output slice."""
     dtype = region.region[-1].min.dtype
-    zero, lanes = tir.const(0, dtype), tir.const(16, dtype)
+    zero, lanes = tir.const(0, dtype), tir.const(int(region.region[-1].extent), dtype)
     i, v = tir.Var("i", dtype), tir.Var("v", dtype)
     indices = [r.min for r in region.region]
     indices[-1] += v
@@ -232,7 +233,7 @@ def _zero_tile(region):
     return tir.For(i, zero, lanes, tir.ForKind.SERIAL, tir.BlockRealize([i], True, block))
 
 
-def _overwrites_tile(block, impl):
+def _overwrites_tile(block, impl, width):
     """Match the actual call, destination region and initializer, independent of names."""
     if len(block.match_buffers) != 3 or len(block.reads) != 2 or len(block.writes) != 1:
         return False
@@ -242,7 +243,7 @@ def _overwrites_tile(block, impl):
         not output.region
         or output.buffer.dtype != "int32"
         or any(not isinstance(r.extent, tir.IntImm) for r in output.region)
-        or [int(r.extent) for r in output.region] != [1] * (len(output.region) - 1) + [16]
+        or [int(r.extent) for r in output.region] != [1] * (len(output.region) - 1) + [width]
         or not ir.structural_equal(regions, [*block.reads, output])
         or any(r.buffer.data.same_as(output.buffer.data) for r in block.reads)
         or any(
@@ -269,17 +270,16 @@ def remove_overwritten_init(mod, binding):
     Keep the raw trace replayable and refuse any unexpected call or zero loop.
     """
     kernel = binding.kernel
-    if (
-        kernel.implementation.provider != "pie_qacc_i8_v1"
-        or kernel.instruction.op.reduction != "initialize"
-    ):
+    if kernel.instruction.op.reduction != "initialize":
         return mod
     _, impl = _pair(binding)
     matched = 0
 
     def rewrite(block):
         nonlocal matched
-        if block.init is None or not _overwrites_tile(block, impl):
+        if block.init is None or not _overwrites_tile(
+            block, impl, max(kernel.instruction.op.m, kernel.instruction.op.n)
+        ):
             return None
         matched += 1
         return tir.Block(
@@ -296,7 +296,7 @@ def remove_overwritten_init(mod, binding):
     fn = mod["main"]
     body = tir.stmt_functor.ir_transform(fn.body, None, rewrite, ["tir.Block"])
     if matched != 1:
-        raise ValueError("expected one complete initializing QACC tile")
+        raise ValueError("expected one complete initializing broadcast tile")
     result = mod.clone()
     result.update_func(result.get_global_var("main"), fn.with_body(body))
     return result

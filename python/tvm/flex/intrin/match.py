@@ -53,8 +53,6 @@ def implementation_checks(entry):
         return
     if entry.options.loop is not None:
         yield Rejection("options", "explicit reduction loops require a declared leaf")
-    if entry.options.pie is not None and provider not in ("pie_dot_i8_loop_v1", "pie_qacc_i8_v1"):
-        yield Rejection("options", "PIE loop options require the corresponding generator")
     if provider in ("x60_panel_v1", "x60_import_v1"):
         from .x60 import panel_for
 
@@ -65,29 +63,6 @@ def implementation_checks(entry):
         return
     if entry.options.row_group is not None:
         yield Rejection("options", "row grouping requires a full-reduction kernel")
-    if provider == "pie_qacc_i8_v1":
-        from .pie import qacc
-
-        try:
-            template = qacc(
-                op.k,
-                "channels" if op.m == 1 else "positions",
-                reduction=op.reduction,
-                loop=entry.options.pie,
-            )
-        except ValueError as err:
-            yield Rejection("shape", str(err))
-            return
-        if (
-            entry.family != template.family
-            or entry.instruction != template.instruction
-            or entry.abi != template.abi
-            or entry.implementation != template.implementation
-            or entry.requirements != template.requirements
-            or entry.options != replace(template.options, inline=entry.options.inline)
-        ):
-            yield Rejection("implementation", "invalid QACC tile, layout, ABI or generator options")
-        return
     ime = provider == "ime1_gemm_i8_v1"
     expected_layout = Layout(strides="strided") if ime else Layout()
     if entry.instruction.layout != expected_layout:
@@ -97,14 +72,15 @@ def implementation_checks(entry):
     templates = {
         "dot_i8_v1": ("dot", 1, op.k == 4, "int8", "value", None),
         "dot_i8_loop_v1": ("dot", 1, op.k <= 64, "int8", "value", None),
-        "pie_dot_i8_v1": ("dot", 1, op.k == 16, "int8", "value", None),
-        "pie_dot_i8_loop_v1": ("dot", 1, True, "int8", "value", None),
         "multi_i8_v1": ("multi_dot", op.n, 2 <= op.n <= 16 and op.k <= 64, "int8", "pointer", None),
         "dot_f32_v1": ("dot", 1, op.k <= 64, "float32", "value", None),
         "ime1_gemm_i8_v1": ("gemm", 4, op.k == 8, "int8", "pointer", None),
         "rvv_multi_i8_v1": ("multi_dot", 4, op.k == 4, "int8", "pointer", None),
         "arm_smlad_v1": ("dot", 1, op.k == 2, "int8", "value", "int16"),
     }
+    if provider not in templates:
+        yield Rejection("implementation", "unknown or unbound leaf")
+        return
     kind, n, k_ok, dtype, passing, lane = templates[provider]
     if (
         op.m != (4 if ime else 1)
@@ -120,18 +96,6 @@ def implementation_checks(entry):
     ):
         yield Rejection("implementation", f"unsupported tile or ABI for {provider}")
     options = entry.options
-    if provider == "pie_dot_i8_loop_v1":
-        from .pie import check_loop
-
-        try:
-            check_loop(entry)
-        except ValueError as err:
-            yield Rejection("implementation", str(err))
-    if provider in ("pie_dot_i8_v1", "pie_dot_i8_loop_v1"):
-        if entry.family != "pie" or "pie" not in entry.requirements.extensions:
-            yield Rejection("extension", "PIE dot requires the pie family and extension")
-        if any((options.unroll, options.vectorize, options.interleave, options.explicit_unroll)):
-            yield Rejection("options", "PIE uses explicit instruction bundles")
     if ime and (
         entry.family != "ime1" or not {"ime1", "rvv"}.issubset(entry.requirements.extensions)
     ):
@@ -168,32 +132,6 @@ def target_checks(entry, resolution, *, compute_only=False):
 
         if not machine_matches(entry.leaf.machine, resolution):
             yield Rejection("target", "deployment violates the leaf machine contract")
-    # Do not let a weaker external descriptor bypass the device contract.
-    if entry.implementation.provider in (
-        "pie_dot_i8_v1",
-        "pie_dot_i8_loop_v1",
-        "pie_qacc_i8_v1",
-    ) and (
-        core.name != "esp32_p4"
-        or resolution.kind != "c"
-        or resolution.runtime.mode != "crt"
-        or not (
-            resolution.threads == 1
-            or (
-                resolution.threads == core.count == 2
-                and resolution.runtime.threading == "external"
-                and resolution.runtime.affinity
-                and core.cpu_ids == (0, 1)
-            )
-        )
-        or isa.arch != "riscv"
-        or isa.xlen != 32
-        or isa.endian != "little"
-        or resolution.options.get("mtriple") != "riscv32-unknown-elf"
-    ):
-        yield Rejection(
-            "target", "PIE requires ESP32-P4 RV32 C/CRT with one worker or a pinned pair"
-        )
     if entry.implementation.provider == "arm_smlad_v1" and (
         resolution.options.get("mcpu") not in ("cortex-m4", "cortex-m7")
         or not str(resolution.options.get("mtriple", "")).startswith("thumbv7em-")
@@ -370,12 +308,8 @@ def _match(entry, resolution, work, occurrence, layer):
             or product.k % op.k
         ):
             reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
-        elif (
-            entry.implementation.provider == "pie_qacc_i8_v1"
-            and op.reduction == "initialize"
-            and product.k != op.k
-        ):
-            reasons.append(Rejection("shape", "fresh QACC must cover the entire reduction"))
+        elif op.reduction == "initialize" and product.k != op.k:
+            reasons.append(Rejection("shape", "initializing tile must cover the entire reduction"))
         if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1") and not reasons:
             group = entry.options.row_group
             if product.m % (op.m * group) or product.k % (op.k * entry.options.unroll):

@@ -22,28 +22,18 @@ from math import prod
 from typing import Optional
 
 from ..._schema import _Node
+from ...intrin.schema import Kernel, Transform
 from ...target.execution import plan_execution
 from ..layouts import conv_geometry
 
 
 @dataclass(frozen=True)
 class CRTContraction(_Node):
-    """An independent C/AOT implementation. Zero means no parallel launch.
+    """Select one direct or locally gathered contraction in a C/AOT graph.
 
-    Direct dots traverse contiguous input channels without copying the input.
-    Local dots gather one row (one channel of taps for depthwise) per worker.
-    A QACC kernel instead keeps a full 16-lane accumulator. The channel
-    mapping consumes offline K-by-16 weights, the position mapping gathers
-    K-by-16 input panels and reuses a complete output-major weight row.
-    An omitted kernel selects scalar C with the same access pattern.
-    For a matched direct scalar control, pack_weights=True requests the
-    same padded output-major rows as local and PIE kernels, without a patch.
-    Fused QNN uses high-word rescaling when provably exact. Set requantize
-    to "reference" to keep the extracted arithmetic for a control.
-    "hoisted" and "pie_vector" require an exact double-rounding proof
-    and complete tiles of 16 positions sharing channel parameters.
-    pack_input="pie_zip" transposes eight positions by sixteen channels
-    with a checked scalar fallback for unaligned buffers.
+    kernel, pack_input and non-reference requantize values identify entries in
+    the target catalog. Zero launch keeps work on the caller. A scalar control
+    can request the row padding and alignment of a vector control explicitly.
     """
 
     method: str
@@ -52,33 +42,34 @@ class CRTContraction(_Node):
     pack_weights: Optional[bool] = field(default=None, metadata={"omit_none": True})
     requantize: Optional[str] = field(default=None, metadata={"omit_none": True})
     pack_input: Optional[str] = field(default=None, metadata={"omit_none": True})
+    alignment: Optional[int] = field(default=None, metadata={"omit_none": True})
 
     @property
     def lane_epilogue(self):
-        return self.requantize in ("hoisted", "pie_vector")
+        return self.requantize not in (None, "reference")
 
     def _check(self):
-        if self.pack_input is not None and (
-            self.pack_input != "pie_zip" or self.method != "local" or not self.kernel
-        ):
-            raise ValueError("pack_input requires pie_zip and a local QACC kernel")
-        if self.lane_epilogue:
-            if not self.kernel or self.method != "local":
-                raise ValueError("lane requantization requires a local QACC kernel")
-        elif self.requantize not in (None, "reference"):
-            raise ValueError("use automatic requantization or request reference")
-        if self.method not in ("direct", "local") or self.launch not in (0, 1, 2):
-            raise ValueError("use direct or local and caller (0), one or two tasks")
-        if self.kernel is not None and not self.kernel.strip():
-            raise ValueError("expected a kernel name")
+        if self.method not in ("direct", "local") or self.launch < 0:
+            raise ValueError("use direct or local and a nonnegative launch width")
+        for value in (self.kernel, self.pack_input, self.requantize):
+            if value is not None and not value.strip():
+                raise ValueError("expected a catalog name")
+        if (self.pack_input or self.lane_epilogue) and (not self.kernel or self.method != "local"):
+            raise ValueError("pack_input and lane transforms require a local contraction kernel")
         if self.pack_weights is not None and (
             self.pack_weights is not True or self.method != "direct" or self.kernel
         ):
             raise ValueError("pack_weights=True is only for direct scalar CRT controls")
+        if self.alignment is not None and (
+            self.kernel or not 1 <= self.alignment <= 4096 or self.alignment & (self.alignment - 1)
+        ):
+            raise ValueError("use a power-of-two alignment for scalar CRT controls")
 
 
 @dataclass(frozen=True)
 class Geometry:
+    """Immutable physical plan shared by eligibility, constant packing and lowering."""
+
     rows: int
     outputs: int
     channels: int
@@ -92,49 +83,88 @@ class Geometry:
     packing: Optional[str]
     lanes: Optional[str] = None
     output_tile: int = 0
+    width: int = 1
+    alignment: int = 1
+    kernel: Optional[Kernel] = None
+    gather: Optional[Transform] = None
+    epilogue: Optional[Transform] = None
 
     @property
     def iterations(self):
-        return (self.rows + 15) // 16 if self.lanes == "positions" else self.rows
+        return (
+            (self.rows + self.width - 1) // self.width if self.lanes == "positions" else self.rows
+        )
 
     @property
     def weight_shape(self):
         if self.lanes == "channels":
-            return (self.outputs // 16, self.reduction, 16, 1)
+            return (self.outputs // self.width, self.reduction, self.width, 1)
         return self.outputs, self.stride
 
+    @property
+    def accumulator_words(self):
+        if self.lanes is None:
+            return 0
+        return self.width + max(0, self.alignment // 4 - 1)
 
-# Sixteen word accumulators plus room to advance to a 16-byte boundary.
-ACC_WORDS = 16 + 3
+    @property
+    def panel_bytes(self):
+        return self.private - 4 * self.accumulator_words - self.output_tile
+
+    def summary(self):
+        """Stable evidence for each implementation, including its import dependencies."""
+        return dict(
+            layout=self.packing,
+            shape=self.weight_shape,
+            reduction=self.reduction,
+            rows=self.iterations,
+            axis=self.lanes,
+            width=self.width,
+            alignment=self.alignment,
+            panel=self.panel_bytes,
+            accumulator=4 * self.accumulator_words,
+            scatter=self.output_tile,
+            kernel=self.kernel.digest if self.kernel else None,
+            gather=self.gather.digest if self.gather else None,
+            epilogue=self.epilogue.digest if self.epilogue else None,
+        )
 
 
-def qacc_geometry(work, g, method, lanes):
-    """Return a physical geometry or a portable menu exclusion reason."""
+def vector_geometry(work, g, method, lanes, width, alignment):
+    """Map a KN or KM reduction to storage and disjoint output groups."""
+    if width <= 1 or alignment < 1 or alignment & (alignment - 1):
+        raise ValueError("invalid lane width or alignment")
     if g.depthwise:
-        return None, "depthwise"
-    if lanes == "channels" and g.outputs % 16:
-        return None, "channel"
+        raise ValueError("depthwise")
+    if lanes not in ("channels", "positions"):
+        raise ValueError("unsupported broadcast axis")
+    if lanes == "channels" and g.outputs % width:
+        raise ValueError("channel")
     if method == "direct" and (
         lanes == "positions"
         or g.kh * g.kw != 1
         or (not g.dense and any(work.attributes["padding"]))
     ):
-        return None, "local"
-    size = g.reduction * (16 if lanes == "positions" else 1)
-    panel = size + 15 if method == "local" else 0
-    return (
-        replace(
-            g,
-            stride=g.reduction,
-            private=panel + 4 * ACC_WORDS,
-            packing="CRT-KN16" if lanes == "channels" else "CRT-OK",
-            lanes=lanes,
-        ),
-        None,
+        raise ValueError("local")
+    size = g.reduction * (width if lanes == "positions" else 1)
+    panel = size + alignment - 1 if method == "local" else 0
+    result = replace(
+        g,
+        stride=g.reduction,
+        packing=f"CRT-KN{width}" if lanes == "channels" else "CRT-OK",
+        lanes=lanes,
+        width=width,
+        alignment=alignment,
     )
+    private = panel + 4 * result.accumulator_words
+    if private >= 2 ** 31 or result.iterations * width >= 2 ** 31:
+        raise ValueError("tile exceeds int32 addressing")
+    return replace(result, private=private)
 
 
-def _geometry(work, spec, *, direct=False):
+def _geometry(work, spec, *, direct=False, granule=None, alignment=None):
+    alignment = alignment or spec.alignment or 1
+    granule = granule or alignment
     if direct:
         from .qnn import contract as qnn_contract
 
@@ -172,7 +202,7 @@ def _geometry(work, spec, *, direct=False):
             dw = geom.multiplier
         kh, kw = a["kernel_size"]
     if dw and spec.method == "direct" and spec.kernel:
-        raise ValueError("depthwise PIE needs a local channel-wise patch")
+        raise ValueError("depthwise kernel needs a local channel-wise patch")
     rows = prod(y[:-1])
     if spec.launch > rows:
         raise ValueError("insufficient independent row work for requested tasks")
@@ -180,13 +210,17 @@ def _geometry(work, spec, *, direct=False):
     # No signed C accumulation may overflow even on arbitrary int8 operands.
     if k * 128 * 128 > 2 ** 31 - 1:
         raise ValueError("CRT contraction may overflow int32")
-    stride = (k + 15) // 16 * 16 if spec.method == "local" or spec.pack_weights else k
+    stride = (
+        (k + granule - 1) // granule * granule if spec.method == "local" or spec.pack_weights else k
+    )
     if stride * y[-1] >= 2 ** 31:
         raise ValueError("packed weights exceed int32 addressing")
     # Local buffers reserve the alignment prefix in the actual TIR allocation.
-    scratch = stride + 15 if spec.method == "local" else 0
+    scratch = stride + alignment - 1 if spec.method == "local" else 0
     packing = "CRT-OK" if scratch or spec.kernel or spec.pack_weights else None
-    return Geometry(rows, y[-1], x[-1], kh, kw, dw, dense, k, stride, scratch, packing)
+    return Geometry(
+        rows, y[-1], x[-1], kh, kw, dw, dense, k, stride, scratch, packing, alignment=alignment
+    )
 
 
 def check_pool(state, resources, executor, target, config, independent):
@@ -198,17 +232,17 @@ def check_pool(state, resources, executor, target, config, independent):
         or state.runtime.mode != "crt"
         or resources.provider != "crt"
         or state.threads != resources.workers
-        or state.threads not in (1, 2)
+        or state.threads < 1
     ):
         raise ValueError("CRT per_call needs C/AOT, matching CRT workers and a static pool")
-    if state.threads == 2 and not (
+    if state.threads > 1 and not (
         state.runtime.threading == "external"
         and state.runtime.affinity
-        and state.profile.core.cpu_ids == (0, 1)
+        and len(state.profile.core.cpu_ids or ()) == state.threads
         and resources.pinning
-        and dict(resources.topology) == {"all": (0, 1)}
+        and dict(resources.topology) == {"all": state.profile.core.cpu_ids}
     ):
-        raise ValueError("CRT pair needs a pinned caller/helper topology on CPUs 0 and 1")
+        raise ValueError("CRT needs a pinned worker topology matching the declared CPU set")
     if state.threads == 1 and (resources.topology or resources.pinning):
         raise ValueError("single-worker CRT profile requires no explicit topology")
     config["tir.aot_preserve_parallel_for"] = True
@@ -236,58 +270,88 @@ def stack_threshold(report, specs, resources, state):
     return threshold
 
 
+def _stage(state, name, operation, entry):
+    from ...intrin.library import machine_matches, validate
+
+    candidates = [s for s in state.profile.catalog.transforms or () if s.id == name]
+    if len(candidates) != 1:
+        raise ValueError(f"unknown CRT transform {name}")
+    stage = candidates[0]
+    validate(stage)
+    req = stage.requirements
+    if (
+        stage.operation != operation
+        or stage.family not in state.enabled
+        or not machine_matches(stage.machine, state)
+        or state.kind not in req.kinds
+        or state.runtime.mode not in req.runtimes
+        or req.workspace
+        or req.scope != "global"
+        or req.alignment > 1
+        or not set(req.extensions) <= set(state.profile.core.isa.extensions)
+    ):
+        raise ValueError(f"ineligible CRT transform {name}")
+    if stage.alignment > entry.leaf.alignment:
+        raise ValueError("private buffers cannot satisfy transform alignment")
+    return stage
+
+
+def _transforms(state, work, spec, g, entry):
+    if (spec.pack_input or spec.lane_epilogue) and g.lanes != "positions":
+        raise ValueError("panel transforms require position lanes")
+    if spec.pack_input:
+        stage = _stage(state, spec.pack_input, "gather_transpose_i8", entry)
+        if not stage.accepts_panel(g.width, g.channels):
+            raise ValueError(
+                "input packing requires full channel slices and a matching panel stride"
+            )
+        g = replace(g, gather=stage)
+    if spec.lane_epilogue:
+        stage = _stage(state, spec.requantize, "requantize_q31_double_i8", entry)
+        if not work.quantization or stage.rows != g.width or g.rows % stage.rows:
+            raise ValueError(
+                f"lane requantization requires full quantized tiles of {stage.rows} positions"
+            )
+        if g.outputs % stage.columns:
+            raise ValueError(f"output transpose requires full tiles of {stage.columns} channels")
+        output = stage.columns * stage.rows + g.alignment - 1 if stage.scatter else 0
+        g = replace(g, epilogue=stage, private=g.private + output, output_tile=output)
+    return g
+
+
 def contract(state, work, spec):
-    g = _geometry(work, spec, direct=bool(work.quantization))
+    """Resolve the actual catalog entry before deriving any physical buffers."""
+    from ...intrin.match import target_checks
+    from ...intrin.library import orientation
+
     if state.runtime.mode != "crt" or state.kind != "c":
         raise ValueError("CRT contraction requires C/CRT")
+    if spec.launch > state.threads:
+        raise ValueError("requested launch exceeds CRT worker capacity")
     if not spec.kernel:
-        return g, None
-    from ...intrin.match import implementation_checks, target_checks
-    from ...intrin.pie import PROVIDERS
-
+        return _geometry(work, spec, direct=bool(work.quantization)), None
     catalog = getattr(state.profile, "catalog", None)
-    try:
-        entry = catalog.get(spec.kernel) if catalog else None
-    except KeyError as err:
-        raise ValueError(f"unknown CRT kernel {spec.kernel}") from err
-    if (
-        entry is None
-        or entry.family not in state.enabled
-        or entry.implementation.provider not in PROVIDERS
-        or list(implementation_checks(entry))
-        or list(target_checks(entry, state))
-    ):
+    entry = catalog.get(spec.kernel) if catalog else None
+    if entry is None or entry.family not in state.enabled or list(target_checks(entry, state)):
         raise ValueError(f"ineligible CRT kernel {spec.kernel}")
-    qacc = entry.implementation.provider == "pie_qacc_i8_v1"
-    if spec.lane_epilogue and (
-        not qacc or entry.instruction.op.m != 16 or not work.quantization or g.rows % 16
-    ):
-        raise ValueError("lane requantization needs QNN QACC tiles of 16 positions")
-    if spec.pack_input and (not qacc or entry.instruction.op.m != 16 or g.channels % 16):
-        raise ValueError("PIE packing requires 16-position QACC and full 16-channel slices")
-    if qacc:
-        op = entry.instruction.op
+    axis = orientation(entry)
+    op = entry.instruction.op
+    leaf = entry.leaf
+    granule = leaf.granule if leaf else op.k
+    alignment = leaf.alignment if leaf else entry.requirements.alignment
+    g = _geometry(work, spec, direct=bool(work.quantization), granule=granule, alignment=alignment)
+    g = replace(g, kernel=entry)
+    if axis:
         if op.k != g.reduction:
-            raise ValueError("QACC requires the exact full logical reduction")
-        lanes = "positions" if op.m == 16 else "channels"
-        g, reason = qacc_geometry(work, g, spec.method, lanes)
-        if reason:
-            raise ValueError(f"ineligible QACC geometry ({reason})")
+            raise ValueError("broadcast tile requires the exact full logical reduction")
+        g = vector_geometry(work, g, spec.method, axis, max(op.m, op.n), alignment)
         if spec.launch > g.iterations:
-            raise ValueError("insufficient independent QACC tiles")
-        if spec.requantize == "pie_vector":
-            if g.outputs % 8:
-                raise ValueError("PIE output transpose needs full tiles of 8 channels")
-            output_tile = 8 * 16 + 15
-            g = replace(g, private=g.private + output_tile, output_tile=output_tile)
-        return g, entry
-    if not g.private and g.channels % 16:
-        raise ValueError("direct PIE requires a 16-byte channel stride, use local for tails")
-    span = g.stride if g.private else g.channels
-    tile = entry.instruction.op.k
-    if span % tile or (tile != 16 and tile != span):
-        raise ValueError(f"kernel does not cover the physical reduction of {span}")
-    return g, entry
+            raise ValueError("insufficient independent output tiles")
+    else:
+        span = g.stride if g.private else g.channels
+        if span % op.k or (leaf and leaf.extent == "physical" and span != op.k):
+            raise ValueError(f"kernel does not cover the physical reduction of {span} channels")
+    return _transforms(state, work, spec, g, entry), entry
 
 
 def bind(state, resources, work, spec):
@@ -313,7 +377,8 @@ def validate(state, resources, task, work):
     plan, private = bind(state, resources, work, spec)
     ref = KernelRef(entry.id, entry.digest, entry.implementation.provider) if entry else None
     if (
-        task.kernel != ref
+        task.options.get("crt_plan") != g.summary()
+        or task.kernel != ref
         or plan != task.execution
         or task.private_bytes != private
         or task.packing != g.packing
@@ -345,10 +410,9 @@ def packed(work, g, original):
 
     w = original.transpose(_axes(work, g)).reshape(g.outputs, g.reduction)
     if g.lanes == "channels":
-        from ...intrin import pie
         from ...intrin.packing import pack_weight
 
-        return relay.const(pack_weight(w, pie.qacc(g.reduction, "channels"), capacity=w.nbytes))
+        return relay.const(pack_weight(w, g.kernel, capacity=w.nbytes))
     result = np.zeros((g.outputs, g.stride), dtype="int8")
     result[:, : g.reduction] = w
     return relay.const(result)

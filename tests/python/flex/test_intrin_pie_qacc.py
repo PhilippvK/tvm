@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 import tvm
 from tvm import te, tir
-from tvm.flex.intrin import pie
+from leaf_fixtures import pie
 from tvm.flex.intrin.match import implementation_checks, target_checks
 from tvm.flex.intrin.packing import pack_weight, unpack_weight
 from tvm.flex.intrin.schema import Kernel, Layout
@@ -142,7 +142,7 @@ def test_tensorized_tile(tmp_path, k, axis, reduction):
             "-shared",
             "-fPIC",
             "-Werror",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-fsanitize=undefined",
             "-fno-sanitize-recover=all",
             "-x",

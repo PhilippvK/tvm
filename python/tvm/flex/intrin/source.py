@@ -63,13 +63,9 @@ def _sum_lines(kernel):
 
 
 def _int8_dot_lines(kernel):
-    """Use the same bounded reduction for portable dots and unaligned PIE operands."""
+    """Use the same bounded reduction for portable signed dots."""
     k = kernel.instruction.op.k
     yield "int32_t dot;"
-    if kernel.implementation.provider == "pie_dot_i8_v1":
-        from .pie import aligned_dot
-
-        yield from aligned_dot()
     yield "{"
     yield "  dot = 0;"
     if kernel.options.explicit_unroll:
@@ -180,15 +176,7 @@ def source_code(kernel, symbol, *, external=False):
         body = _ime1_lines()
     elif provider == "rvv_multi_i8_v1":
         body = _rvv_multi_lines()
-    elif provider == "pie_qacc_i8_v1":
-        from .qacc import generate
-
-        body = generate(kernel.instruction.op, kernel.options.pie)
-    elif provider == "pie_dot_i8_loop_v1":
-        from .pie import loop_dot
-
-        body = loop_dot(kernel)
-    elif provider in ("dot_i8_loop_v1", "pie_dot_i8_v1"):
+    elif provider == "dot_i8_loop_v1":
         body = _int8_dot_lines(kernel)
     elif provider == "arm_smlad_v1":
         body = _smlad_lines()

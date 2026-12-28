@@ -23,23 +23,23 @@ import subprocess
 
 import pytest
 
-from tvm.flex.intrin import pie
+from leaf_fixtures import pie
 from tvm.flex.intrin.artifact import artifact
 from tvm.flex.intrin.match import implementation_checks
-from tvm.flex.intrin.schema import Kernel, PIELoop
+from tvm.flex.intrin.schema import Kernel
 from tvm.flex.target import resolve
 from test_intrin_pie_loops import ARCH, GCC, DUMP, target, cross
 
 
 def entry(k=144, lanes="positions", body=128, limit=4095):
-    return pie.qacc(k, lanes, reduction="initialize", loop=PIELoop("hw", body, limit))
+    return pie.qacc(k, lanes, reduction="initialize", loop=pie.loop_parameters("hw", body, limit))
 
 
 def test_qacc_hwloop_contract():
     hw = entry()
     sw = pie.qacc(144, "positions", reduction="initialize")
     assert sw.id == "pie_i8_qacc_positions_init_k144"
-    assert sw.options.pie is None and "pie_hwloop" not in sw.requirements.extensions
+    assert sw.options.loop is None and "pie_hwloop" not in sw.requirements.extensions
     assert hw.id != sw.id and hw.digest != sw.digest
     assert "pie_hwloop" in hw.requirements.extensions
     assert hw == Kernel.from_json(hw.to_json())

@@ -31,6 +31,7 @@ import tvm
 from tvm import relay
 from tvm.flex.dispatch import Resources
 from tvm.flex.dispatch import compiler as fc
+from leaf_fixtures import sweep
 
 from crt_fixtures import K16, K48, code, extract, rows, widths
 
@@ -108,7 +109,12 @@ def variant(n, method="direct", kernel=None):
     ],
 )
 def test_candidate_width_and_scratch(tmp_path, first, channels, method, kernel, private):
-    options = [variant(i, method, kernel) for i in (0, 1, 2)]
+    options = [
+        fc.Implementation(
+            crt=fc.CRTContraction(method, i, kernel, alignment=16 if not kernel else None)
+        )
+        for i in (0, 1, 2)
+    ]
     ex = extract(tmp_path, network(first, channels=channels), {"call0": options})
     tasks = [t for t in rows(ex)["call0"] if "crt" in t.options]
     assert len({t.digest for t in tasks}) == 3
@@ -180,12 +186,13 @@ def test_mixed_selection_and_replay(tmp_path):
 
 
 def test_denials(tmp_path):
-    for args in (("bad", 1), ("local", 3), ("direct", -1), ("direct", True)):
+    for args in (("bad", 1), ("direct", -1), ("direct", True)):
         with pytest.raises((TypeError, ValueError)):
             fc.CRTContraction(*args)
     with pytest.raises(ValueError):
         replace(variant(2), kernel=K16)
     for mod, option, why in (
+        (network(), variant(3, "local"), "worker"),
         (network("depthwise"), variant(1, "direct", K16), "depthwise"),
         (network(), variant(2, "direct", K16), "channel"),
         (network("depthwise"), variant(1, "local", K48), "reduction"),
@@ -280,7 +287,7 @@ int run(int8_t* x,int32_t* y,int workers) {
             "-fno-strict-aliasing",
             "-Wl,-Bsymbolic",
             "-Wl,-z,defs",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-I",
             crt / "include",
             *paths,
@@ -329,7 +336,7 @@ def test_pie_menu(tmp_path):
 
     def menu(mod, **kw):
         report = flex.describe(flex.Model(mod, {}))
-        return fc.pie_menu(report, workers=2, scratch_bytes=2048, **kw)
+        return sweep(report, workers=2, scratch_bytes=2048, **kw)
 
     report = menu(network(second=True))
     assert set(report.per_call) == {"call0", "call2"}
@@ -338,7 +345,7 @@ def test_pie_menu(tmp_path):
     assert {v.crt.launch for v in report.per_call["call2"]} == {0, 1, 2}
     assert {e.id for e in report.profile.catalog.entries} == {K16, K48}
     assert not any(
-        e.options.pie and e.options.pie.mode == "hw" for e in report.profile.catalog.entries
+        e.options.loop and e.options.loop.mode == "hw" for e in report.profile.catalog.entries
     )
     assert len(menu(network("dense", channels=512)).per_call["call0"]) == 42
     enabled = menu(network("dense", channels=512), hardware_limit=4095)

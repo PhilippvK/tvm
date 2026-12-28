@@ -19,7 +19,7 @@
 
 import pytest
 from tvm.driver import flex
-from tvm.flex.dispatch import compiler as fc
+from leaf_fixtures import proposed
 from test_crt_qnn import conv
 from qnn_fixtures import dense_chain
 
@@ -33,10 +33,10 @@ def spatial(c=64, n=64, k=3):
 
 
 def test_fused_policy():
-    menu = fc.pie_design(spatial(), workers=2, scratch_bytes=20480, hardware_limit=4095)
+    menu = proposed(spatial(), workers=2, scratch_bytes=20480, hardware_limit=4095)
     opts = menu.per_call["call0"]
     assert {p.launch for p in opts} == {0, 2}
-    assert {p.kind for p in opts} == {"scalar", "xacc", "channels", "positions"}
+    assert {p.kind for p in opts} == {"scalar", "dot", "channels", "positions"}
     assert all(p.impl.fuse == "bias_requantize" and p.impl.qnn == "direct" for p in opts)
     assert len({p.impl.to_json() for p in opts}) == 14
     position = [p for p in opts if p.kind == "positions"]
@@ -48,7 +48,7 @@ def test_fused_policy():
         assert p.factors == (1, 2, 8)
         entry = menu.profile.catalog.get(p.impl.crt.kernel)
         assert ("pie_hwloop" in entry.requirements.extensions) == (p.mode == "hw")
-    lower = fc.pie_design(spatial(), workers=2, scratch_bytes=18899)
+    lower = proposed(spatial(), workers=2, scratch_bytes=18899)
     assert not any(p.mode == "hw" for p in lower.per_call["call0"])
     assert not any(p.kind == "positions" and p.launch for p in lower.per_call["call0"])
     assert any(p.kind == "positions" and p.launch and p.reason == "scratch" for p in lower.points)
@@ -56,20 +56,20 @@ def test_fused_policy():
 
 
 def test_tails_and_exclusivity():
-    base = fc.pie_design(spatial(3, 24), workers=2, scratch_bytes=4096, hardware_limit=4095)
+    base = proposed(spatial(3, 24), workers=2, scratch_bytes=4096, hardware_limit=4095)
     live = base.per_call["call0"]
     assert any(p.kind == "positions" and p.impl.crt.pack_input is None for p in live)
     assert all(p.mode != "hw" and p.kind != "channels" for p in live)
     assert any(p.kind == "channels" and p.reason == "channel" for p in base.points)
-    bad = fc.pie_design(describe(dense_chain(expose="input")[0]), workers=1)
+    bad = proposed(describe(dense_chain(expose="input")[0]), workers=1)
     assert not bad.per_call and any("exclusive" in p.reason for p in bad.points)
     for kw in [dict(hardware_limit=0), dict(workers=3), dict(scratch_bytes=-1)]:
         with pytest.raises(ValueError):
-            fc.pie_design(spatial(), **kw)
+            proposed(spatial(), **kw)
 
 
 def test_select_each_call():
-    menu = fc.pie_design(spatial(), workers=2, scratch_bytes=20480, hardware_limit=4095)
+    menu = proposed(spatial(), workers=2, scratch_bytes=20480, hardware_limit=4095)
     observed = [
         (p, f, [4.1, 2.0, 4.0] if p.mode != "hw" else [1.0, 11.0, 1.1])
         for p in menu.per_call["call0"]
@@ -92,3 +92,33 @@ def test_select_each_call():
     ]:
         with pytest.raises(ValueError):
             menu.select("call0", bad, workers=2)
+
+
+def test_mismatched_library_never_hides_a_compatible_fixed_tile():
+    from dataclasses import replace
+    from tvm.flex.dispatch import compiler as fc
+    from leaf_fixtures import pie
+
+    p = pie.templates()
+    # Full-span dots are normally preferred here. A missing library or a
+    # damaged loop contract may not suppress the legal repeated fixed dot.
+    def damage(entry):
+        if entry.options.loop is None:
+            return entry
+        return replace(entry, leaf=replace(entry.leaf, step=0, prefix=0, identity="0" * 64))
+
+    p = replace(p, catalog=replace(p.catalog, entries=tuple(map(damage, p.catalog.entries))))
+    policy = fc.CRTPolicy(allow_hardware=True)
+    design = fc.crt_design(spatial(), p, scratch_bytes=20480, policy=policy)
+    assert any(point.kernel == "pie_i8_dot16" for point in design.per_call["call0"])
+    assert any(point.reason and "loop" in point.reason for point in design.points)
+
+
+def test_policy_is_independent_of_unroll_factors():
+    from tvm.flex.dispatch import compiler as fc
+
+    menu = proposed(spatial(3, 24), scratch_bytes=20480, scalar_factors=(1, 3, 7))
+    scalar = next(p for p in menu.per_call["call0"] if p.kind == "scalar")
+    assert scalar.factors == (1, 3)
+    with pytest.raises(ValueError):
+        fc.CRTPolicy(dot_factors=(0,))

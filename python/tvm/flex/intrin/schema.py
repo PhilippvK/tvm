@@ -279,7 +279,8 @@ class Transform(Record):
     """A gather-transpose or a proved double-rounding output transform.
 
     For a gather, rows is the number of source positions read in a call,
-    columns the number of contiguous channel bytes. For a terminal stage,
+    columns the number of contiguous channel bytes and panel_stride the
+    destination pitch between adjacent channels. For a terminal stage,
     rows is the number of positions and columns counts channels to scatter.
     A one-channel epilogue directly stores with a stride.
     """
@@ -296,6 +297,15 @@ class Transform(Record):
     alignment: int = 1
     priority: int = 0
     identity: str = ""
+    panel_stride: int = 0
+
+    def accepts_panel(self, width, channels):
+        """Return whether the gather can cover a [K, width] panel without tails."""
+        return (
+            self.operation == "gather_transpose_i8"
+            and self.panel_stride == width
+            and channels % self.columns == 0
+        )
 
     def _check(self):
         identifier(self.id, "transform")
@@ -305,6 +315,11 @@ class Transform(Record):
             raise ValueError("unsupported transform semantics")
         if not 1 <= self.rows <= 1024 or not 1 <= self.columns <= 1024:
             raise ValueError("invalid transform shape")
+        if self.operation == "gather_transpose_i8":
+            if not self.rows <= self.panel_stride <= 1024 or self.panel_stride % self.rows:
+                raise ValueError("gather panel stride must cover whole row groups")
+        elif self.panel_stride:
+            raise ValueError("panel stride only applies to a gather")
         if self.scatter:
             identifier(self.scatter, "scatter")
         if bool(self.scatter) != (
@@ -343,24 +358,6 @@ class ReductionLoop(Record):
 
 
 @dataclass(frozen=True)
-class PIELoop(Record):
-    """Elements per explicit loop body and the caller's opt-in HW loop budget."""
-
-    mode: str
-    body: int
-    limit: Optional[int] = None
-
-    def _check(self):
-        if self.body not in (32, 64, 128, 256, 512):
-            raise ValueError("PIE body must contain 32, 64, 128, 256 or 512 elements")
-        if self.mode == "sw":
-            if self.limit is not None:
-                raise ValueError("software loops have no HW iteration limit")
-        elif self.mode != "hw" or self.limit is None or not 1 <= self.limit <= 4095:
-            raise ValueError("hardware loops require an explicit iteration limit of 1..4095")
-
-
-@dataclass(frozen=True)
 class Codegen(Record):
     """Requested C source generation and Clang loop hints. Zero leaves a hint unspecified."""
 
@@ -372,7 +369,6 @@ class Codegen(Record):
     # Number of output row panels sharing one packed weight panel.
     row_group: Optional[int] = field(default=None, metadata={"omit_none": True})
     loop: Optional[ReductionLoop] = field(default=None, metadata={"omit_none": True})
-    pie: Optional[PIELoop] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.row_group is not None and self.row_group < 1:

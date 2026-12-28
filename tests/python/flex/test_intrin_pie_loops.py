@@ -28,11 +28,11 @@ import pytest
 import tvm
 from tvm import relay
 from tvm.driver import flex
-from tvm.flex.intrin import pie
+from leaf_fixtures import pie
 from tvm.flex.intrin.artifact import artifact
 from tvm.flex.intrin.catalog import builtin_catalog
 from tvm.flex.intrin.match import implementation_checks, target_checks
-from tvm.flex.intrin.schema import Kernel, PIELoop
+from tvm.flex.intrin.schema import Kernel
 from tvm.flex.target import resolve
 
 BODIES = (32, 64, 128, 256, 512)
@@ -73,7 +73,7 @@ def test_catalog_is_finite_and_hw_opt_in():
             pie.choices(512, hardware_limit=limit)
     for args in (("bad", 32), ("sw", 16), ("sw", 64, 1), ("hw", 64), ("hw", 512, 4096)):
         with pytest.raises(ValueError):
-            PIELoop(*args)
+            pie.loop_parameters(*args)
     assert '"pie"' not in builtin_catalog().get("i8_dot4").to_json()
 
 
@@ -99,7 +99,9 @@ def test_full_contract(tmp_path):
     for entry in kernels:
         assert Kernel.from_json(entry.to_json()) == entry
         assert not list(implementation_checks(entry))
-        assert list(implementation_checks(replace(entry, options=replace(entry.options, pie=None))))
+        assert list(
+            implementation_checks(replace(entry, options=replace(entry.options, loop=None)))
+        )
         assert list(implementation_checks(replace(entry, options=replace(entry.options, unroll=1))))
         assert list(
             implementation_checks(
@@ -186,7 +188,7 @@ def test_bytewise_path(tmp_path):
         entry
         for k in (32, 65, 131073, 547)
         for entry in entries(k, hardware_limit=4095)
-        if entry.options.pie and (k != 131073 or entry.options.pie.body == 32)
+        if entry.options.loop and (k != 131073 or entry.options.loop.body == 32)
     ]
     so = tmp_path / "portable.so"
     subprocess.run(
@@ -199,7 +201,7 @@ def test_bytewise_path(tmp_path):
             "-fno-sanitize-recover=all",
             "-shared",
             "-fPIC",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-x",
             "c",
             "-",
@@ -229,7 +231,7 @@ def test_bytewise_path(tmp_path):
 
 def compile_dot(tmp_path, entry, policy=True, isa=True):
     path = tmp_path / "run.elf"
-    hw = entry.options.pie.mode == "hw"
+    hw = entry.options.loop.mode == "hw"
     flags = (
         ["-DTVM_FLEX_PIE_HWLOOP_ENTER()=((void)0)", "-DTVM_FLEX_PIE_HWLOOP_LEAVE()=((void)0)"]
         if policy
@@ -268,7 +270,7 @@ def compile_dot(tmp_path, entry, policy=True, isa=True):
 @cross
 def test_no_implicit_hwloop_state(tmp_path):
     hw = entries(79, hardware_limit=4095)[-1]
-    assert hw.options.pie.mode == "hw"
+    assert hw.options.loop.mode == "hw"
     assert "HWLOOP" in compile_dot(tmp_path, hw, policy=False)
     assert "xesploop" in compile_dot(tmp_path, hw, isa=False)
 

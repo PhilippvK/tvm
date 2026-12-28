@@ -26,7 +26,7 @@ import tvm
 from tvm.flex.dispatch import Resources
 from tvm.flex.dispatch import compiler as fc
 from tvm.flex.dispatch.compiler.routing import layers
-from tvm.flex.intrin import pie
+from leaf_fixtures import pie
 from tvm.relay.backend import Runtime, Executor
 
 K16 = "pie_i8_dot16"
@@ -178,7 +178,7 @@ int main(void) {
             "-fsanitize=undefined",
             "-fno-sanitize-recover=all",
             "-Werror=incompatible-pointer-types",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-DIN_SHAPE=" + ",".join(map(str, x.shape)),
             "-DOUT_SHAPE=" + ",".join(map(str, expected.shape)),
             f"-DCOUNT={len(inputs)}",

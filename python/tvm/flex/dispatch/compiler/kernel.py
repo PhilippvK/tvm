@@ -61,7 +61,7 @@ def tensorize_update(sch, block, binding, *, column=-1):
         partial, inner = sch.split(red, factors=[None, op.k])
         outer = [partial]
     if positions:
-        # Keep the 16 adjacent positions together under either MN or NM
+        # Keep adjacent positions together under either MN or NM
         # ordering. Only the group and channel loops participate in tiling.
         tile = spatial.pop()
         sch.reorder(*spatial, *outer, tile, inner)
@@ -81,8 +81,8 @@ def tensorize_update(sch, block, binding, *, column=-1):
 
 
 def lower_replayed_tile(ex, task, mod, *, embed_import):
-    """Run provider-specific lowering only on a verified native schedule."""
-    if task.kernel is None or task.kernel.provider != "pie_qacc_i8_v1":
+    """Remove a proved full overwrite only on a verified native schedule."""
+    if task.kernel is None or task.schedule != "tensorize":
         return mod
     state = ex.assessment.resolution
     if state.profile.catalog.get(task.kernel.id).instruction.op.reduction != "initialize":

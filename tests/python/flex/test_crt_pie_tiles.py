@@ -77,13 +77,13 @@ def test_zip_requires_full_channel_slices_and_position_mapping(tmp_path):
         fc.CRTContraction("local", pack_input="pie_zip")
     for channels, axis in [(16, "channels"), (3, "positions")]:
         mod, _, _ = conv(channels, 3, 1, (1, 1, 1, 1), -13, n=16)
-        with pytest.raises(ValueError, match="PIE packing"):
+        with pytest.raises(ValueError, match="position lanes|channel slices"):
             variant(tmp_path, mod, axis=axis, pack_input="pie_zip")
 
 
 def test_zip_network_mapping():
     """Track bytes through every register pair used by the emitter."""
-    from tvm.flex.intrin.pie_tile import BUTTERFLY, ORDER
+    from flex_models.pie_tile import BUTTERFLY, ORDER
 
     x = np.arange(128, dtype="uint8").reshape(8, 16)
     q = x.copy()
@@ -175,7 +175,7 @@ def test_portable_rescale_all_shifts_and_ties(tmp_path):
     """Check the generated C against the unfused two-round definition."""
     import ctypes
     import subprocess
-    from tvm.flex.intrin import pie_tile
+    from leaf_fixtures import pie_tile
 
     src = (
         pie_tile.transpose()
@@ -196,7 +196,7 @@ void run(int32_t* a,int8_t* d,int b,int m,int s,int z) {
             "-shared",
             "-fPIC",
             "-Werror",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-fsanitize=undefined",
             "-fno-sanitize-recover=all",
             "-x",
@@ -273,3 +273,24 @@ def test_proof_checks_entire_store(failure):
 
     with pytest.raises(ValueError, match="exact|invariant"):
         proof.position_parameters(finish, 2)
+
+
+def test_packed_row_pitch_is_part_of_the_transform(monkeypatch):
+    from types import SimpleNamespace
+    from leaf_fixtures import pie
+    from tvm.flex.dispatch.compiler import crt
+    from tvm.flex.dispatch.compiler.crt_design import _extras
+
+    transform = next(x for x in pie.transforms() if x.operation == "gather_transpose_i8")
+    state = SimpleNamespace(
+        profile=SimpleNamespace(catalog=SimpleNamespace(transforms=(transform,)))
+    )
+    monkeypatch.setattr(crt, "_stage", lambda *args: transform)
+    monkeypatch.setitem(_extras.__globals__, "_stage", lambda *args: transform)
+    spec = fc.CRTContraction("local", kernel="opaque", pack_input=transform.id)
+    g = crt.Geometry(32, 16, 16, 1, 1, 0, False, 16, 16, 0, None, lanes="positions", width=32)
+    assert _extras(state, None, g, rescale=False) == (None, None)
+    with pytest.raises(ValueError, match="stride"):
+        crt._transforms(state, None, spec, g, None)
+    with pytest.raises(ValueError, match="stride"):
+        replace(transform, panel_stride=7)

@@ -45,9 +45,6 @@ _PROVIDERS = frozenset(
     (
         Implementation("fixed", "dot_i8_v1"),
         Implementation("kernel", "dot_i8_loop_v1"),
-        Implementation("kernel", "pie_dot_i8_v1"),
-        Implementation("kernel", "pie_dot_i8_loop_v1"),
-        Implementation("pair", "pie_qacc_i8_v1"),
         Implementation("pair", "multi_i8_v1"),
         Implementation("kernel", "dot_f32_v1"),
         Implementation("kernel", "arm_smlad_v1"),
@@ -163,14 +160,6 @@ def builtin_catalog():
     return Catalog(
         (
             Kernel("i8_dot4", "portable_dotp", dot, i8, Implementation("fixed", "dot_i8_v1")),
-            Kernel(
-                "pie_i8_dot16",
-                "pie",
-                Instruction(Operation("dot", 1, 1, 16, "int8", "int8", "int32", "update")),
-                i8,
-                Implementation("kernel", "pie_dot_i8_v1"),
-                Requirements(kinds=("c",), runtimes=("crt",), extensions=("pie",)),
-            ),
             Kernel(
                 "i8_multi4",
                 "portable_multi_dotp",

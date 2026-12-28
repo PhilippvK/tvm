@@ -25,7 +25,8 @@ import tvm
 from tvm import relay
 from tvm.driver import flex
 from tvm.flex.dispatch import compiler as fc
-from tvm.flex.intrin import pie
+from leaf_fixtures import sweep
+from leaf_fixtures import pie
 
 from crt_fixtures import code, compiled, esp_assembly
 from qnn_fixtures import DOUBLE, FUSE
@@ -34,7 +35,7 @@ from test_crt_qnn import choose, conv
 
 def menu_for(mod, limit=8192, **kwargs):
     report = flex.describe(flex.Model(mod, {}))
-    return fc.pie_menu(report, workers=2, scratch_bytes=limit, direct_qnn=True, qacc=True, **kwargs)
+    return sweep(report, workers=2, scratch_bytes=limit, direct_qnn=True, qacc=True, **kwargs)
 
 
 def extract(tmp_path, mod, menu, opts, profile=None):
@@ -60,10 +61,7 @@ def option(menu, lanes, launch, method="local", fused=True):
     (point,) = [
         p
         for p in menu.points
-        if p.mode == "qacc_" + lanes
-        and p.launch == launch
-        and p.method == method
-        and p.reason is None
+        if p.kind == lanes and p.launch == launch and p.method == method and p.reason is None
     ]
     (impl,) = [
         i
@@ -158,10 +156,7 @@ def test_scratch_geometry_replay_and_mismatched_entry(tmp_path):
     x = option(menu, "positions", 2)
     small = menu_for(mod, exact - 1)
     assert any(
-        p.mode == "qacc_positions"
-        and p.method == "local"
-        and p.reason == "scratch"
-        and p.launch == 2
+        p.kind == "positions" and p.method == "local" and p.reason == "scratch" and p.launch == 2
         for p in small.points
     )
     with pytest.raises(ValueError, match="scratch"):
@@ -190,8 +185,8 @@ def test_scratch_geometry_replay_and_mismatched_entry(tmp_path):
 def test_partial_channels_and_too_few_independent_tiles(tmp_path):
     mod = conv(3, 3, 2, (1, 1, 1, 1), -13, n=7)[0]
     menu = menu_for(mod)
-    assert all(p.reason for p in menu.points if p.mode == "qacc_channels")
-    assert all(p.reason for p in menu.points if p.mode == "qacc_positions" and p.launch == 2)
+    assert all(p.reason for p in menu.points if p.kind == "channels")
+    assert all(p.reason for p in menu.points if p.kind == "positions" and p.launch == 2)
     broken = pie.qacc(27, "channels")
     with pytest.raises(ValueError, match="channel"):
         extract(

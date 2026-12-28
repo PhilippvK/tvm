@@ -22,7 +22,7 @@ import pytest
 import tvm
 from tvm import relay, tir
 from tvm.driver import flex
-from tvm.flex.intrin import pie
+from leaf_fixtures import pie
 
 from crt_fixtures import code, compiled, esp_assembly
 from test_intrin_pie_loops import target

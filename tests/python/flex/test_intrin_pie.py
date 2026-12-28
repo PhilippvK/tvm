@@ -30,14 +30,21 @@ import tvm
 from tvm import relay
 from tvm.driver import flex
 from tvm.flex.intrin.artifact import artifact
-from tvm.flex.intrin.catalog import builtin_catalog
+from leaf_fixtures import APPS, pie as asset
 from tvm.flex.intrin.match import implementation_checks, target_checks
 from tvm.flex.target import resolve
 from tvm.relay.backend import Executor, Runtime
 
 
-BASE = "c -device=flex_cpu -profile=esp32_p4"
-PIE = BASE + " -intrinsics=pie"
+@pytest.fixture(scope="module", autouse=True)
+def targets(tmp_path_factory):
+    global BASE, PIE
+    profile = tmp_path_factory.mktemp("target") / "input.json"
+    profile.write_text(asset.profile([asset.dot16()]).to_json())
+    BASE = f"c -device=flex_cpu -profile={profile}"
+    PIE = BASE + " -intrinsics=pie"
+
+
 NAME = "pie_i8_dot16"
 
 
@@ -68,13 +75,18 @@ def test_pie_lazy():
             "-c",
             f"""
 import sys
+sys.path.insert(0,{str(APPS)!r})
 from tvm.flex.target import resolve
 from tvm.flex.intrin.artifact import artifact
+from flex_models import pie
+entry = pie.dot16()
 state = resolve({PIE!r})
 assert state.enabled == ('pie',)
 assert "tvm.flex.intrin.pie" not in sys.modules
+assert "flex_models.qacc" not in sys.modules
 artifact(state, {NAME!r})
-assert "tvm.flex.intrin.pie" in sys.modules
+assert "tvm.flex.intrin.pie" not in sys.modules
+assert "flex_models.qacc" not in sys.modules
 """,
         ],
         check=True,
@@ -96,7 +108,7 @@ def test_pie_selection(op):
 
 
 def test_pie_requires_exact_target_and_abi():
-    spec = builtin_catalog().get(NAME)
+    spec = asset.dot16()
     target = resolve(PIE)
     assert not list(target_checks(spec, target))
     for other in ("llvm" + PIE[1:], "c -device=flex_cpu -profile=cv32e40p_verilator"):
@@ -168,10 +180,11 @@ def test_pie_portable_contract(tmp_path, unroll):
     if unroll is None:
         source = dot_source()
     else:
-        pie = builtin_catalog().get(NAME)
+        pie = asset.dot16()
         control = replace(
             pie,
             id="portable_dot",
+            leaf=None,
             family="portable_dotp",
             requirements=Requirements(),
             implementation=Implementation("kernel", "dot_i8_loop_v1"),
@@ -184,7 +197,7 @@ def test_pie_portable_contract(tmp_path, unroll):
     subprocess.run(
         [
             "cc",
-            "-DTVM_FLEX_PIE_PORTABLE_TEST=1",
+            "-DTVM_FLEX_REFERENCE_IMPL=1",
             "-std=c11",
             "-O2",
             "-fPIC",
