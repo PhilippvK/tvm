@@ -92,11 +92,12 @@ def _requirements(extraction, manifest):
     return matched, tuple(launches), packed
 
 
-def verify_crt_candidate(extraction, tasks, case, *, protocol=None, mlf=None):
-    """Build and check a fixed C/CRT model against independent reference outputs.
+def verify_crt_candidate(extraction, tasks, case, *, protocol=None, mlf=None, schedules=None):
+    """Build and check a concrete C/CRT model against independent reference outputs.
 
     Supply a Case in model argument order. Use the same task map as
-    build_crt_candidate, repeating a fused task for all covered calls. Link
+    build_crt_candidate, repeating a fused task for all covered calls. Optionally
+    provide all native CRT schedules keyed by their source call. Link
     the real AOT package on the host with portable PIE bodies and explicit
     worker callbacks. This cannot verify ISA execution or actual placement.
     No timing or tuning record is produced. Export only a checked archive.
@@ -112,7 +113,7 @@ def verify_crt_candidate(extraction, tasks, case, *, protocol=None, mlf=None):
     size = sum(b.nbytes for b in case.inputs + case.outputs)
     if protocol.max_argument_bytes is not None and size > protocol.max_argument_bytes:
         raise ValueError("argument storage exceeds the protocol limit")
-    factory = build_crt_candidate(extraction, tasks)
+    factory = build_crt_candidate(extraction, tasks, schedules=schedules)
     manifest = factory.flex_manifest
     matched, launches, packed = _requirements(extraction, manifest)
     with TemporaryDirectory(prefix="flex-crt-") as root:

@@ -106,6 +106,19 @@ def test_wrong_crt_history(tmp_path):
             fc.crt_space(ex, t.id, "call0", factors=factors)
 
 
+def test_validate_scheduled_package(tmp_path):
+    from tvm.flex.dispatch import validation as v
+
+    ex, task, mapping, x, y = layer(tmp_path)
+    point = fc.crt_space(ex, task.id, "call0", factors=(8,)).candidates()[0]
+    archive = tmp_path / "checked.tar"
+    result = v.verify_crt_candidate(
+        ex, mapping, v.Case((x,), (y,)), schedules={"call0": point}, mlf=archive
+    )
+    assert result.launches == (2,) and archive.is_file()
+    assert result.manifest.invocations[0].candidate == point.key
+
+
 def test_xacc_dense_schedule_and_stale_record(tmp_path):
     from test_crt_qnn import crt, graph, dense_chain
 
