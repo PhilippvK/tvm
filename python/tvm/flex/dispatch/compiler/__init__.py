@@ -28,6 +28,7 @@ from .crt import CRTContraction, build_crt_candidate
 from .crt_schedule import CRTSchedule, CRTSpace, crt_space
 from .residual import CRTResidual, ResidualReceipt, crt_residual_menu
 from .pie import PIEMenu, PIEPoint, pie_menu
+from .pie_design import PIEDesign, PIEProposal, pie_design
 from .source import SourceMap
 from .audit import Invocation, Manifest, PatchEpilogue
 from .parallel import CPUDeployment, run_grouped
