@@ -27,6 +27,7 @@ from .schema import (
     Layout,
     Leaf,
     Machine,
+    Native,
     ReductionLoop,
     Transform,
     Operation,

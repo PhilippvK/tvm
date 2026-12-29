@@ -242,6 +242,53 @@ class Machine(Record):
 
 
 @dataclass(frozen=True)
+class Native(Record):
+    """Deployment and register geometry of a trusted CPU contraction.
+
+    tile gives the indivisible M, N and K instruction extents. Operation
+    describes one register block and its reduction step. A pack symbol
+    converts one row block of A to a private, size-preserving panel.
+    A nonempty library names an object slot, never a path or import.
+    """
+
+    tile: Tuple[int, ...]
+    library: str = ""
+    symbol: str = ""
+    pack_symbol: str = ""
+    mabi: str = ""
+    mattr: Tuple[str, ...] = ()
+    pool_extensions: Tuple[str, ...] = ()
+    vector_bytes: int = 0
+    min_vector_bytes: int = 0
+    allow_serial: bool = False
+    required_call: str = ""
+
+    def _check(self):
+        if len(self.tile) != 3 or min(self.tile) < 1:
+            raise ValueError("expected three positive instruction dimensions")
+        if bool(self.library) != bool(self.symbol) or (self.pack_symbol and not self.symbol):
+            raise ValueError("native library and symbol must be supplied together")
+        if self.library:
+            identifier(self.library, "object slot")
+        for value in (self.symbol, self.pack_symbol):
+            if value and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", value):
+                raise ValueError("invalid native symbol")
+        if self.symbol and self.symbol == self.pack_symbol:
+            raise ValueError("the pack and contraction symbols have different ABIs")
+        if self.required_call and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.]*", self.required_call):
+            raise ValueError("invalid LLVM call name")
+        if min(self.vector_bytes, self.min_vector_bytes) < 0 or (
+            self.vector_bytes and self.min_vector_bytes > self.vector_bytes
+        ):
+            raise ValueError("invalid vector width")
+        if self.allow_serial and (self.library or self.vector_bytes):
+            raise ValueError("serial lowering cannot attest a native object or exact width")
+        for values in (self.mattr, self.pool_extensions):
+            if len(set(values)) != len(values) or not all(values):
+                raise ValueError("invalid capability list")
+
+
+@dataclass(frozen=True)
 class Leaf(Record):
     """One typed external leaf. Full-span families specialize K only.
 
@@ -260,6 +307,7 @@ class Leaf(Record):
     prefix: int = 0
     machine: Machine = Machine()
     identity: str = ""
+    native: Optional[Native] = field(default=None, metadata={"omit_none": True})
 
     def _check(self):
         if self.extent not in ("fixed", "physical", "logical"):
@@ -414,6 +462,16 @@ class Kernel(Record):
     object_sha256: Optional[str] = field(default=None, metadata={"omit_none": True})
     leaf: Optional[Leaf] = field(default=None, metadata={"omit_none": True})
 
+    @property
+    def native(self):
+        """Optional CPU contract independent of provider identity."""
+        return self.leaf.native if self.leaf else None
+
+    @property
+    def is_panel(self):
+        """An initializing register block with a runtime reduction length."""
+        return bool(self.native and "k" in self.abi.order)
+
     def accepts_reduction(self, length):
         """Check static K against the operation and its calling convention.
 
@@ -423,6 +481,8 @@ class Kernel(Record):
         """
         op = self.instruction.op
         if type(length) is not int or length < 1:
+            return False
+        if self.native and not self.leaf.minimum <= length <= self.leaf.maximum:
             return False
         if "k" in self.abi.order:
             return length % (op.k * (self.options.unroll or 1)) == 0
@@ -434,7 +494,10 @@ class Kernel(Record):
         if self.version != VERSION:
             raise ValueError(f"unsupported kernel version {self.version}")
         identifier(self.id, "id")
-        if self.implementation.provider == "x60_import_v1":
+        if self.native and self.object_sha256 is not None:
+            if not self.native.library or not re.fullmatch(r"[0-9a-f]{64}", self.object_sha256):
+                raise ValueError("an imported native object requires a slot and SHA256")
+        elif self.implementation.provider == "x60_import_v1":
             if not self.object_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.object_sha256):
                 raise ValueError("imported X60 kernel requires an object digest")
         elif self.object_sha256 is not None:

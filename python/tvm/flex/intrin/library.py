@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Explicit trusted C leaf libraries. A target never imports or evaluates code.
+"""Explicit trusted leaf libraries. A target never imports or evaluates code.
 
 The embedding application installs the bodies it trusts in each process.
 Entries in the serialized profile are data only. The identity covers both
@@ -68,6 +68,11 @@ def _shape(entry):
     leaf = entry.leaf
     if leaf is None:
         raise ValueError("expected an external leaf")
+    if entry.native:
+        from .native import check_shape
+
+        check_shape(entry)
+        return
     axis = orientation(entry)
     op = entry.instruction.op
     if entry.implementation.mode != ("pair" if axis else "kernel"):
@@ -92,6 +97,8 @@ def _shape(entry):
 def _contract(entry):
     if isinstance(entry, Transform):
         return replace(entry, identity="", priority=0, id="transform")
+    if entry.native:
+        return replace(entry, id="kernel", priority=0, leaf=replace(entry.leaf, identity=""))
     # Normalize only the axes the installed generator explicitly permits.
     op = entry.instruction.op
     if entry.leaf.extent != "fixed":
@@ -116,6 +123,10 @@ def bind(entry, generator, *, source):
     if not callable(generator) or not isinstance(source, bytes) or not source:
         raise ValueError("a trusted generator and its nonempty source bundle are required")
     _shape(entry)
+    if isinstance(entry, Kernel) and entry.native:
+        from .native import check_code
+
+        check_code(entry, generator)
     descriptor = _contract(entry)
     identity = sha256(b"flex.c_leaf.v1\0" + bytes.fromhex(descriptor.digest) + source).hexdigest()
     with _lock:
