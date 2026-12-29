@@ -22,6 +22,7 @@ import pytest
 import tvm
 from tvm import relay, meta_schedule as ms, tir
 from tvm.flex.dispatch import compiler as fc, Resources
+from tvm.flex.dispatch.compiler.auto_dense import checked_dense_trace
 from tvm.flex.intrin import Catalog
 from compiler_fixtures import native
 from test_dispatch_x60 import ALL, SUB, FLAGS, graph
@@ -222,3 +223,54 @@ def test_fixed_and_searched_scratch_are_accounted_separately(tmp_path):
     assert invoked(fc.build_default(ex))[0].task.startswith("scalar.")
     ex = make(tmp_path, entries=entries, scratch=8192)
     assert invoked(fc.build_default(ex))[0].task.startswith(entries[0].id + ".")
+
+
+def _parallel_trace(ex, t, limit):
+    """Replay the native LLVM sketch with the parallel hint mutated from its cap.
+
+    A prefix of 2 comes from the outer M split. RewriteParallelVectorizeUnroll
+    also fuses the next N loop, yielding 8 iterations for the four workers.
+    """
+    ctx = fc.dense_context(ex, t.id, seed=17)
+    raw, decisions = ctx.generate_design_space()[0].trace.as_json()
+    (hint,) = [i for i in raw if i[0] == "Annotate" and i[2] == ["meta_schedule.parallel"]]
+    hint[1][1] = limit
+    sch = tir.Schedule(ctx.mod, seed=1)
+    tir.schedule.Trace.apply_json_to_schedule([raw, decisions], sch)
+    sch.enter_postproc()
+    assert all(p.apply(sch) for p in ctx.space_generator.postprocs)
+    return sch
+
+
+def test_mutated_parallel_bound_reaches_native_replay(tmp_path):
+    ex = make(tmp_path)
+    t = next(t for t in tasks(ex) if not t.kernel)
+    sch = _parallel_trace(ex, t, 2)
+    trial = fc.build_dense_candidate(ex, t.id, sch)
+    assert tuple(invoked(trial)[1].attrs["tir.cpu_affinity"]) == SUB
+    folder = tmp_path / "db"
+    folder.mkdir()
+    db = ms.database.JSONDatabase(work_dir=str(folder))
+    obs = native(db, ex, t, 2, trace=sch.trace)
+    sel = fc.select(ex, [obs], database=db)
+    assert not sel.errors
+    rep = fc.build(ex, fc.Selection.from_json(sel.to_json()), database=str(folder))
+    assert invoked(rep)[0].record == obs.id
+    assert tvm.ir.structural_equal(invoked(trial)[1], invoked(rep)[1])
+
+
+def test_mutated_parallel_bound_is_not_an_arbitrary_annotation(tmp_path):
+    ex = make(tmp_path)
+    t = next(t for t in tasks(ex) if not t.kernel)
+    for bad in (3, 1024):
+        # Both hints yield evenly parallel TIR here. Neither could be supplied
+        # by MutateParallel for this shape and the default LLVM generator.
+        sch = _parallel_trace(ex, t, bad)
+        with pytest.raises(ValueError, match="outside the declared"):
+            fc.build_dense_candidate(ex, t.id, sch)
+    sch = _parallel_trace(ex, t, 2)
+    data = sch.trace.as_json()
+    (vec,) = [i for i in data[0] if i[0] == "Annotate" and i[2] == ["meta_schedule.vectorize"]]
+    vec[1][1] *= 2
+    with pytest.raises(ValueError, match="outside the declared"):
+        checked_dense_trace(ex, t, data)

@@ -353,11 +353,42 @@ def alternatives(assessment, specs, names, resources, placements):
     return result
 
 
-def _same_decisions(trace, prefix):
-    """Match a legal sketch before allowing any native instructions to replay."""
+def _same_decisions(trace, prefix, output_elements=None):
+    """Match the generated instructions, including LLVM's parallel mutator.
+
+    MutateParallel replaces a root annotation with a product of spatial
+    extents. A later tile mutation can change the current loop prefixes. For
+    exact dense tiles that product still divides the output cardinality.
+    Restrict it to the original cap and recheck the actual launch separately.
+    """
     from .history import _trace_value
 
-    return any(_trace_value(t.as_json()[0]) == prefix for t in (trace, trace.simplified(True)))
+    normalized = _trace_value(prefix)
+    for candidate in (trace, trace.simplified(True)):
+        rules = _trace_value(candidate.as_json()[0])
+        if rules == normalized:
+            return True
+        if output_elements is None or len(rules) != len(normalized):
+            continue
+        changes = [i for i, (a, b) in enumerate(zip(rules, normalized)) if a != b]
+        if len(changes) != 1:
+            continue
+        index = changes[0]
+        op, args, attrs, outputs = rules[index]
+        if op != "Annotate" or attrs != ["meta_schedule.parallel"]:
+            continue
+        body = prefix[index][1]
+        if not isinstance(body, list) or len(body) != 2:
+            continue
+        limit = body[1]
+        if (
+            type(limit) is int
+            and 0 < limit <= args[1]
+            and output_elements % limit == 0
+            and normalized[index] == [op, [args[0], limit], attrs, outputs]
+        ):
+            return True
+    return False
 
 
 def _assert_program(mod, workers, entry, symbol=None):
@@ -407,7 +438,7 @@ def checked_dense_trace(ex, task, trace):
     cut = [i for i, v in enumerate(inst) if v[0] == "EnterPostproc"]
     if len(cut) != 1:
         raise ValueError("expected one complete postprocessing pass")
-    prefix = _trace_value(inst[: cut[0]])
+    prefix = inst[: cut[0]]
     samples = [i for i, item in enumerate(prefix) if item[0].startswith("Sample")]
     if (
         not samples
@@ -420,7 +451,15 @@ def checked_dense_trace(ex, task, trace):
     if task.schedule == "auto_llvm" and trace_issue([i for i in inst if i[0] != "GetConsumers"]):
         raise ValueError("unverified LLVM trace")
     ctx = dense_context(ex, task.id)
-    if not any(_same_decisions(sketch.trace, prefix) for sketch in ctx.generate_design_space()):
+    output_elements = None
+    if task.schedule == "auto_llvm":
+        f = original["main"]
+        m, n = f.buffer_map[f.params[-1]].shape
+        output_elements = int(m) * int(n)
+    if not any(
+        _same_decisions(sketch.trace, prefix, output_elements)
+        for sketch in ctx.generate_design_space()
+    ):
         raise ValueError("outside the declared dense search space")
     sch = tir.Schedule(original, seed=1)
     tir.schedule.Trace.apply_json_to_schedule([inst[: cut[0]], decisions], sch)
