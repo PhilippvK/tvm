@@ -205,16 +205,20 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
     """
     imported = artifact(resolution, entry_id, compiler=compiler)
     binding = Binding(resolution.profile.catalog.get(entry_id), imported, embed_import)
+    publish(binding.name, *_pair(binding))
+    return binding
+
+
+def publish(name, desc, impl):
+    """Idempotent registration for a checked static or specialized descriptor."""
     with _REGISTRY_LOCK:
-        desc, impl = _pair(binding)
-        existing = tir.TensorIntrin.get(binding.name, allow_missing=True)
+        existing = tir.TensorIntrin.get(name, allow_missing=True)
         if existing is None:
-            tir.TensorIntrin.register(binding.name, desc, impl)
+            tir.TensorIntrin.register(name, desc, impl)
         elif not (
             ir.structural_equal(existing.desc, desc) and ir.structural_equal(existing.impl, impl)
         ):
-            raise ValueError(f"conflicting TensorIntrin definition for {binding.name}")
-    return binding
+            raise ValueError(f"conflicting TensorIntrin definition for {name}")
 
 
 def _zero_tile(region):
