@@ -33,6 +33,7 @@ class GroupResolution(Resolution):
     features: TypedMapping[str, Tuple[int, ...]]
     vector_bytes: int
     object_digests: TypedMapping[str, str]
+    excluded: TypedMapping[str, str]
 
 
 @dataclass(frozen=True)

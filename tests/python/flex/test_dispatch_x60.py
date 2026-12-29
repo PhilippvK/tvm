@@ -243,3 +243,23 @@ def test_imported_panel_contract():
         x60.panel_for(
             replace(entry, leaf=replace(entry.leaf, native=replace(entry.native, symbol="other")))
         )
+
+
+def test_external_vector_only_profile():
+    from tvm.flex.target.profiles import load_profile
+
+    base = load_profile("muse_pi_pro")
+    board = replace(
+        base,
+        core=replace(
+            base.core, name="other", isa=replace(base.core.isa, extensions=("rvv",)), groups=()
+        ),
+        families=tuple(f for f in base.families if f.name == "rvv"),
+    )
+    entry = x60.kernel(x60.Panel("rvv", 4, 32, 1))
+    assert x60.profile(board, [entry]).catalog.get(entry.id) == entry
+    with pytest.raises(ValueError):
+        x60.profile(board, [x60.kernel(M)])
+    # An external object can use a nonstandard output extent.
+    spec = x60.ImportedPanel("rvv", 3, 6, 2, 1, "flex_x60_ext_other", "c" * 64)
+    assert x60.panel_for(x60.kernel(spec)) == spec

@@ -96,8 +96,6 @@ class ImportedPanel:
             raise ValueError("expected an X60 family")
         if not all(type(v) is int and v > 0 for v in (self.m, self.n, self.step, self.unroll)):
             raise ValueError("positive integer panel dimensions required")
-        if self.family == "rvv" and self.n % 8:
-            raise ValueError("RVV requires whole groups of eight lanes")
         if self.family == "ime1" and (self.step != 8 or self.m % 4 or self.n % 4):
             raise ValueError("IME1 requires whole 4x4x8 tiles")
         if not isinstance(self.symbol, str) or not re.fullmatch(
@@ -381,7 +379,9 @@ def kernel(panel, row_group=1, *, priority=0):
     matrix = panel.family == "ime1"
     imported = isinstance(panel, ImportedPanel)
     native = Native(
-        tile=(4, 4, 8) if matrix else (1, 8, 1),
+        # Imported RVV code can declare a nonstandard output extent. In
+        # that case expose only the unit granularity guaranteed by its ABI.
+        tile=(4, 4, 8) if matrix else (1, 8 if panel.n % 8 == 0 else 1, 1),
         library="x60_import" if imported else "x60",
         symbol=panel.symbol,
         pack_symbol=panel.pack_symbol or "",
@@ -444,9 +444,10 @@ def profile(base, entries):
     from tvm.flex.target.profiles import load_profile
 
     board = load_profile(base)
-    if not {"rvv", "ime1"} <= set(board.core.isa.extensions):
-        raise ValueError("expected an X60-compatible profile")
     cat = Catalog(tuple(entries))
+    required = {ext for entry in cat.entries for ext in entry.requirements.extensions}
+    if not required <= set(board.core.isa.extensions):
+        raise ValueError("expected an X60-compatible profile for the requested extensions")
     for entry in cat.entries:
         if entry.is_panel:
             panel_for(entry)

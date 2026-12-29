@@ -119,6 +119,8 @@ def target_checks(entry, resolution, *, compute_only=False):
         yield Rejection(
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
+    if isinstance(resolution, GroupResolution) and entry.id in resolution.excluded:
+        yield Rejection("deployment", resolution.excluded[entry.id])
     native = entry.native
     if native:
         if (native.mabi and native.mabi != resolution.options.get("mabi")) or not set(

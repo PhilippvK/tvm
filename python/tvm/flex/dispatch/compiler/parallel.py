@@ -17,12 +17,12 @@
 
 """Bind grouped fixed lowering to verified CPU capabilities and native objects."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from types import MappingProxyType
 from typing import Mapping, Tuple
 
-from ...intrin.match import inventory
+from ...intrin.match import inventory, target_checks
 from ...target import plan_execution
 from ...target.execution import GroupResolution
 from ...target.legality import _assess
@@ -34,6 +34,7 @@ class CPUDeployment:
 
     features maps a verified ISA extension to the CPU IDs supporting it.
     objects carries the relocatable payloads needed at final link time.
+    vector_bytes is zero when no register width is asserted.
     cpu_vector_bytes records VLENB observed separately on each usable CPU.
     An exact compilation contract requires evidence for the entire pool.
     No ABI or capability is inferred from a CPU number or thread count.
@@ -55,7 +56,7 @@ class CPUDeployment:
             ):
                 raise ValueError(f"invalid CPU capability list for {feature}")
             features[feature] = tuple(sorted(ids))
-        if type(self.vector_bytes) is not int or self.vector_bytes < 1:
+        if type(self.vector_bytes) is not int or self.vector_bytes < 0:
             raise ValueError("invalid vector length")
         if any(not isinstance(obj, bytes) for obj in self.objects.values()):
             raise ValueError("expected immutable native object bytes")
@@ -73,7 +74,12 @@ class CPUDeployment:
     def _entries(state):
         if state.profile.version != 2:
             return ()
-        return tuple(e for e in state.profile.catalog.entries if e.family in state.requested)
+        excluded = state.excluded if isinstance(state, GroupResolution) else {}
+        return tuple(
+            e
+            for e in state.profile.catalog.entries
+            if e.family in state.requested and e.id not in excluded
+        )
 
     def verify_widths(self, state, cpus):
         """Check measured lengths for every worker a vector panel may use."""
@@ -89,6 +95,29 @@ class CPUDeployment:
         from ...intrin.native import link_objects
 
         return link_objects(self._entries(state), self.objects)
+
+    def _incompatibility(self, state, entry, group, pool):
+        """Check each alternative before asking a library to generate any code."""
+        for problem in target_checks(entry, state, compute_only=True):
+            return f"{problem.code}: {problem.detail}"
+        native = entry.native
+        if not native:
+            return "missing native deployment contract"
+        if native.vector_bytes and self.vector_bytes != native.vector_bytes:
+            return f"requires exactly {native.vector_bytes} bytes per vector register (VLEN)"
+        if self.vector_bytes < native.min_vector_bytes:
+            return "insufficient vector length"
+        for ext in native.pool_extensions:
+            if ext not in state.profile.core.isa.extensions or not pool.issubset(
+                self.features.get(ext, ())
+            ):
+                return f"{ext} capability missing for the pool"
+        for ext in entry.requirements.extensions:
+            if not group.issubset(self.features.get(ext, ())):
+                return f"{ext} capability missing for the planned CPU group"
+        if entry.object_sha256 and native.library not in self.objects:
+            return f"missing object {native.library}"
+        return None
 
     def assess(self, original, resources):
         """Recompute every legality decision before extraction and before materialization."""
@@ -116,38 +145,36 @@ class CPUDeployment:
             raise ValueError("exact VLEN must be verified on every CPU in the pool")
         models = {family.name: family for family in state.profile.families}
         entries = self._entries(state)
+        excluded = {}
         for family in state.requested:
             plan = plan_execution(
                 state, family=family, topology=resources.topology, pinning_supported=True
             )
-            required = set(models[family].requires)
-            for entry in entries:
-                if entry.family != family or not entry.native:
-                    continue
-                required.update(entry.requirements.extensions)
-                native = entry.native
-                if native.vector_bytes and self.vector_bytes != native.vector_bytes:
-                    raise ValueError(
-                        f"{family} requires exactly {native.vector_bytes} bytes per vector register (VLEN)"
-                    )
-                if self.vector_bytes < native.min_vector_bytes:
-                    raise ValueError("insufficient vector length")
-                for ext in native.pool_extensions:
-                    if not set(cpu_ids).issubset(self.features.get(ext, ())):
-                        raise ValueError(f"{ext} capability missing for the pool")
-            for ext in sorted(required):
-                if not set(plan.cpu_ids).issubset(self.features.get(ext, ())):
+            group = set(plan.cpu_ids)
+            for ext in models[family].requires:
+                if not group.issubset(self.features.get(ext, ())):
                     raise ValueError(f"{ext} capability missing for the planned CPU group")
-        payload = self.link_objects(state)
-        objects = {key: hashlib.sha256(data).hexdigest() for key, data in payload.items()}
-        bound = inventory(
-            GroupResolution(
-                **vars(state),
-                features=self.features,
-                vector_bytes=self.vector_bytes,
-                object_digests=objects,
-            )
+            choices = [e for e in entries if e.family == family]
+            for entry in choices:
+                reason = self._incompatibility(state, entry, group, set(cpu_ids))
+                if reason:
+                    excluded[entry.id] = reason
+            if not any(e.id not in excluded for e in choices):
+                errors = ", ".join(excluded[e.id] for e in choices) or "no native kernels"
+                raise ValueError(f"unsupported grouped target {family}: {errors}")
+
+        bound = GroupResolution(
+            **vars(state),
+            features=self.features,
+            vector_bytes=self.vector_bytes,
+            object_digests={},
+            excluded=excluded,
         )
+        if self.cpu_vector_bytes:
+            self.verify_widths(bound, cpu_ids)
+        payload = self.link_objects(bound)
+        objects = {key: hashlib.sha256(data).hexdigest() for key, data in payload.items()}
+        bound = inventory(replace(bound, object_digests=objects))
         if bound.unavailable:
             raise ValueError(f"unsupported grouped target: {dict(bound.unavailable)}")
         return _assess(bound, original.report).require_scalar()
@@ -174,6 +201,8 @@ def placements(requested, source, deployment):
 def group_plan(state, resources, kernel, cpu_ids=None):
     """Use a verified subset or the default worker budget for this call."""
     entry = state.profile.catalog.get(kernel) if kernel else None
+    if entry and entry.id in state.excluded:
+        raise ValueError(state.excluded[entry.id])
     family = entry.family if entry else None
     plan = plan_execution(
         state,

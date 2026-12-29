@@ -151,7 +151,9 @@ def test_one_symbol_cannot_mean_two_different_register_geometries():
     )
 
 
-def experiment(tmp_path, *, features=None, width=64, cpus=(8, 12), tune=False, widths=None):
+def experiment(
+    tmp_path, *, features=None, width=64, cpus=(8, 12), tune=False, widths=None, other=None
+):
     """Compile a synthetic placement contract. No opaque test bytes are executed."""
     import numpy as np
     import tvm
@@ -162,27 +164,39 @@ def experiment(tmp_path, *, features=None, width=64, cpus=(8, 12), tune=False, w
     from tvm.flex.target.profiles import load_profile
 
     entry = declaration(True)
-    native = replace(entry.native, mabi="lp64d", mattr=("+v",), pool_extensions=("rvv",))
+    native = replace(entry.native, mabi="lp64d", mattr=("+v",), pool_extensions=("x_pool",))
     entry = replace(
         entry,
         leaf=replace(entry.leaf, native=native),
-        requirements=replace(entry.requirements, extensions=("rvv", "ime1")),
+        requirements=replace(entry.requirements, extensions=("x_pool", "x_accel")),
     )
     entry = bind(entry, NativeCode(verify=inspect), source=b"synthetic object checker")
     base = load_profile("muse_pi_pro")
     profile = replace(
         base,
         name="custom",
-        core=replace(base.core, name="other", count=4, groups=(CoreGroup("pair", 2),)),
-        families=(Family("product", ("ime1",), "pair"),),
+        core=replace(
+            base.core,
+            name="other",
+            isa=replace(base.core.isa, extensions=("rvv", "x_accel", "x_pool", "x_extra")),
+            count=4,
+            groups=(CoreGroup("pair", 2),),
+        ),
+        families=(Family("product", ("x_accel",), "pair"),),
     )
-    desc = CatalogProfile(**{**profile.to_dict(), "version": 2, "catalog": Catalog((entry,))})
+    desc = CatalogProfile(
+        **{
+            **profile.to_dict(),
+            "version": 2,
+            "catalog": Catalog((entry, other) if other else (entry,)),
+        }
+    )
     config = tmp_path / "custom.json"
     config.write_text(desc.to_json())
     all_ids = (8, 10, 12, 14)
     pool = Resources("native", 4, 1 << 20, {"all": all_ids, "pair": (8, 12)}, True)
     deployment = fc.CPUDeployment(
-        features or {"rvv": all_ids, "ime1": (8, 12)},
+        features or {"x_pool": all_ids, "x_accel": (8, 12)},
         width,
         {"math": PAYLOAD},
         {i: width for i in all_ids} if widths is None else widths,
@@ -224,11 +238,56 @@ def test_native_lowering_uses_capabilities_and_opaque_ids(tmp_path):
     [
         dict(width=32),
         dict(cpus=(8, 10)),
-        dict(features={"rvv": (8, 10, 12, 14), "ime1": (8, 10)}),
-        dict(features={"rvv": (8, 12), "ime1": (8, 12)}),
+        dict(features={"x_pool": (8, 10, 12, 14), "x_accel": (8, 10)}),
+        dict(features={"x_pool": (8, 12), "x_accel": (8, 12)}),
         dict(widths={8: 64, 10: 64, 12: 64}),
     ],
 )
 def test_native_lowering_checks_actual_placements(tmp_path, changes):
     with pytest.raises(ValueError):
         experiment(tmp_path, tune=True, **changes)
+
+
+@pytest.mark.parametrize("reason", ["width", "extension", "pool", "abi"])
+def test_disjoint_contracts_share_a_family(tmp_path, reason):
+    """Do not generate code for a high-priority candidate that cannot run."""
+    from tvm.flex.dispatch import compiler as fc
+
+    other = declaration()
+    req = other.requirements
+    kwargs = {}
+    if reason == "width":
+        kwargs["vector_bytes"] = 32
+    elif reason == "extension":
+        req = replace(req, extensions=("x_extra",))
+    elif reason == "pool":
+        kwargs["pool_extensions"] = ("x_extra",)
+    else:
+        kwargs["mabi"] = "ilp32"
+    spec = replace(other.native, library="unused", **kwargs)
+    other = replace(
+        other, id="optional", priority=10, requirements=req, leaf=replace(other.leaf, native=spec)
+    )
+
+    def unexpected(entries):
+        raise AssertionError("generator ran for an ineligible variant")
+
+    other = bind(other, NativeCode(assemble=unexpected, verify=inspect), source=b"unused")
+    ex = experiment(tmp_path, other=other)
+    assert ex.assessment.layers[0].selected == "example"
+    result = fc.build_default(ex)
+    assert dict(result.flex_objects) == {"math": PAYLOAD}
+    assert "optional" in ex.assessment.resolution.excluded
+
+
+def test_native_fixed_rejects_conflicting_partial_evidence(tmp_path):
+    with pytest.raises(ValueError, match="VLEN"):
+        experiment(tmp_path, widths={8: 64, 10: 64, 12: 64, 14: 32})
+
+
+def test_vectors_optional_on_nonvector_deployment():
+    from tvm.flex.dispatch import compiler as fc
+
+    assert fc.CPUDeployment({}, 0).vector_bytes == 0
+    with pytest.raises(ValueError, match="vector"):
+        fc.CPUDeployment({}, -1)
