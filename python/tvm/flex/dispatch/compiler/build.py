@@ -153,9 +153,24 @@ class _Materializer:
                     ids = (
                         task.execution.cpu_ids
                         if ex.affinity_timing
+                        or ex.tune_dense
+                        and not task.kernel
+                        and task.schedule in ("fixed", "identity")
                         else cpu_ids.get(source_names[name])
                     )
-                    if (ex.tune_panels or ex.affinity_timing) and task.schedule in (
+                    if ex.tune_dense and task.schedule in ("auto_tensor", "auto_llvm", "identity"):
+                        from .auto_dense import deploy
+
+                        if candidate is not None and task == candidate[0]:
+                            replay = candidate[2]
+                        elif assignment and assignment.record:
+                            replay = replayed[assignment.record]
+                        elif task.schedule == "identity":
+                            replay = original
+                        else:
+                            raise ValueError("missing deployed schedule")
+                        program = deploy(ex, task, original, ids, replay)
+                    elif (ex.tune_panels or ex.affinity_timing) and task.schedule in (
                         "identity",
                         "panel",
                     ):
@@ -281,7 +296,9 @@ class _Materializer:
             typed, graph, assessment, ex.target, ex.runtime, ex.config
         )
         if ex.deployment is not None:
-            assessment = ex.deployment.assess(assessment, ex.study.snapshot.resources)
+            assessment = ex.deployment.assess(
+                assessment, ex.study.snapshot.resources, tuning=ex.tune_dense
+            )
         if source != ex.source:
             raise ValueError("stale source mapping")
         self.ex.study.validate(assessment)
@@ -291,7 +308,7 @@ class _Materializer:
                 graph,
                 self.bindings,
                 {t.id: t for t in ex.study.tasks},
-                placed=ex if ex.affinity_timing else None,
+                placed=ex if ex.affinity_timing or ex.tune_dense else None,
             )
         main = typed["main"]
         report = assessment.report
@@ -403,14 +420,14 @@ def _build(
             raise ValueError("stale placement policy")
         if any(t.options.get("affinity_timing") != ex.affinity_timing for t in ex.study.tasks):
             raise ValueError("stale placement timing")
-    if ex.tune_panels or ex.affinity_timing:
+    if ex.tune_panels or ex.affinity_timing or ex.tune_dense:
         cpus = ex.study.snapshot.resources.topology["all"]
         if not grouped:
             raise ValueError("missing CPU deployment")
         ex.deployment.verify_widths(ex.assessment.resolution, cpus)
     if (
         ex.deployment is not None
-        and not (ex.tune_panels or ex.affinity_timing)
+        and not (ex.tune_panels or ex.affinity_timing or ex.tune_dense)
         and (trivial or plan is not None)
     ):
         raise ValueError("grouped CPU lowering currently requires fixed assignments")
@@ -451,7 +468,13 @@ def _build(
 
             check_lowered(ex, factory)
         if ex.deployment is not None:
-            factory.flex_objects = ex.deployment.link_objects(ex.assessment.resolution)
+            selected = None
+            if ex.tune_dense:
+                invoked = {r.task for r in factory.flex_manifest.invocations}
+                selected = {t.kernel.id for t in ex.study.tasks if t.id in invoked and t.kernel}
+            factory.flex_objects = ex.deployment.link_objects(
+                ex.assessment.resolution, selected=selected
+            )
         if fixed is not None and factory.flex_manifest != fixed:
             raise ValueError("fixed executor invocations, operands or outputs changed")
         return factory

@@ -216,6 +216,11 @@ class _Strict(PyPostproc):
         except (ValueError, tvm.error.TVMError):
             return False
 
+    def __str__(self):
+        # EvolutionarySearch may stringify a C++-owned clone after its
+        # temporary Python wrapper (used by the default formatter) has died.
+        return f"DenseTensorize({self.spec.name})"
+
     def clone(self):
         return _Strict(self.spec)
 
@@ -223,6 +228,18 @@ class _Strict(PyPostproc):
 def dense_context(extraction, task_id, *, seed=1, search_strategy=None):
     """Use one native generator union and shared postprocessor for a physical task."""
     task = next(t for t in extraction.study.tasks if t.id == task_id)
+    if task.schedule == "auto_llvm" and extraction.tune_dense and not task.kernel:
+        return ms.TuneContext(
+            mod=extraction.tasks[task_id].dispatched[0],
+            target=extraction.target,
+            task_name=task_id,
+            rand_state=seed,
+            num_threads=1,
+            search_strategy=search_strategy,
+            space_generator=ms.space_generator.PostOrderApply(
+                sch_rules="llvm", postprocs="llvm", mutator_probs="llvm"
+            ),
+        )
     spec = _spec(extraction, task)
     if spec.entry.is_panel:
         children = [_spatial(spec, i) for i in range(8)]
@@ -253,3 +270,243 @@ def dense_context(extraction, task_id, *, seed=1, search_strategy=None):
             mutator_probs={ms.mutator.MutateTileSize(): 1.0},
         ),
     )
+
+
+def ordinary_plan(state, resources, cpus):
+    """The ordinary LLVM task may parallelize over a verified deployment."""
+    from ...target import plan_execution
+
+    ids = tuple(resources.topology["all"][: state.threads]) if cpus is None else tuple(cpus)
+    return plan_execution(
+        state,
+        cpu_ids=ids,
+        parallel=True,
+        topology=resources.topology,
+        pinning_supported=resources.pinning,
+    )
+
+
+def alternatives(assessment, specs, names, resources, placements):
+    """Start from ordinary FLEX eligibility, respecting each call's worker budget."""
+    from .parallel import group_plan
+    from .choices import Alternative, Implementation
+
+    state = assessment.resolution
+    layers = {l.occurrence_id: l for l in assessment.layers}
+    result = []
+    for region, choices in specs:
+        (name,) = region.calls
+        work = assessment.report.workloads[layers[name].workload_id]
+        if (
+            work.op != "dense"
+            or work.quantization
+            or tuple(x.dtype for x in (*work.inputs, *work.outputs)) != ("int8", "int8", "int32")
+            or any(len(x.shape) != 2 for x in (*work.inputs, *work.outputs))
+        ):
+            raise ValueError("deployed dense search requires static signed INT8 dense calls")
+        cpus = placements.get(names[name])
+        ordinary_plan(state, resources, cpus)
+        m, k = map(int, work.inputs[0].shape)
+        n = int(work.outputs[0].shape[-1])
+        legal = []
+        fixed = set()
+        for variant in choices:
+            (impl,) = variant.implementations
+            if variant.control or not impl.kernel:
+                continue
+            entry = state.profile.catalog.get(impl.kernel)
+            try:
+                cp = group_plan(state, resources, impl.kernel, cpus)
+            except ValueError:
+                # A call may request more workers than a restricted group.
+                continue
+            op = entry.instruction.op
+            if (
+                not entry.native
+                or m % op.m
+                or n % op.n
+                or not entry.accepts_reduction(k)
+                or (m // op.m) * (n // op.n) % cp.threads
+            ):
+                continue
+            if entry.native.pack_symbol and op.m * k * cp.threads > resources.scratch_bytes:
+                continue
+            legal.append(variant)
+            # A legal sampled one-row schedule can fit even when the prescribed
+            # row group of the fixed control exceeds the scratch reservation.
+            if entry.is_panel:
+                rows = entry.options.row_group
+                if m % (op.m * rows) or (
+                    entry.native.pack_symbol
+                    and rows * op.m * k * cp.threads > resources.scratch_bytes
+                ):
+                    continue
+            fixed.add(impl.kernel)
+        original = next(v for v in choices if v.control == "default")
+        if original.implementations[0].kernel not in fixed:
+            original = Alternative("default", (Implementation(),))
+        controls = [
+            original,
+            *[v for v in choices if v.control != "default" and not v.implementations[0].kernel],
+        ]
+        result.append((region, tuple(controls + legal)))
+    return result
+
+
+def _same_decisions(trace, prefix):
+    """Match a legal sketch before allowing any native instructions to replay."""
+    from .history import _trace_value
+
+    return any(_trace_value(t.as_json()[0]) == prefix for t in (trace, trace.simplified(True)))
+
+
+def _assert_program(mod, workers, entry, symbol=None):
+    """Check that the lowered candidate still participates in the intended operation."""
+    calls = []
+    extents = []
+
+    def visit(node):
+        if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
+            extents.append(int(node.extent))
+        if isinstance(node, tir.Call) and node.op.same_as(tvm.ir.Op.get("tir.call_extern")):
+            calls.append(node.args[0].value)
+        if isinstance(node, tir.Block) and AUTO in node.annotations:
+            raise ValueError("unresolved intrinsic annotation")
+
+    tir.stmt_functor.post_order_visit(mod["main"].body, visit)
+    if len(extents) != 1 or extents[0] < workers or extents[0] % workers:
+        raise ValueError("missing or uneven parallel launch")
+    expected = []
+    if entry:
+        if entry.native.pack_symbol:
+            expected.append(entry.native.pack_symbol)
+        expected.append(symbol)
+    if calls != expected:
+        raise ValueError(f"incorrect dense calls {calls}, expected {expected}")
+
+
+def checked_dense_trace(ex, task, trace):
+    """Reconstruct the physical schedule from legal decisions and the live library.
+
+    Do not execute a stored postprocessor or accept a different intrinsic,
+    cache transform or import. Native search may drop redundant queries.
+    """
+    from .history import _trace_value
+    from ..tuning.evolution import trace_issue
+
+    if (
+        not ex.tune_dense
+        or task.id not in ex.search_tasks
+        or task.schedule not in ("auto_llvm", "auto_tensor")
+    ):
+        raise ValueError("unrecognized dense search task")
+    original = ex.tasks[task.id].dispatched[0]
+    if _tir_digest(original) != task.tir:
+        raise ValueError("stale deployed TIR")
+    inst, decisions = trace
+    cut = [i for i, v in enumerate(inst) if v[0] == "EnterPostproc"]
+    if len(cut) != 1:
+        raise ValueError("expected one complete postprocessing pass")
+    prefix = _trace_value(inst[: cut[0]])
+    samples = [i for i, item in enumerate(prefix) if item[0].startswith("Sample")]
+    if (
+        not samples
+        or sorted(d[0] for d in decisions if d[1] is not None) != samples
+        or len(decisions) != len(samples)
+    ):
+        raise ValueError("incomplete or unexpected tiling decisions")
+    # Unsimplified LLVM sketches contain read-only consumer queries. They
+    # are checked in the exact prefix match below. Keep the local policy intact.
+    if task.schedule == "auto_llvm" and trace_issue([i for i in inst if i[0] != "GetConsumers"]):
+        raise ValueError("unverified LLVM trace")
+    ctx = dense_context(ex, task.id)
+    if not any(_same_decisions(sketch.trace, prefix) for sketch in ctx.generate_design_space()):
+        raise ValueError("outside the declared dense search space")
+    sch = tir.Schedule(original, seed=1)
+    tir.schedule.Trace.apply_json_to_schedule([inst[: cut[0]], decisions], sch)
+    sch.enter_postproc()
+    if not all(p.apply(sch) for p in ctx.space_generator.postprocs):
+        raise ValueError("failed dense postprocessing")
+    if _trace_value(sch.trace.as_json()) != _trace_value(trace):
+        raise ValueError("dense trace has unexpected decisions or postprocessing")
+    entry = symbol = None
+    if task.kernel:
+        contract = _spec(ex, task)
+        entry = contract.entry
+        symbol = entry.native.symbol if entry.is_panel else contract.artifact.symbol
+    _assert_program(sch.mod, task.execution.threads, entry, symbol)
+    return sch.mod
+
+
+def _drop_overwritten_zero(func):
+    """Remove only the init of the verified single full-K overwrite block."""
+    count = 0
+
+    def rewrite(b):
+        nonlocal count
+        if b.name_hint != BLOCK + "_o":
+            return None
+        reductions = [i for i in b.iter_vars if i.iter_type == tir.IterVar.CommReduce]
+        if (
+            b.init is None
+            or any(int(i.dom.extent) != 1 for i in reductions)
+            or not isinstance(b.body, tir.Evaluate)
+            or not isinstance(b.body.value, tir.Call)
+        ):
+            raise ValueError("expected an initializing whole-reduction call")
+        count += 1
+        return tir.Block(
+            b.iter_vars,
+            b.reads,
+            b.writes,
+            b.name_hint,
+            b.body,
+            None,
+            b.alloc_buffers,
+            b.match_buffers,
+            b.annotations,
+        )
+
+    body = tir.stmt_functor.ir_transform(func.body, None, rewrite, ["tir.Block"])
+    if count != 1:
+        raise ValueError("expected exactly one overwritten initializer")
+    return func.with_body(body)
+
+
+def deploy(ex, task, original, ids, scheduled):
+    """The searched TIR itself is deployed with the verified CPU mask."""
+    from .parallel import group_plan
+
+    state = ex.assessment.resolution
+    resources = ex.study.snapshot.resources
+    key = task.kernel.id if task.kernel else None
+    if task.schedule == "auto_llvm":
+        expected = ordinary_plan(state, resources, ids)
+    else:
+        expected = group_plan(state, resources, key, ids)
+    if (
+        task.execution != expected
+        or task.id != f"{key or 'scalar'}.{task.schedule}.{task.digest[:16]}"
+        or _tir_digest(original) != task.tir
+    ):
+        raise ValueError("stale dense task or placement")
+    fn = scheduled["main"]
+    if task.schedule == "identity":
+        if not tvm.ir.structural_equal(original, scheduled):
+            raise ValueError("identity requires the unscheduled dense")
+    elif key and state.profile.catalog.get(key).is_panel:
+        fn = _drop_overwritten_zero(fn)
+    return tvm.IRModule({"main": fn.with_cpu_affinity(expected.cpu_ids)})
+
+
+def build_dense_candidate(extraction, task_id, schedule, *, mod_name="default"):
+    """Build only a reproduced candidate. No timings are manufactured here."""
+    from .build import _build
+
+    task = next((t for t in extraction.study.tasks if t.id == task_id), None)
+    if task is None or not isinstance(schedule, tir.Schedule):
+        raise ValueError("expected a dense search task and native schedule")
+    checked = checked_dense_trace(extraction, task, schedule.trace.as_json())
+    if not tvm.ir.structural_equal(checked, schedule.mod):
+        raise ValueError("schedule and dense trace disagree")
+    return _build(extraction, None, {}, mod_name, candidate=(task, None, checked))

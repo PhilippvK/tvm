@@ -105,6 +105,7 @@ def plan_execution(
     topology=None,
     pinning_supported=False,
     cpu_ids=None,
+    parallel=False,
 ):
     """Plan a scalar or requested family under the target's global thread budget.
 
@@ -125,6 +126,11 @@ def plan_execution(
 
     selected = core if group == "all" else next(g for g in core.groups if g.name == group)
     limit = min(resolution.threads, selected.count or resolution.threads)
+    if type(parallel) is not bool or (
+        parallel
+        and (family is not None or not isinstance(resolution, GroupResolution) or cpu_ids is None)
+    ):
+        raise ValueError("parallel scalar TIR requires a verified explicit deployment")
     if cpu_ids is not None:
         if not isinstance(resolution, GroupResolution) or topology is None or not selected.cpu_ids:
             raise ValueError("explicit CPU selection requires verified deployment and topology")
@@ -142,7 +148,7 @@ def plan_execution(
             not chosen.issubset(resolution.features.get(ext, ())) for ext in model.requires
         ):
             raise ValueError(f"unverified capability for selected CPUs in {group}")
-        if family is None and len(cpu_ids) != 1:
+        if family is None and not parallel and len(cpu_ids) != 1:
             raise ValueError("a scalar call requires exactly one CPU")
         if threads is not None and threads != len(cpu_ids):
             raise ValueError("CPU count disagrees with requested threads")

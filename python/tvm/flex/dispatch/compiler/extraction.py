@@ -79,6 +79,7 @@ class Extraction:
     call_cpu_ids: Optional[Mapping[str, Tuple[int, ...]]] = None
     independent: bool = False
     tune_panels: bool = False
+    tune_dense: bool = False
     # (physical task, native trace digest) -> expected scheduled program.
     llvm_admissions: Optional[Mapping[Tuple[str, str], str]] = None
     # Timing contract is also part of each placed task's digest.
@@ -193,7 +194,12 @@ def _bind(
             assessment.report.workloads[occurrence.workload_id], impl.im2col, panel
         )
     if grouped:
-        execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
+        if mode == "auto_llvm":
+            from .auto_dense import ordinary_plan
+
+            execution = ordinary_plan(assessment.resolution, resources, cpu_ids)
+        else:
+            execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
         if "affinity_timing" in options:
             work = assessment.report.workloads[occurrence.workload_id]
             if work.op in ("cast", "transpose"):
@@ -201,9 +207,20 @@ def _bind(
         if patch and scratch + private * execution.threads > resources.scratch_bytes:
             raise ValueError("insufficient scratch for gathered patches")
         placed_default = (
-            "affinity_timing" in options and mode == "fixed" and impl.kernel is not None
+            mode == "fixed"
+            and impl.kernel is not None
+            and (
+                "affinity_timing" in options
+                or (
+                    "dense_search" in options
+                    and assessment.resolution.profile.catalog.get(kernel).is_panel
+                )
+            )
         )
-        if mode in ("panel", "identity") or placed_default:
+        auto_panel = (
+            mode == "auto_tensor" and assessment.resolution.profile.catalog.get(kernel).is_panel
+        )
+        if mode in ("panel", "identity") or placed_default or auto_panel:
             from ...intrin.native import panel_for
 
             state = assessment.resolution
@@ -415,10 +432,16 @@ def extract(
     deployment=None,
     call_cpu_ids=None,
     tune_panels=False,
+    tune_dense=False,
     patch_panels=None,
     affinity_timing=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
+
+    Set tune_dense=True for a verified native CPU deployment of signed INT8
+    dense calls. Discover the eligible update, complete-panel and ordinary
+    LLVM tasks automatically. Constant packing is bound to the task. This
+    option has its own checked candidate builder and database replay path.
 
     A Group supplies complete alternatives for its calls. Remaining calls
     receive automatic one-call regions. Alternatively, per_call maps original
@@ -509,6 +532,12 @@ def extract(
         for impl in alternative.implementations
     ):
         raise ValueError("per-implementation placement requires per_call and a CPU deployment")
+    if (
+        type(tune_dense) is not bool
+        or tune_dense
+        and (deployment is None or tune_panels or per_call is not None or groups or patch_panels)
+    ):
+        raise ValueError("dense search needs automatic groups and a CPU deployment")
     if type(tune_panels) is not bool or (tune_panels and deployment is None):
         raise ValueError("panel search requires a verified CPU deployment")
     from .patch_panel import requests, implementation
@@ -524,8 +553,8 @@ def extract(
             or (groups and not placed)
         ):
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
-        a = deployment.assess(a, resources)
-        if tune_panels or patches or spatial:
+        a = deployment.assess(a, resources, tuning=tune_dense)
+        if tune_panels or tune_dense or patches or spatial:
             deployment.verify_widths(a.resolution, resources.topology["all"])
     else:
         _pool(groups, per_call is not None, a.resolution, resources, executor, target, config)
@@ -547,6 +576,10 @@ def extract(
             from .patch_panel import resolve_columns
 
             specs, bindings = resolve_columns(a.resolution, resources, specs)
+    elif tune_dense:
+        from .auto_dense import alternatives
+
+        specs = alternatives(a, specs, names, resources, call_cpu_ids)
     elif deployment is not None:
         selected = []
         for r, choices in specs:
@@ -579,6 +612,8 @@ def extract(
 
         config["tir.max_stack_alloca"] = stack_threshold(a.report, specs, resources, a.resolution)
     options_for_task = dict(config)
+    if tune_dense:
+        options_for_task["dense_search"] = "native-v1"
     if placed:
         options_for_task["affinity_timing"] = affinity_timing
     if source.folded:
@@ -651,6 +686,10 @@ def extract(
                     (opt.id, name),
                     (patches.get(names[name]), impl.cpu_ids or call_cpu_ids.get(names[name])),
                 )
+                if tune_dense and not opt.control:
+                    mode = "auto_tensor" if impl.kernel else "auto_llvm"
+                if tune_dense and not impl.kernel and opt.control:
+                    ids = (ids or resources.topology["all"])[:1]
                 if (tune_panels or spatial) and not opt.control:
                     mode = "panel" if impl.kernel else "fixed"
                 t = _bind(
@@ -716,6 +755,7 @@ def extract(
         affinity_timing=affinity_timing,
         deployment=deployment,
         tune_panels=tune_panels,
+        tune_dense=tune_dense,
         call_cpu_ids=call_cpu_ids,
         assessment=a,
         study=study,

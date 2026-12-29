@@ -316,7 +316,7 @@ def _match(entry, resolution, work, occurrence, layer):
     return Candidate(entry.family, entry.id, entry.digest, tuple(reasons), tuple(shifts), packed)
 
 
-def select(resolution, work, occurrence, layer):
+def select(resolution, work, occurrence, layer, *, tuning=False):
     """Choose one unambiguous entry by requested family order and descending priority."""
     candidates = []
     valid = {}
@@ -340,7 +340,9 @@ def select(resolution, work, occurrence, layer):
         best = [entry.id for entry in first if entry.priority == first[0].priority]
         if len(best) == 1:
             selected = best[0]
-        else:
+        elif not tuning:
+            # Equal priorities cannot choose a unique default. A tuner can still
+            # compare all the legal alternatives and retain a scalar default.
             tie = Rejection("ambiguous", "equal priority matches " + ", ".join(best))
             candidates = [
                 replace(c, reasons=(tie,)) if c.kernel_id in best else c for c in candidates

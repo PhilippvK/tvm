@@ -90,11 +90,20 @@ class CPUDeployment:
             if any(self.cpu_vector_bytes.get(i) != self.vector_bytes for i in cpus):
                 raise ValueError("missing or inconsistent VLEN evidence for the pool")
 
-    def link_objects(self, state):
-        """Link explicitly bound, requested object slots. Never load native bytes on the host."""
+    def link_objects(self, state, *, selected=None):
+        """Verify the inventory or link only the entries selected by an audited graph."""
         from ...intrin.native import link_objects
 
-        return link_objects(self._entries(state), self.objects)
+        entries = self._entries(state)
+        if selected is None:
+            return link_objects(entries, self.objects)
+        entries = tuple(e for e in entries if e.id in selected)
+        if {e.id for e in entries} != set(selected):
+            raise ValueError("unverified native library selection")
+        supplied = {
+            e.native.library: self.objects[e.native.library] for e in entries if e.object_sha256
+        }
+        return link_objects(entries, supplied)
 
     def _incompatibility(self, state, entry, group, pool):
         """Check each alternative before asking a library to generate any code."""
@@ -119,7 +128,7 @@ class CPUDeployment:
             return f"missing object {native.library}"
         return None
 
-    def assess(self, original, resources):
+    def assess(self, original, resources, *, tuning=False):
         """Recompute every legality decision before extraction and before materialization."""
         state = original.resolution
         if (
@@ -177,7 +186,7 @@ class CPUDeployment:
         bound = inventory(replace(bound, object_digests=objects))
         if bound.unavailable:
             raise ValueError(f"unsupported grouped target: {dict(bound.unavailable)}")
-        return _assess(bound, original.report).require_scalar()
+        return _assess(bound, original.report, tuning=tuning).require_scalar()
 
 
 def placements(requested, source, deployment):

@@ -253,12 +253,15 @@ def _issues(ex, task, observation, record, group):
         ):
             yield "llvm_contract"
     panel = ex.tune_panels and task.schedule in ("panel", "identity")
+    deployed = ex.tune_dense and task.schedule in ("auto_llvm", "auto_tensor", "identity")
+    if deployed and trial.context != task.id:
+        yield "dense_context"
     if panel and trial.context != task.id:
         yield "panel_context"
     pooled = ("im2col" in task.options and task.execution.threads > 1) or (
         panel and task.schedule == "panel"
     )
-    if "Bind" in trial.trace or ("Parallel" in trial.trace and not (pooled or learned)):
+    if "Bind" in trial.trace or ("Parallel" in trial.trace and not (pooled or learned or deployed)):
         yield "nonserial_trace"
     if (bool(task.kernel) and not panel) != ("Tensorize" in trial.trace):
         yield "kernel_contract"
@@ -310,11 +313,15 @@ def _resolve(ex, observations, database, baseline):
                     expected, problem = expected_program(ex, group, task, record)
                     if problem:
                         problems.append(problem)
+                elif ex.tune_dense and task.schedule in ("auto_llvm", "auto_tensor"):
+                    from .auto_dense import checked_dense_trace
+
+                    expected = checked_dense_trace(ex, task, record.trace)
                 elif ex.tune_panels and task.schedule == "panel":
                     from .panel_search import checked_trace
 
                     _, expected = checked_trace(ex, task, record.trace)
-                elif ex.tune_panels and task.schedule == "identity":
+                elif (ex.tune_panels or ex.tune_dense) and task.schedule == "identity":
                     expected = ex.tasks[task.id].dispatched[0]
                 elif admitted is None and not checked_binding(ex, task, record):
                     problems.append("kernel_implementation")

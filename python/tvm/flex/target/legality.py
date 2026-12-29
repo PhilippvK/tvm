@@ -112,7 +112,7 @@ def _data_types(work):
     return {t.dtype for t in (*inputs, *work.outputs) if t.dtype != "bool"}
 
 
-def _layer(resolution, occurrence, work, constant_only):
+def _layer(resolution, occurrence, work, constant_only, *, tuning=False):
     profile = resolution.profile
     errors, blockers = [], []
     spaces = ()
@@ -146,7 +146,11 @@ def _layer(resolution, occurrence, work, constant_only):
         (),
         constant_only=constant_only,
     )
-    return select(resolution, work, occurrence, layer) if resolution.requested else layer
+    return (
+        select(resolution, work, occurrence, layer, tuning=tuning)
+        if resolution.requested
+        else layer
+    )
 
 
 def assess(target, report, *, runtime=None):
@@ -158,7 +162,7 @@ def assess(target, report, *, runtime=None):
     return _assess(resolve(target, runtime=runtime), report)
 
 
-def _assess(resolution, report):
+def _assess(resolution, report, *, tuning=False):
     # FoldConstant uses an ordinary host evaluator. Do not introduce a
     # device-only operator inside a subgraph independent of runtime inputs.
     dynamic = {arg.id for arg in report.inputs}
@@ -166,7 +170,11 @@ def _assess(resolution, report):
     for c in report.occurrences:
         if any(edge.source in dynamic for edge in c.arguments):
             dynamic.add(c.id)
-        layers.append(_layer(resolution, c, report.workloads[c.workload_id], c.id not in dynamic))
+        layers.append(
+            _layer(
+                resolution, c, report.workloads[c.workload_id], c.id not in dynamic, tuning=tuning
+            )
+        )
     return Assessment(resolution, report, tuple(layers))
 
 

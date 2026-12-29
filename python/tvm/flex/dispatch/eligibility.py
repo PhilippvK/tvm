@@ -37,6 +37,7 @@ def _execution(resolution, available, task):
             topology=available.topology or None,
             pinning_supported=available.pinning,
             cpu_ids=plan.cpu_ids if isinstance(resolution, GroupResolution) else None,
+            parallel=task.schedule == "auto_llvm",
         )
     except ValueError as err:
         yield f"execution: {err}"
