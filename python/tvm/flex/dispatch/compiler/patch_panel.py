@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Opt-in fixed X60 panels over signed spatial patches.
+"""Opt-in fixed native panels over signed spatial patches.
 
 The physical operands are the same ones described by the scalar patch
 implementation. The direct dense/pointwise matcher is never relaxed.
@@ -27,7 +27,7 @@ from typing import Mapping
 from tvm import ir, relay, tir
 
 from ...intrin.match import target_checks
-from ...intrin.x60 import panel_for
+from ...intrin.native import panel_for
 from ...target.execution import GroupResolution
 from ..layouts import conv_geometry
 from .choices import Alternative, Implementation
@@ -48,18 +48,18 @@ def requests(source, entries, deployment, tune):
 
 
 def _entry(resolution, key):
-    if not isinstance(resolution, GroupResolution) or resolution.vector_bytes != 32:
-        raise ValueError("X60 patches require verified VLEN 256")
+    if not isinstance(resolution, GroupResolution):
+        raise ValueError("native patches require a verified group")
     try:
         entry = resolution.profile.catalog.get(key)
     except (KeyError, StopIteration) as err:
         raise ValueError(f"unknown panel {key}") from err
     if (
-        entry.implementation.provider not in ("x60_panel_v1", "x60_import_v1")
+        not entry.is_panel
         or entry.family not in resolution.requested
         or entry.options.row_group != 1
     ):
-        raise ValueError("expected an enabled X60 single-group panel")
+        raise ValueError("expected an enabled native single-group panel")
     errors = list(target_checks(entry, resolution))
     if errors:
         raise ValueError(f"unavailable panel {key}: {errors[0].code}")

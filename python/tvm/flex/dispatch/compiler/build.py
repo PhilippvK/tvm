@@ -405,8 +405,9 @@ def _build(
             raise ValueError("stale placement timing")
     if ex.tune_panels or ex.affinity_timing:
         cpus = ex.study.snapshot.resources.topology["all"]
-        if not grouped or any(ex.deployment.cpu_vector_bytes.get(i) != 32 for i in cpus):
-            raise ValueError("missing VLEN evidence for panel deployment")
+        if not grouped:
+            raise ValueError("missing CPU deployment")
+        ex.deployment.verify_widths(ex.assessment.resolution, cpus)
     if (
         ex.deployment is not None
         and not (ex.tune_panels or ex.affinity_timing)
@@ -463,7 +464,7 @@ def build_default(extraction, *, mod_name="default", replay=None, patch_epilogue
     extraction. A tuned selection always requires build and its database.
 
     Pass an original convolution ID as patch_epilogue to execute one
-    exclusive bias and signed per-axis requantization on its local IME1
+    exclusive bias and signed per-axis requantization on its local register
     workers. Replay requires the same explicit opt-in.
     """
     return _build(extraction, None, {}, mod_name, fixed=replay, patch_epilogue=patch_epilogue)

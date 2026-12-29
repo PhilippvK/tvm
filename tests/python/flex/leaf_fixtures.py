@@ -22,7 +22,7 @@ import sys
 APPS = Path(__file__).resolve().parents[3] / "apps"
 sys.path.insert(0, str(APPS))
 try:
-    from flex_models import pie, pie_tile
+    from flex_models import ime1, pie, pie_tile, updates, x60
 finally:
     sys.path.pop(0)
 
@@ -85,3 +85,15 @@ def sweep(
         points=menu.points,
         per_call={k: tuple(p.impl for p in v) for k, v in menu.per_call.items()},
     )
+
+
+def with_updates(target):
+    """Freeze the independently supplied fixed-update library into a target."""
+    from tempfile import TemporaryDirectory
+    from tvm.target import Target
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "updates.json"
+        base = target.split("-profile=", 1)[1].split()[0]
+        path.write_text(updates.profile(base).to_json())
+        return Target(target.replace("-profile=" + base, "-profile=" + str(path)))

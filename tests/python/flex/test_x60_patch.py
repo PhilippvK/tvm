@@ -23,7 +23,7 @@ import pytest
 import tvm
 from tvm import relay
 from tvm.flex.dispatch import compiler as fc, Resources
-from tvm.flex.intrin import x60
+from leaf_fixtures import x60
 
 ALL = tuple(range(8))
 SUB = ALL[:4]
@@ -243,7 +243,7 @@ def test_host_panel_abi(tmp_path, family, mode, channels, order, layout, stride)
     The host cannot execute X60 instructions. Only the two external symbols
     are replaced, and host execution uses its ordinary unpinned worker pool.
     """
-    from tvm.flex.dispatch.compiler.x60_patch import lower
+    from tvm.flex.dispatch.compiler.patch_panel import lower
 
     ex, p, w = example(
         tmp_path,
@@ -297,8 +297,9 @@ def quantized_tail(x, kind, n):
     return relay.clip(out, -7, 127)
 
 
-def test_opt_in_patch_epilogue(tmp_path):
-    ex, p, _ = example(tmp_path, family="ime1", tail="ordinary", rounding=True)
+@pytest.mark.parametrize("family", ["ime1", "rvv"])
+def test_opt_in_patch_epilogue(tmp_path, family):
+    ex, p, _ = example(tmp_path, family=family, tail="ordinary", rounding=True)
     ref = fc.build_default(ex).flex_manifest
     assert len(ref.invocations) == 4 and "epilogue" not in ref.to_json()
     factory = fc.build_default(ex, patch_epilogue="call0")
@@ -343,7 +344,6 @@ def test_opt_in_patch_epilogue(tmp_path):
         ({"rounding": False}, "rounding"),
         ({"mode": "global"}, "local"),
         ({"budget": 4 * 4 * 144 * 2}, "scratch"),
-        ({"family": "rvv"}, "IME1"),
     ],
 )
 def test_patch_epilogue_guard(tmp_path, changes, reason):
@@ -362,13 +362,14 @@ def test_epilogue_needs_preserved_id(tmp_path):
             fc.build_default(ex, patch_epilogue=value)
 
 
-def test_epilogue_tflite_ties_and_saturation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family", ["ime1", "rvv"])
+def test_epilogue_tflite_ties_and_saturation(tmp_path, monkeypatch, family):
     """Run the actual TIR over two N tiles with the host panel ABI oracle."""
     import json
-    from tvm.flex.dispatch.compiler import x60_patch
+    from tvm.flex.dispatch.compiler import patch_panel
 
     captured = []
-    program = x60_patch.program
+    program = patch_panel.program
 
     def capture(*args, **kwargs):
         prim = program(*args, **kwargs)
@@ -376,8 +377,8 @@ def test_epilogue_tflite_ties_and_saturation(tmp_path, monkeypatch):
             captured.append(prim)
         return prim
 
-    monkeypatch.setattr(x60_patch, "program", capture)
-    ex, p, w = example(tmp_path, family="ime1", n=32, tail="ordinary", rounding=True)
+    monkeypatch.setattr(patch_panel, "program", capture)
+    ex, p, w = example(tmp_path, family=family, n=32, tail="ordinary", rounding=True)
     fac = fc.build_default(ex, patch_epilogue="call0")
     (prim,) = captured
     assert "q_multiply_shift_per_axis" in prim.script()

@@ -23,7 +23,7 @@ import pytest
 import tvm
 from tvm import relay
 from tvm.flex.dispatch import compiler as fc, Resources
-from tvm.flex.intrin import ime1
+from leaf_fixtures import ime1, with_updates
 from tvm.flex.target import resolve
 from tvm.flex.intrin.artifact import artifact
 
@@ -56,7 +56,7 @@ def graph(rows=(1, 8, 3), n=64, k=128, dynamic=False):
 def extract(deployment, mod=None, target=TARGET, resources=CPU, **kwargs):
     return fc.extract(
         graph() if mod is None else mod,
-        target,
+        with_updates(target),
         protocol="cases",
         toolchain="rv64",
         numerical="exact",
@@ -97,7 +97,7 @@ def test_group_preconditions(device):
             extract(replace(device, objects=objects))
     with pytest.raises(ValueError, match="target"):
         extract(device, target=TARGET.replace(",+v ", " "))
-    assert not resolve(TARGET).enabled
+    assert not resolve(with_updates(TARGET)).enabled
 
 
 def test_fixed_plans_and_object_identity(device):
@@ -111,7 +111,7 @@ def test_fixed_plans_and_object_identity(device):
     assert all(t.execution.threads == len(t.execution.cpu_ids) for t in chosen)
     assert ex.assessment.resolution.object_digests["ime1"] == ime1.OBJECT_SHA256
     assert b"test-only" not in ex.study.to_json().encode()
-    assert not resolve(TARGET).enabled
+    assert not resolve(with_updates(TARGET)).enabled
 
 
 def test_shapes_weights_and_priority(device):

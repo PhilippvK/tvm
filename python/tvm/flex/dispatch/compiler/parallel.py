@@ -69,17 +69,26 @@ class CPUDeployment:
         object.__setattr__(self, "features", MappingProxyType(features))
         object.__setattr__(self, "objects", MappingProxyType(dict(self.objects)))
 
-    def link_objects(self, state):
-        """Generate only the explicitly requested X60 catalog, keeping native bytes out of JSON."""
-        entries = state.profile.catalog.entries if state.profile.version == 2 else ()
-        panels = [e for e in entries if e.implementation.provider == "x60_panel_v1"]
-        if not panels:
-            return self.objects
-        if self.vector_bytes != 32 or state.profile.core.name != "x60":
-            raise ValueError("the panel library requires X60 with VLEN=256")
-        from ...intrin.x60 import library
+    @staticmethod
+    def _entries(state):
+        if state.profile.version != 2:
+            return ()
+        return tuple(e for e in state.profile.catalog.entries if e.family in state.requested)
 
-        return MappingProxyType({**self.objects, "x60": library(panels)})
+    def verify_widths(self, state, cpus):
+        """Check measured lengths for every worker a vector panel may use."""
+        if any(
+            e.native and (e.native.vector_bytes or e.native.min_vector_bytes)
+            for e in self._entries(state)
+        ):
+            if any(self.cpu_vector_bytes.get(i) != self.vector_bytes for i in cpus):
+                raise ValueError("missing or inconsistent VLEN evidence for the pool")
+
+    def link_objects(self, state):
+        """Link explicitly bound, requested object slots. Never load native bytes on the host."""
+        from ...intrin.native import link_objects
+
+        return link_objects(self._entries(state), self.objects)
 
     def assess(self, original, resources):
         """Recompute every legality decision before extraction and before materialization."""
@@ -90,9 +99,8 @@ class CPUDeployment:
             or state.runtime.threading != "thread_pool"
             or not state.runtime.affinity
             or not state.requested
-            or set(state.requested) - {"rvv", "ime1"}
         ):
-            raise ValueError("grouped lowering requires an RVV or IME1 target and a native pool")
+            raise ValueError("grouped lowering requires requested kernels and a native pool")
         if resources.workers < state.threads:
             raise ValueError("insufficient workers for the requested thread budget")
         if not resources.pinning:
@@ -100,55 +108,38 @@ class CPUDeployment:
         if not resources.topology.get("all"):
             raise ValueError("verified physical topology required")
         cpu_ids = resources.topology["all"]
-        if not set(cpu_ids).issubset(self.features.get("rvv", ())):
-            raise ValueError("RVV capability is unverified for the selected CPUs")
-        bits = state.options.get("flex-rvv-vlen")
+        bits = state.vector_bits
         if bits is not None and (
             self.vector_bytes * 8 != bits
             or any(self.cpu_vector_bytes.get(cpu) != self.vector_bytes for cpu in cpu_ids)
         ):
-            raise ValueError("exact RVV VLEN must be verified on every CPU in the pool")
-        if self.vector_bytes < 16:
-            raise ValueError("insufficient RVV vector length")
+            raise ValueError("exact VLEN must be verified on every CPU in the pool")
+        models = {family.name: family for family in state.profile.families}
+        entries = self._entries(state)
         for family in state.requested:
             plan = plan_execution(
                 state, family=family, topology=resources.topology, pinning_supported=True
             )
-            if not set(plan.cpu_ids).issubset(self.features.get(family, ())):
-                raise ValueError(f"{family} capability missing for the planned CPU group")
-        objects = {}
-        if "ime1" in state.requested and (
-            state.profile.version != 2
-            or any(
-                e.implementation.provider == "ime1_gemm_i8_v1"
-                for e in state.profile.catalog.entries
-            )
-        ):
-            from ...intrin.ime1 import object_digest
-
-            if self.vector_bytes != 32:
-                raise ValueError("IME1 requires exactly 32 bytes per vector register")
-            objects["ime1"] = object_digest(self.objects.get("ime1"))
-        external = (
-            [
-                e
-                for e in state.profile.catalog.entries
-                if e.implementation.provider == "x60_import_v1"
-            ]
-            if state.profile.version == 2
-            else []
-        )
-        if external:
-            if self.vector_bytes != 32 or state.profile.core.name != "x60":
-                raise ValueError("the panel library requires X60 with VLEN=256")
-            from ...intrin.x60 import verify_import
-
-            objects["x60_import"] = verify_import(external, self.objects.get("x60_import"))
-        if set(self.objects) != set(objects):
-            raise ValueError("unexpected native object")
+            required = set(models[family].requires)
+            for entry in entries:
+                if entry.family != family or not entry.native:
+                    continue
+                required.update(entry.requirements.extensions)
+                native = entry.native
+                if native.vector_bytes and self.vector_bytes != native.vector_bytes:
+                    raise ValueError(
+                        f"{family} requires exactly {native.vector_bytes} bytes per vector register (VLEN)"
+                    )
+                if self.vector_bytes < native.min_vector_bytes:
+                    raise ValueError("insufficient vector length")
+                for ext in native.pool_extensions:
+                    if not set(cpu_ids).issubset(self.features.get(ext, ())):
+                        raise ValueError(f"{ext} capability missing for the pool")
+            for ext in sorted(required):
+                if not set(plan.cpu_ids).issubset(self.features.get(ext, ())):
+                    raise ValueError(f"{ext} capability missing for the planned CPU group")
         payload = self.link_objects(state)
-        if "x60" in payload:
-            objects["x60"] = hashlib.sha256(payload["x60"]).hexdigest()
+        objects = {key: hashlib.sha256(data).hexdigest() for key, data in payload.items()}
         bound = inventory(
             GroupResolution(
                 **vars(state),
@@ -182,8 +173,9 @@ def placements(requested, source, deployment):
 
 def group_plan(state, resources, kernel, cpu_ids=None):
     """Use a verified subset or the default worker budget for this call."""
-    family = state.profile.catalog.get(kernel).family if kernel else None
-    return plan_execution(
+    entry = state.profile.catalog.get(kernel) if kernel else None
+    family = entry.family if entry else None
+    plan = plan_execution(
         state,
         family=family,
         threads=None if family else 1,
@@ -191,6 +183,12 @@ def group_plan(state, resources, kernel, cpu_ids=None):
         topology=resources.topology,
         pinning_supported=resources.pinning,
     )
+    if entry and any(
+        not set(plan.cpu_ids) <= set(state.features.get(ext, ()))
+        for ext in entry.requirements.extensions
+    ):
+        raise ValueError("unverified kernel capability for requested CPUs")
+    return plan
 
 
 def _scalar_operands(ex, assessment, graph, call, args):
@@ -235,7 +233,7 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
         layer = layers[call.id]
         key = task.kernel.id if task.kernel else None
         if key and "im2col" in task.options:
-            from .x60_patch import validate_operands
+            from .patch_panel import validate_operands
 
             validate_operands(task, report.workloads[call.workload_id], graph.arrays, call, args)
             continue
@@ -288,13 +286,13 @@ def fixed_program(ex, task, original, cpu_ids):
             return original
         return ir.IRModule({"main": original["main"].with_cpu_affinity(expected.cpu_ids)})
     if "im2col" in task.options:
-        from .x60_patch import lower
+        from .patch_panel import lower
 
         return lower(ex, task, original, expected.cpu_ids)
     entry = state.profile.catalog.get(key)
     if entry.digest != task.kernel.digest or task.packing != "NK-nk":
         raise ValueError("stale packed group kernel")
-    if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1"):
+    if entry.is_panel:
         from .panel import lower_panel
 
         program = lower_panel(original, entry, expected.cpu_ids)

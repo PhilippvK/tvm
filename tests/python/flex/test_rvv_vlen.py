@@ -144,12 +144,14 @@ def test_conflicting_import_rejected():
 
 
 def _extract(device, width=EXACT):
+    from leaf_fixtures import with_updates
+
     data = relay.var("x", shape=(8, 128), dtype="int8")
     weights = relay.const(np.ones((64, 128), dtype="int8"))
     mod = tvm.IRModule.from_expr(relay.nn.dense(data, weights, out_dtype="int32"))
     return fc.extract(
         mod,
-        BASE + width + " -num-cores=8",
+        with_updates(BASE + width + " -num-cores=8"),
         protocol="cases",
         toolchain="rv64",
         numerical="exact",

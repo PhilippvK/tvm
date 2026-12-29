@@ -24,7 +24,7 @@ import pytest
 import tvm
 from tvm import relay, meta_schedule as ms
 from tvm.flex.dispatch import compiler as fc, Resources
-from tvm.flex.intrin import x60
+from leaf_fixtures import x60
 from compiler_fixtures import native
 
 ALL = tuple(range(8))

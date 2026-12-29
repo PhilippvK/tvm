@@ -23,7 +23,7 @@ import subprocess
 
 import pytest
 
-from tvm.flex.intrin import x60
+from leaf_fixtures import x60
 
 
 def test_native_word_and_layout():
@@ -78,15 +78,18 @@ def test_shapes_reject_tails():
     ],
 )
 def test_cross_assembly(tmp_path, config):
-    if not shutil.which("clang-18") or not shutil.which("llvm-objdump-18"):
-        pytest.skip("RISC-V cross assembler checks require LLVM 18")
+    if not shutil.which(x60._llvm_tool("clang")) or not shutil.which(
+        x60._llvm_tool("llvm-objdump")
+    ):
+        pytest.skip("RISC-V cross assembler checks require LLVM tools")
     p = x60.Panel(*config)
     b = x60.assemble([p])
     assert b == x60.assemble([p]) and b[:4] == b"\x7fELF"
     obj = tmp_path / "test.o"
     obj.write_bytes(b)
     dis = subprocess.check_output(
-        ["llvm-objdump-18", "-d", "--mattr=+v", "--no-show-raw-insn", str(obj)], text=True
+        [x60._llvm_tool("llvm-objdump"), "-d", "--mattr=+v", "--no-show-raw-insn", str(obj)],
+        text=True,
     )
     body = dis.split(f"<{p.symbol}>:")[1].split("ret")[0]
     assert not re.search(r"\b(?:jal|jalr|call|sp)\b", body)

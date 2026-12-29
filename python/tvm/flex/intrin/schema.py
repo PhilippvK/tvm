@@ -497,9 +497,6 @@ class Kernel(Record):
         if self.native and self.object_sha256 is not None:
             if not self.native.library or not re.fullmatch(r"[0-9a-f]{64}", self.object_sha256):
                 raise ValueError("an imported native object requires a slot and SHA256")
-        elif self.implementation.provider == "x60_import_v1":
-            if not self.object_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.object_sha256):
-                raise ValueError("imported X60 kernel requires an object digest")
         elif self.object_sha256 is not None:
             raise ValueError("unexpected object digest for this provider")
         identifier(self.family, "family")

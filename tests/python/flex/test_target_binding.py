@@ -114,7 +114,9 @@ def test_content_identity_across_paths_and_workers(tmp_path):
     from tvm.flex.target import load_profile, resolve
 
     a, b = tmp_path / "a.json", tmp_path / "b.json"
-    profile = replace(load_profile("spacemit_k1"), name="my_board")
+    from leaf_fixtures import APPS, updates
+
+    profile = replace(updates.profile("spacemit_k1"), name="my_board")
     a.write_text(profile.to_json())
     b.write_text(a.read_text() + "\n")
     prefix = "llvm -device=flex_cpu -intrinsics=rvv -profile="
@@ -125,7 +127,7 @@ def test_content_identity_across_paths_and_workers(tmp_path):
     assert state.profile.version == 2 and state.requested == ("rvv",)
     frozen = state.profile.to_dict()
     assert [entry["id"] for entry in frozen.pop("catalog")["entries"]] == ["rvv_i8_multi4"]
-    assert frozen == dict(profile.to_dict(), version=2)
+    assert frozen == {k: v for k, v in profile.to_dict().items() if k != "catalog"}
     assert state.threads == 1 and state.runtime.mode == "cpp"
     assert state.unavailable["rvv"] == "target" and not state.enabled
     assert str(a) not in str(first) and str(first.attrs["profile"]) == "my_board"
@@ -139,10 +141,21 @@ def test_content_identity_across_paths_and_workers(tmp_path):
 import sys
 from pathlib import Path
 from tvm.flex.target import resolve
-print(resolve(Path(sys.argv[1]).read_text()).digest)
+raw = Path(sys.argv[1]).read_text()
+assert "flex_models" not in sys.modules
+unbound = resolve(raw)
+assert not unbound.enabled and "implementation" in unbound.unavailable["rvv"]
+sys.path.insert(0, sys.argv[2])
+from flex_models import updates
+updates.catalog()
+bound = resolve(raw)
+assert bound.profile == unbound.profile
+print(bound.digest)
 assert 'tvm.flex.workload' not in sys.modules
 """
-    observed = subprocess.check_output([sys.executable, "-c", code, str(filename)], text=True)
+    observed = subprocess.check_output(
+        [sys.executable, "-c", code, str(filename), str(APPS)], text=True
+    )
     assert observed.strip() == state.digest
     exported = dict(first.export())
     exported["flex-profile-data"] = "v1_invalid"

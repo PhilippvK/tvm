@@ -95,33 +95,6 @@ def _smlad_lines():
     yield "return __builtin_arm_smlad(a2, b2, acc);"
 
 
-def _rvv_multi_lines():
-    # Packed B stores four contiguous K elements per output channel.
-    # Lanes represent output channels. Widen *before* each multiply so
-    # several (-128)*(-128) terms cannot overflow a 16-bit intermediate.
-    yield "vint32m1_t sum = __riscv_vle32_v_i32m1(acc, 4);"
-    for k in range(4):
-        yield f"vint8mf4_t w{k} = __riscv_vlse8_v_i8mf4(b + {k}, 4, 4);"
-        yield f"vint16mf2_t wide{k} = __riscv_vsext_vf2_i16mf2(w{k}, 4);"
-        yield f"sum = __riscv_vwmacc_vx_i32m1(sum, (int16_t)a[{k}], wide{k}, 4);"
-    yield "__riscv_vse32_v_i32m1(acc, sum, 4);"
-
-
-def _ime1_lines():
-    # Keep the leaf ABI independent of matrix dimensions. Only the small
-    # noncompact row slices need gathering. The weights arrive prepacked.
-    from .ime1 import SYMBOL
-
-    yield "int8_t tile_a[32] __attribute__((aligned(32)));"
-    yield "int32_t tile_c[16] __attribute__((aligned(32)));"
-    for row in range(4):
-        yield f"__builtin_memcpy(tile_a + {row*8}, a + {row} * lda, 8);"
-        yield f"__builtin_memcpy(tile_c + {row*4}, acc + {row} * ldc, 4 * sizeof(*acc));"
-    yield f"{SYMBOL}(tile_a, b, tile_c);"
-    for row in range(4):
-        yield f"__builtin_memcpy(acc + {row} * ldc, tile_c + {row*4}, 4 * sizeof(*acc));"
-
-
 def source_code(kernel, symbol, *, external=False):
     """Emit one guarded definition. Match the typed pointer ABI used by TVM C forward declarations."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol):
@@ -129,8 +102,8 @@ def source_code(kernel, symbol, *, external=False):
     errors = list(implementation_checks(kernel))
     if errors:
         raise ValueError(f"{kernel.id}: {errors[0].detail}")
-    if kernel.implementation.provider in ("x60_panel_v1", "x60_import_v1"):
-        raise ValueError("X60 panels use native objects in grouped lowering")
+    if kernel.is_panel:
+        raise ValueError("Register panels use native objects in grouped lowering")
     abi = kernel.abi
     value = abi.passing == "value"
     out = _CTYPES[abi.accumulator]
@@ -149,21 +122,22 @@ def source_code(kernel, symbol, *, external=False):
     elif kernel.options.inline == "always":
         prefix += "__attribute__((always_inline)) " + ("" if external else "inline ")
     provider = kernel.implementation.provider
+    headers, declarations = (), ()
+    if kernel.native:
+        from .native import preamble
+
+        headers, declarations = preamble(kernel)
     lines = [
         "",
         f"#ifndef {guard}",
         f"#define {guard}",
         "#include <stdint.h>",
-        *(["#include <riscv_vector.h>"] if provider == "rvv_multi_i8_v1" else []),
+        *headers,
         "#ifdef __cplusplus",
         'extern "C" {',
         "#endif",
     ]
-    if provider == "ime1_gemm_i8_v1":
-        from .ime1 import OBJECT_SHA256, SYMBOL
-
-        lines.append(f"/* Native object SHA256 {OBJECT_SHA256} */")
-        lines.append(f"extern void {SYMBOL}(const int8_t*, const int8_t*, int32_t*);")
+    lines.extend(declarations)
     lines.append(f"{prefix}{out if value else 'void'} {symbol}({signature}) {{")
     for name, dtype in (("a", abi.lhs), ("b", abi.rhs)):
         t = _CTYPES[dtype]
@@ -172,10 +146,6 @@ def source_code(kernel, symbol, *, external=False):
         from .library import body as generate
 
         body = generate(kernel)
-    elif provider == "ime1_gemm_i8_v1":
-        body = _ime1_lines()
-    elif provider == "rvv_multi_i8_v1":
-        body = _rvv_multi_lines()
     elif provider == "dot_i8_loop_v1":
         body = _int8_dot_lines(kernel)
     elif provider == "arm_smlad_v1":

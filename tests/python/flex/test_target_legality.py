@@ -113,7 +113,9 @@ def test_scalar_and_request_evidence():
     mod = quantized_dense()
     before = mod.astext()
     report = describe(mod)
-    result = assess(K1, report)
+    from leaf_fixtures import with_updates
+
+    result = assess(with_updates(K1), report)
     assert result.report is report and mod.astext() == before
     assert result.resolution.requested == ("ime1", "rvv")
     (layer,) = result.layers

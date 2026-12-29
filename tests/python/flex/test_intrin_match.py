@@ -71,7 +71,11 @@ def test_optional_implementation_selection():
 
 
 def test_rejections_do_not_enable_unavailable_kernels():
-    missing = check("llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=rvv,ime1", dense())
+    from leaf_fixtures import with_updates
+
+    target = "llvm -device=flex_cpu -profile=spacemit_k1 -intrinsics=rvv,ime1"
+    assert check(target, dense()).selected is None
+    missing = check(with_updates(target), dense())
     # Missing vector flags and no verified IME deployment. M=2 is too small for IME.
     assert codes(missing) == {"target", "shape", "affinity"} and missing.selected is None
     assert "shape" in codes(check(BOTH, dense(k=7)))

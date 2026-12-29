@@ -21,7 +21,7 @@ from dataclasses import replace
 
 import pytest
 
-from tvm.flex.intrin import builtin_catalog
+from leaf_fixtures import ime1, updates, with_updates
 from tvm.flex.intrin.packing import pack_weight, unpack_weight
 from tvm.flex.intrin.match import implementation_checks
 from tvm.flex.intrin.artifact import artifact
@@ -38,7 +38,7 @@ KERNEL = "ime1_i8_4x4x8"
 def test_matrix_contract_and_packing():
     import numpy as np
 
-    entry = builtin_catalog().get(KERNEL)
+    entry = updates.catalog().get(KERNEL)
     op = entry.instruction.op
     assert (op.kind, op.m, op.n, op.k) == ("gemm", 4, 4, 8)
     assert entry.abi.order == ("a", "b", "acc", "lda", "ldc")
@@ -60,7 +60,7 @@ def test_matrix_contract_and_packing():
 
 def test_no_implicit_ime():
     for s in (TARGET, TARGET.replace("cores=8", "cores=1")):
-        state = resolve(s)
+        state = resolve(with_updates(s))
         assert "ime1" not in state.enabled
         assert "affinity" in state.unavailable["ime1"]
         with pytest.raises(ValueError, match="affinity"):
@@ -68,7 +68,6 @@ def test_no_implicit_ime():
 
 
 def test_native_object_rejects_missing_or_substituted_code():
-    from tvm.flex.intrin import ime1
 
     assert "vmadot v8, v0, v4" in ime1.assembly()
     assert ".word" not in ime1.assembly()
@@ -81,12 +80,13 @@ def test_strided_adapter_on_noncompact_storage(tmp_path):
     """Emulate just the external leaf to check row gathers and scatter canaries."""
     import shutil
     import subprocess
-    from tvm.flex.intrin.ime1 import SYMBOL
+
+    SYMBOL = ime1.SYMBOL
     from tvm.flex.intrin.source import source_code
 
     if not shutil.which("cc"):
         pytest.skip("needs a C compiler")
-    wrapper = source_code(builtin_catalog().get(KERNEL), "tile", external=True)
+    wrapper = source_code(updates.catalog().get(KERNEL), "tile", external=True)
     source = (
         wrapper
         + """

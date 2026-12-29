@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 import tvm
 from tvm import relay
-from tvm.flex.intrin import builtin_catalog
+from leaf_fixtures import updates, with_updates
 from tvm.flex.intrin.artifact import artifact, canonicalize
 from tvm.flex.intrin.match import implementation_checks, target_checks
 from tvm.flex.target import assess, resolve
@@ -45,15 +45,15 @@ def _graph(n=64, k=128):
 
 def test_select_only_the_packable_occurrence():
     report = describe(_graph())
-    a = assess(RVV, report)
+    a = assess(with_updates(RVV), report)
     assert a.resolution.enabled == ("rvv",)
     fixed, dynamic = a.layers
     assert fixed.selected == KERNEL and fixed.candidates[0].packed_bytes == 64 * 128
     assert dynamic.selected is None
     assert [r.code for r in dynamic.candidates[0].reasons] == ["packing"]
     assert not any(layer.selected for layer in assess(BASE, report).layers)
-    assert not assess(RVV, describe(_graph(63))).layers[0].selected
-    assert not assess(RVV, describe(_graph(k=127))).layers[0].selected
+    assert not assess(with_updates(RVV), describe(_graph(63))).layers[0].selected
+    assert not assess(with_updates(RVV), describe(_graph(k=127))).layers[0].selected
 
 
 @pytest.mark.parametrize(
@@ -66,20 +66,22 @@ def test_select_only_the_packable_occurrence():
     ],
 )
 def test_fail_closed_before_compilation(target, reason):
-    state = resolve(target)
+    state = resolve(with_updates(target))
     assert not state.enabled and reason in state.unavailable["rvv"]
     with pytest.raises(ValueError, match=reason):
         artifact(state, KERNEL)
 
 
 def test_do_not_extend_provider_beyond_its_contract():
-    entry = builtin_catalog().get(KERNEL)
+    entry = updates.catalog().get(KERNEL)
     insn = entry.instruction
     wrong = replace(entry, instruction=replace(insn, op=replace(insn.op, k=8)))
     assert "implementation" in {r.code for r in implementation_checks(wrong)}
     req = replace(entry.requirements, extensions=())
-    assert "extension" in {r.code for r in implementation_checks(replace(entry, requirements=req))}
-    state = resolve(RVV.replace("=rvv ", "=rvv,ime1 "))
+    assert "implementation" in {
+        r.code for r in implementation_checks(replace(entry, requirements=req))
+    }
+    state = resolve(with_updates(RVV.replace("=rvv ", "=rvv,ime1 ")))
     assert "affinity" in {r.code for r in target_checks(replace(entry, family="ime1"), state)}
     assert state.enabled == ("rvv",) and "ime1" in state.unavailable
 
@@ -89,7 +91,7 @@ def test_vector_update_import():
         f"clang-{tvm.target.codegen.llvm_version_major()}"
     ):
         pytest.skip("requires matching Clang")
-    state = resolve(RVV)
+    state = resolve(with_updates(RVV))
     entry = state.profile.catalog.get(KERNEL)
     generated = artifact(state, KERNEL)
     assert generated.pragma == "import_llvm"
@@ -107,7 +109,7 @@ def _extract(resources=None):
     kwargs = {} if resources is None else {"resources": resources}
     return compiler.extract(
         _graph(),
-        RVV,
+        with_updates(RVV),
         numerical="int32-exact",
         protocol="no-timing",
         toolchain="rv64",

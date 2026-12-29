@@ -23,16 +23,16 @@ from .schema import Layout
 
 
 def _check(array, kernel, rank):
-    # The IME adapter accepts row strides for A and C only. Its B tile
+    # A strided adapter accepts row strides for A and C only. Its B tile
     # follows exactly the same contiguous NK permutation as the vector tile.
     op = kernel.instruction.op
     if array.ndim != rank or array.dtype != np.dtype(op.rhs) or not array.size:
         raise ValueError(f"expected a nonempty rank-{rank} array of {op.rhs} weights")
-    layout = (
-        Layout(strides="strided")
-        if kernel.implementation.provider in ("ime1_gemm_i8_v1", "x60_panel_v1", "x60_import_v1")
-        else Layout()
-    )
+    layout = Layout(strides="strided") if "ldc" in kernel.abi.order else Layout()
+    if kernel.native:
+        from .library import validate
+
+        validate(kernel)
     if kernel.instruction.layout.rhs_order == "kn" or kernel.instruction.layout.lhs_order == "km":
         from .match import implementation_checks
 

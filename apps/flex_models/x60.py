@@ -96,6 +96,8 @@ class ImportedPanel:
             raise ValueError("expected an X60 family")
         if not all(type(v) is int and v > 0 for v in (self.m, self.n, self.step, self.unroll)):
             raise ValueError("positive integer panel dimensions required")
+        if self.family == "rvv" and self.n % 8:
+            raise ValueError("RVV requires whole groups of eight lanes")
         if self.family == "ime1" and (self.step != 8 or self.m % 4 or self.n % 4):
             raise ValueError("IME1 requires whole 4x4x8 tiles")
         if not isinstance(self.symbol, str) or not re.fullmatch(
@@ -134,7 +136,7 @@ def _llvm_tool(name):
     return name
 
 
-def verify_import(entries, data):
+def verify_object(entries, data):
     """Check a trusted ELF payload against every selected ABI before linking."""
     if not isinstance(data, bytes):
         raise ValueError("missing X60 import object")
@@ -142,7 +144,7 @@ def verify_import(entries, data):
     names = set()
     for entry in entries:
         spec = panel_for(entry)
-        if not isinstance(spec, ImportedPanel) or spec.object_sha256 != digest:
+        if isinstance(spec, ImportedPanel) and spec.object_sha256 != digest:
             raise ValueError("X60 import object digest mismatch")
         names.add(spec.symbol)
         if spec.pack_symbol:
@@ -346,17 +348,25 @@ def assemble(panels):
     return proc.stdout
 
 
+@lru_cache(maxsize=1)
+def _source():
+    return Path(__file__).read_bytes()
+
+
 def kernel(panel, row_group=1, *, priority=0):
     """Describe the register tile and its K step for a version-two profile.
 
     The native function initializes a complete result over K, supplied as
     an ABI argument. The packed weight layout uses one reduction step.
     """
-    from .schema import (
+    from tvm.flex.intrin import (
         ABI,
         Codegen,
         Implementation,
         Instruction,
+        Leaf,
+        Machine,
+        Native,
         Kernel,
         Layout,
         Operation,
@@ -365,8 +375,23 @@ def kernel(panel, row_group=1, *, priority=0):
 
     if type(row_group) is not int or row_group not in (1, 2, 4, 8):
         raise ValueError("invalid X60 row group")
+    from tvm.flex.intrin.library import bind
+    from tvm.flex.intrin.native import NativeCode
+
     matrix = panel.family == "ime1"
-    return Kernel(
+    imported = isinstance(panel, ImportedPanel)
+    native = Native(
+        tile=(4, 4, 8) if matrix else (1, 8, 1),
+        library="x60_import" if imported else "x60",
+        symbol=panel.symbol,
+        pack_symbol=panel.pack_symbol or "",
+        vector_bytes=32,
+        pool_extensions=("rvv",),
+        mabi="lp64d",
+        mattr=("+v", "+f", "+d"),
+    )
+    machine = Machine(arch="riscv", xlen=64, endian="little", triple="riscv64-unknown-linux-gnu")
+    entry = Kernel(
         f"{panel.symbol}_g{row_group}",
         panel.family,
         Instruction(
@@ -383,46 +408,48 @@ def kernel(panel, row_group=1, *, priority=0):
         ),
         options=Codegen(inline="never", unroll=panel.unroll, row_group=row_group),
         priority=priority,
-        object_sha256=panel.object_sha256 if isinstance(panel, ImportedPanel) else None,
+        object_sha256=panel.object_sha256 if imported else None,
+        leaf=Leaf(native=native, machine=machine),
     )
+    code = NativeCode(assemble=None if imported else library, verify=verify_object)
+    return bind(entry, code, source=_source())
 
 
 def panel_for(entry):
     """Reject inconsistent or unsupported variants before selecting a generator."""
-    from dataclasses import replace
+    from tvm.flex.intrin.native import panel_for as checked
 
-    op = entry.instruction.op
-    if entry.implementation.provider == "x60_import_v1":
-        suffix = f"_g{entry.options.row_group}"
+    panel = checked(entry)
+    if entry.object_sha256:
         p = ImportedPanel(
             entry.family,
-            op.m,
-            op.n,
-            op.k,
-            entry.options.unroll,
-            entry.id[: -len(suffix)] if entry.id.endswith(suffix) else "",
+            panel.m,
+            panel.n,
+            panel.step,
+            panel.unroll,
+            panel.symbol,
             entry.object_sha256,
         )
     else:
-        p = Panel(entry.family, op.m, op.n, entry.options.unroll)
-    expected = kernel(p, entry.options.row_group, priority=entry.priority)
-    if entry != replace(expected, id=entry.id):
-        raise ValueError("expected an X60 full-reduction panel with its exact layout and ABI")
+        p = Panel(entry.family, panel.m, panel.n, panel.unroll)
+    if p.symbol != panel.symbol or (p.pack_symbol or "") != panel.pack_symbol:
+        raise ValueError("unexpected X60 panel ABI")
     return p
 
 
 def profile(base, entries):
     """Create an explicit opt-in X60 catalog, leaving the built-in profile intact."""
-    from .catalog import Catalog
-    from ..target.catalog import CatalogProfile
-    from ..target.profiles import load_profile
+    from tvm.flex.intrin import Catalog
+    from tvm.flex.target.catalog import CatalogProfile
+    from tvm.flex.target.profiles import load_profile
 
     board = load_profile(base)
-    if board.core.name != "x60":
-        raise ValueError("an X60 board profile is required")
+    if not {"rvv", "ime1"} <= set(board.core.isa.extensions):
+        raise ValueError("expected an X60-compatible profile")
     cat = Catalog(tuple(entries))
     for entry in cat.entries:
-        panel_for(entry)
+        if entry.is_panel:
+            panel_for(entry)
     return CatalogProfile(**{**board.to_dict(), "version": 2, "catalog": cat})
 
 

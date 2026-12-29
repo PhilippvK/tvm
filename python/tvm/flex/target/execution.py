@@ -119,7 +119,8 @@ def plan_execution(
     if family is not None:
         if family not in resolution.requested:
             raise ValueError(f"family {family!r} was not requested")
-        group = next(f.group for f in resolution.profile.families if f.name == family)
+        model = next(f for f in resolution.profile.families if f.name == family)
+        group = model.group
 
     selected = core if group == "all" else next(g for g in core.groups if g.name == group)
     limit = min(resolution.threads, selected.count or resolution.threads)
@@ -136,7 +137,9 @@ def plan_execution(
         chosen = set(cpu_ids)
         if tuple(i for i in selected.cpu_ids if i in chosen) != cpu_ids:
             raise ValueError(f"CPU IDs must form an ordered subset of {group}")
-        if family is not None and not chosen.issubset(resolution.features.get(family, ())):
+        if family is not None and any(
+            not chosen.issubset(resolution.features.get(ext, ())) for ext in model.requires
+        ):
             raise ValueError(f"unverified capability for selected CPUs in {group}")
         if family is None and len(cpu_ids) != 1:
             raise ValueError("a scalar call requires exactly one CPU")

@@ -154,7 +154,7 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                     if task.options.get("physical_workload") == view.id:
                         layer = _layer(assessment.resolution, call, view, layer.constant_only)
                 if "im2col" in task.options:
-                    from .compiler.x60_patch import validate
+                    from .compiler.patch_panel import validate
 
                     try:
                         work = assessment.report.workloads[calls[name].workload_id]

@@ -53,18 +53,9 @@ def implementation_checks(entry):
         return
     if entry.options.loop is not None:
         yield Rejection("options", "explicit reduction loops require a declared leaf")
-    if provider in ("x60_panel_v1", "x60_import_v1"):
-        from .x60 import panel_for
-
-        try:
-            panel_for(entry)
-        except ValueError as err:
-            yield Rejection("implementation", str(err))
-        return
     if entry.options.row_group is not None:
         yield Rejection("options", "row grouping requires a full-reduction kernel")
-    ime = provider == "ime1_gemm_i8_v1"
-    expected_layout = Layout(strides="strided") if ime else Layout()
+    expected_layout = Layout()
     if entry.instruction.layout != expected_layout:
         yield Rejection("layout", "provider requires its declared MK, NK and MN order and strides")
     if op.reduction != "update":
@@ -74,8 +65,6 @@ def implementation_checks(entry):
         "dot_i8_loop_v1": ("dot", 1, op.k <= 64, "int8", "value", None),
         "multi_i8_v1": ("multi_dot", op.n, 2 <= op.n <= 16 and op.k <= 64, "int8", "pointer", None),
         "dot_f32_v1": ("dot", 1, op.k <= 64, "float32", "value", None),
-        "ime1_gemm_i8_v1": ("gemm", 4, op.k == 8, "int8", "pointer", None),
-        "rvv_multi_i8_v1": ("multi_dot", 4, op.k == 4, "int8", "pointer", None),
         "arm_smlad_v1": ("dot", 1, op.k == 2, "int8", "value", "int16"),
     }
     if provider not in templates:
@@ -83,9 +72,8 @@ def implementation_checks(entry):
         return
     kind, n, k_ok, dtype, passing, lane = templates[provider]
     if (
-        op.m != (4 if ime else 1)
-        or (len(entry.abi.order) == 5) != ime
-        or "k" in entry.abi.order
+        op.m != 1
+        or len(entry.abi.order) != 3
         or op.n != n
         or op.kind != kind
         or not k_ok
@@ -96,18 +84,10 @@ def implementation_checks(entry):
     ):
         yield Rejection("implementation", f"unsupported tile or ABI for {provider}")
     options = entry.options
-    if ime and (
-        entry.family != "ime1" or not {"ime1", "rvv"}.issubset(entry.requirements.extensions)
-    ):
-        yield Rejection(
-            "extension", "IME1 requires the ime1 family and both ime1 and rvv extensions"
-        )
-    if provider in ("dot_i8_v1", "arm_smlad_v1", "rvv_multi_i8_v1", "ime1_gemm_i8_v1") and any(
+    if provider in ("dot_i8_v1", "arm_smlad_v1") and any(
         (options.unroll, options.vectorize, options.interleave)
     ):
         yield Rejection("options", "fixed unrolled code has no loop for hints")
-    if provider == "rvv_multi_i8_v1" and "rvv" not in entry.requirements.extensions:
-        yield Rejection("extension", "vector widening update requires the rvv extension")
     if provider == "arm_smlad_v1" and "packed_dotp" not in entry.requirements.extensions:
         yield Rejection("extension", "SMLAD requires an explicit packed_dotp extension")
 
@@ -139,56 +119,37 @@ def target_checks(entry, resolution, *, compute_only=False):
         yield Rejection(
             "target", "SMLAD requires a verified Cortex-M4 or Cortex-M7 toolchain profile"
         )
-    panel = entry.implementation.provider in ("x60_panel_v1", "x60_import_v1")
-    panel_key = "x60_import" if entry.object_sha256 else "x60"
-    if panel:
-        if core.name != "x60" or not compute_only and not isinstance(resolution, GroupResolution):
-            yield Rejection(
-                "affinity", "full-reduction X60 panels require the verified grouped compiler"
-            )
-        elif isinstance(resolution, GroupResolution) and (
-            resolution.vector_bytes != 32
-            or panel_key not in resolution.object_digests
-            or (
-                entry.object_sha256 is not None
-                and resolution.object_digests.get(panel_key) != entry.object_sha256
-            )
-        ):
-            yield Rejection("target", "X60 requires the verified object and VLEN=256")
-    rvv = entry.implementation.provider == "rvv_multi_i8_v1" or (panel and entry.family == "rvv")
-    ime = entry.implementation.provider == "ime1_gemm_i8_v1" or (panel and entry.family == "ime1")
-    if (rvv or ime) and (
-        resolution.kind != "llvm"
-        or resolution.runtime.mode != "cpp"
-        or isa.arch != "riscv"
-        or isa.xlen != 64
-        or isa.endian != "little"
-        or not str(resolution.options.get("mtriple", "")).startswith("riscv64-")
-        or resolution.options.get("mabi") != "lp64d"
-        or not {"+v", "+f", "+d"}.issubset(resolution.options.get("mattr", ()))
-    ):
-        yield Rejection(
-            "target", "RVV requires RV64 little-endian LLVM, C++ runtime, lp64d and +f,+d,+v"
-        )
+    native = entry.native
+    if native:
+        if (native.mabi and native.mabi != resolution.options.get("mabi")) or not set(
+            native.mattr
+        ) <= set(resolution.options.get("mattr", ())):
+            yield Rejection("target", "missing required target attributes or ABI")
+        if isinstance(resolution, GroupResolution):
+            if (
+                native.vector_bytes
+                and native.vector_bytes != resolution.vector_bytes
+                or resolution.vector_bytes < native.min_vector_bytes
+            ):
+                yield Rejection("target", "incompatible register length")
+            if native.library:
+                digest = resolution.object_digests.get(native.library)
+                if not digest or entry.object_sha256 and digest != entry.object_sha256:
+                    yield Rejection("target", "missing verified native object")
     if entry.family not in resolution.requested:
         yield Rejection("request", entry.family)
     family = next((f for f in resolution.profile.families if f.name == entry.family), None)
     if family is None:
         yield Rejection("family", "family absent from profile")
     elif isinstance(resolution, GroupResolution):
-        if not (
-            (
-                ime
-                and family.group != "all"
-                and (panel_key if panel else "ime1") in resolution.object_digests
-            )
-            or (rvv and family.name == "rvv" and family.group == "all")
-        ):
-            yield Rejection("affinity", "kernel does not support this CPU group")
-    # A plain Target can describe the compute during extraction. Only the
-    # bound schedule may import a kernel with a placement requirement.
+        if not native:
+            yield Rejection("affinity", "kernel lacks a native deployment contract")
     elif not compute_only and (
-        ime or family.group != "all" or (core.groups and not (rvv and resolution.threads == 1))
+        family.group != "all"
+        or (
+            (core.groups or native)
+            and not (native and native.allow_serial and resolution.threads == 1)
+        )
     ):
         yield Rejection("affinity", "no verified pinning adapter is attached to this lowering")
     needed = {entry.abi.lhs, entry.abi.rhs, entry.abi.accumulator}

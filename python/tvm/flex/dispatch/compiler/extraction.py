@@ -186,7 +186,7 @@ def _bind(
             if policy:
                 options["q31"] = policy
     if patch:
-        from .x60_patch import scratch as panel_scratch, _entry
+        from .patch_panel import scratch as panel_scratch, _entry
 
         _, panel = _entry(assessment.resolution, kernel)
         scratch, private = panel_scratch(
@@ -204,11 +204,9 @@ def _bind(
             "affinity_timing" in options and mode == "fixed" and impl.kernel is not None
         )
         if mode in ("panel", "identity") or placed_default:
-            from ...intrin.x60 import panel_for
+            from ...intrin.native import panel_for
 
             state = assessment.resolution
-            if state.vector_bytes != 32:
-                raise ValueError("X60 panels require VLEN 256")
             if mode == "identity":
                 execution = group_plan(state, resources, kernel, execution.cpu_ids[:1])
             else:
@@ -441,7 +439,7 @@ def extract(
     Implementation(qnn="direct"). By default inherit the
     surrounding rounding and legalization flags in a private pass context.
 
-    Set tune_panels=True to expose checked X60 schedules alongside the
+    Set tune_panels=True to expose checked native schedules alongside the
     selected fixed program and a serial identity on its packed operands.
     For a fixed spatial deployment, patch_panels maps preserved call IDs
     to PatchPanel descriptors. Unmapped calls keep their own default.
@@ -513,7 +511,7 @@ def extract(
         raise ValueError("per-implementation placement requires per_call and a CPU deployment")
     if type(tune_panels) is not bool or (tune_panels and deployment is None):
         raise ValueError("panel search requires a verified CPU deployment")
-    from .x60_patch import requests, implementation
+    from .patch_panel import requests, implementation
 
     patches = requests(source, patch_panels, deployment, tune_panels)
     call_cpu_ids = placements(call_cpu_ids, source, deployment)
@@ -527,10 +525,8 @@ def extract(
         ):
             raise ValueError("CPU deployment requires a fixed graph with automatic groups")
         a = deployment.assess(a, resources)
-        if (tune_panels or patches or spatial) and any(
-            deployment.cpu_vector_bytes.get(i) != 32 for i in resources.topology["all"]
-        ):
-            raise ValueError("panel search requires measured VLEN 256 for the pool")
+        if tune_panels or patches or spatial:
+            deployment.verify_widths(a.resolution, resources.topology["all"])
     else:
         _pool(groups, per_call is not None, a.resolution, resources, executor, target, config)
     snap = Snapshot.capture(
@@ -548,7 +544,7 @@ def extract(
 
         check_chain(a, specs, resources, spatial=spatial)
         if spatial:
-            from .x60_patch import resolve_columns
+            from .patch_panel import resolve_columns
 
             specs, bindings = resolve_columns(a.resolution, resources, specs)
     elif deployment is not None:
@@ -563,10 +559,11 @@ def extract(
             variants = [default]
             if tune_panels:
                 (impl,) = default.implementations
-                if impl.kernel is None or a.resolution.profile.catalog.get(
-                    impl.kernel
-                ).implementation.provider not in ("x60_panel_v1", "x60_import_v1"):
-                    raise ValueError("panel search requires a selected X60 panel at every call")
+                if (
+                    impl.kernel is None
+                    or not a.resolution.profile.catalog.get(impl.kernel).is_panel
+                ):
+                    raise ValueError("panel search requires a selected native panel at every call")
                 variants.extend(
                     (
                         Alternative("trivial", default.implementations),

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Finite MetaSchedule spaces for whole-reduction X60 kernels on pinned workers."""
+"""Finite MetaSchedule spaces for whole-reduction native kernels on pinned workers."""
 
 from dataclasses import dataclass
 import json
@@ -23,7 +23,7 @@ import json
 import tvm
 from tvm import meta_schedule as ms, tir
 
-from ...intrin.x60 import panel_for
+from ...intrin.native import panel_for
 from .extraction import _tir_digest
 from .parallel import group_plan
 

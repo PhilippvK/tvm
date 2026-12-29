@@ -25,7 +25,7 @@ import pytest
 import tvm
 from tvm import relay
 from tvm.flex.dispatch import compiler as fc, Resources
-from tvm.flex.intrin import x60
+from leaf_fixtures import x60
 from tvm.flex.intrin.catalog import builtin_catalog
 from tvm.flex.intrin.match import implementation_checks
 from tvm.flex.target import resolve
@@ -60,7 +60,7 @@ def extract(mod, flags, *, workers=None, vlen=32, objects=None):
         mod,
         flags,
         protocol="x60",
-        toolchain="llvm18",
+        toolchain="llvm22",
         numerical="exact",
         resources=CPU,
         deployment=deploy,
@@ -181,7 +181,7 @@ def test_imported_rvv_panel(tmp_path):
     import subprocess
 
     data = subprocess.run(
-        ["llvm-objcopy-18", "--redefine-sym", f"{V.symbol}={symbol}", "-", "-"],
+        [x60._llvm_tool("llvm-objcopy"), "--redefine-sym", f"{V.symbol}={symbol}", "-", "-"],
         input=obj,
         capture_output=True,
         check=True,
@@ -228,11 +228,18 @@ def test_imported_panel_contract():
         replace(spec, symbol="bad name")
     with pytest.raises(ValueError):
         replace(spec, m=0)
-    with pytest.raises(ValueError):
-        replace(x60.kernel(M), object_sha256=sha)
+    # The data schema permits digests on object slots. The trusted binding
+    # distinguishes an imported payload from an object generated on demand.
+    with pytest.raises(ValueError, match="contract"):
+        x60.panel_for(replace(x60.kernel(M), object_sha256=sha))
     with pytest.raises(ValueError):
         x60.library([x60.kernel(spec)])
     with pytest.raises(ValueError):
         x60.assembly([spec])
+    # Renaming the public choice is allowed. Changing the native ABI is not.
+    entry = x60.kernel(spec)
+    assert x60.panel_for(replace(entry, id="other")) == spec
     with pytest.raises(ValueError):
-        x60.panel_for(replace(x60.kernel(spec), id="other"))
+        x60.panel_for(
+            replace(entry, leaf=replace(entry.leaf, native=replace(entry.native, symbol="other")))
+        )

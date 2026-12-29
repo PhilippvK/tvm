@@ -61,7 +61,7 @@ def declaration(imported=False):
                 library="math",
                 symbol="product_block",
                 pack_symbol="gather_rows",
-                vector_bytes=48,
+                vector_bytes=64,
             ),
         ),
     )
@@ -149,3 +149,86 @@ def test_one_symbol_cannot_mean_two_different_register_geometries():
     assert (
         link_objects((entries[0], bind(c, code, source=b"single generator")), {})["math"] == PAYLOAD
     )
+
+
+def experiment(tmp_path, *, features=None, width=64, cpus=(8, 12), tune=False, widths=None):
+    """Compile a synthetic placement contract. No opaque test bytes are executed."""
+    import numpy as np
+    import tvm
+    from tvm import relay
+    from tvm.flex.dispatch import compiler as fc, Resources
+    from tvm.flex.target.catalog import CatalogProfile
+    from tvm.flex.target.model import Family, CoreGroup
+    from tvm.flex.target.profiles import load_profile
+
+    entry = declaration(True)
+    native = replace(entry.native, mabi="lp64d", mattr=("+v",), pool_extensions=("rvv",))
+    entry = replace(
+        entry,
+        leaf=replace(entry.leaf, native=native),
+        requirements=replace(entry.requirements, extensions=("rvv", "ime1")),
+    )
+    entry = bind(entry, NativeCode(verify=inspect), source=b"synthetic object checker")
+    base = load_profile("muse_pi_pro")
+    profile = replace(
+        base,
+        name="custom",
+        core=replace(base.core, name="other", count=4, groups=(CoreGroup("pair", 2),)),
+        families=(Family("product", ("ime1",), "pair"),),
+    )
+    desc = CatalogProfile(**{**profile.to_dict(), "version": 2, "catalog": Catalog((entry,))})
+    config = tmp_path / "custom.json"
+    config.write_text(desc.to_json())
+    all_ids = (8, 10, 12, 14)
+    pool = Resources("native", 4, 1 << 20, {"all": all_ids, "pair": (8, 12)}, True)
+    deployment = fc.CPUDeployment(
+        features or {"rvv": all_ids, "ime1": (8, 12)},
+        width,
+        {"math": PAYLOAD},
+        {i: width for i in all_ids} if widths is None else widths,
+    )
+    a = relay.var("data", shape=(24, 24), dtype="int8")
+    b = relay.const(np.arange(20 * 24).astype("int8").reshape(20, 24))
+    mod = tvm.IRModule.from_expr(relay.nn.dense(a, b, out_dtype="int32"))
+    return fc.extract(
+        mod,
+        f"llvm -device=flex_cpu -profile={config} -intrinsics=product "
+        "-mabi=lp64d -mattr=+m,+a,+f,+d,+c,+v -num-cores=4 -opt-level=1",
+        numerical="exact",
+        protocol="geometry",
+        toolchain="llvm",
+        resources=pool,
+        deployment=deployment,
+        call_cpu_ids={"call0": cpus},
+        tune_panels=tune,
+    )
+
+
+def test_native_lowering_uses_capabilities_and_opaque_ids(tmp_path):
+    from tvm.flex.dispatch import compiler as fc
+
+    ex = experiment(tmp_path)
+    assert ex.assessment.layers[0].selected == "example"
+    result = fc.build_default(ex)
+    assert dict(result.flex_objects) == {"math": PAYLOAD}
+    assert [t.execution.cpu_ids for t in ex.study.tasks if t.kernel] == [(8, 12)]
+    ll = result.get_lib().get_source("ll")
+    assert "@product_block" in ll and "@gather_rows" in ll
+    assert tuple(result.get_params()["p0"].shape) == (2, 6, 10, 4)
+    assert fc.build_default(ex, replay=result.flex_manifest).flex_manifest == result.flex_manifest
+    assert experiment(tmp_path, tune=True).search_tasks
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(width=32),
+        dict(cpus=(8, 10)),
+        dict(features={"rvv": (8, 10, 12, 14), "ime1": (8, 10)}),
+        dict(features={"rvv": (8, 12), "ime1": (8, 12)}),
+        dict(widths={8: 64, 10: 64, 12: 64}),
+    ],
+)
+def test_native_lowering_checks_actual_placements(tmp_path, changes):
+    with pytest.raises(ValueError):
+        experiment(tmp_path, tune=True, **changes)

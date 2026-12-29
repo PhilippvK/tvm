@@ -191,8 +191,8 @@ def check_chain(assessment, specs, resources, *, spatial=False):
             else:
                 continue
             entry = state.profile.catalog.get(key)
-            if entry.implementation.provider not in ("x60_panel_v1", "x60_import_v1"):
-                raise ValueError("placement requires X60 panels")
+            if not entry.is_panel:
+                raise ValueError("placement requires native panels")
             if impl.cpu_ids and impl.cpu_ids[0] != caller:
                 raise ValueError("all panels must share the same caller CPU")
             plan = group_plan(state, resources, key, impl.cpu_ids)

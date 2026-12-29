@@ -24,7 +24,7 @@ import tvm
 from tvm import relay
 from tvm.driver import flex
 from tvm.flex.dispatch import compiler as fc, Resources, conv_layout
-from tvm.flex.intrin import x60
+from leaf_fixtures import x60
 
 ALL = tuple(range(8))
 SUB = ALL[:4]

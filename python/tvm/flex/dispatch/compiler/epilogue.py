@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Join a fixed IME1 patch and its exclusive, constant-parameter INT8 epilogue."""
+"""Join a fixed native patch and its exclusive, constant-parameter INT8 epilogue."""
 from tvm import ir, relay, tir
 from tvm.meta_schedule.relay_integration import _extract_flex_primitives
 
@@ -24,7 +24,7 @@ from ..layouts import physical_workload
 from ..model import _digest
 from .audit import PatchEpilogue
 from .extraction import _ROUNDING, _tir_digest
-from . import x60_patch
+from . import patch_panel
 
 
 def _successor(report, producer, operator):
@@ -138,9 +138,9 @@ def fuse(ex, report, source, values, bindings, programs):
     work = report.workloads[conv.workload_id]
     if layout:
         work = physical_workload(work, layout)
-    panel, spec = x60_patch.validate(ex.assessment.resolution, task, work)
-    if panel.family != "ime1" or spec.mode != "local" or work.attributes["data_layout"] != "NHWC":
-        raise ValueError("epilogue requires a local NHWC IME1 panel")
+    panel, spec = patch_panel.validate(ex.assessment.resolution, task, work)
+    if spec.mode != "local" or work.attributes["data_layout"] != "NHWC":
+        raise ValueError("epilogue requires a local NHWC register panel")
     bias = _successor(report, conv, "nn.bias_add")
     req = _successor(report, bias, "qnn.requantize")
     private = 4 * panel.m * work.outputs[0].shape[-1]
@@ -150,7 +150,7 @@ def fuse(ex, report, source, values, bindings, programs):
 
     chain = (conv, bias, req)
     fn, operands, original = _compose(ex, chain, values, bindings)
-    scheduled = x60_patch.program(
+    scheduled = patch_panel.program(
         original["main"], work, panel, spec, task.execution.cpu_ids, finish=_scalar(original)
     )
     module = ir.IRModule({"main": scheduled})

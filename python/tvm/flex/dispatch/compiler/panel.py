@@ -15,12 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""TIR lowering for a complete X60 dense contraction, one output owner per tile."""
+"""TIR lowering for a complete native dense contraction, one output owner per tile."""
 
 from math import gcd
 
 from tvm import tir
-from ...intrin.x60 import panel_for
+from ...intrin.native import panel_for
 
 
 def lower_panel(original, entry, cpu_ids, *, plan=None):
@@ -34,7 +34,7 @@ def lower_panel(original, entry, cpu_ids, *, plan=None):
         str(block.annotations.get("flex.kernel_id")) != entry.id
         or str(block.annotations.get("flex.kernel_digest")) != entry.digest
     ):
-        raise ValueError("unverified X60 dense block")
+        raise ValueError("unverified native dense block")
     func = original["main"]
     x, b, y = (func.buffer_map[arg] for arg in func.params)
     m, k = map(int, x.shape)

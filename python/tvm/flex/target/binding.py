@@ -217,6 +217,11 @@ class Resolution(_Node):
     unavailable: Mapping[str, str]
 
     @property
+    def vector_bits(self):
+        """Exact vector width requested from the selected code generator, if any."""
+        return self.options.get("flex-rvv-vlen")
+
+    @property
     def digest(self):
         return hashlib.sha256(self.to_json().encode()).hexdigest()
 
