@@ -322,7 +322,20 @@ def test_feedback_restart_budget_and_mixed_lowering(tmp_path, monkeypatch):
     assert view.winning_trials == b.winning_trials
     first = view.winning_trials[b.selection.assignments["call0"].record]
     second = view.winning_trials[b.selection.assignments["call3"].record]
-    assert first.phase == "warmup" and first.rule == "llvm" and first.batch == 1
+    # Every tiled call0 proposal ties at 1 us. Content-based tie breaking can
+    # select a later batch. Verify the origin of the actual winning trace.
+    assert first.phase == "warmup" and first.rule == "llvm"
+    winning_id = b.ledger.attempts[first.slot - 1].candidate
+    proposal = next(p for p in b.plan.candidates if p.id == winning_id)
+    assert first.task == proposal.task
+    origins = [
+        index
+        for index, wave in enumerate(b.plan.search.rounds, 1)
+        for batch in wave
+        if batch.task == proposal.task
+        and any(d.trace == proposal.trace and not d.rejection for d in batch.draws)
+    ]
+    assert origins and first.batch == min(origins)
     assert second.phase == "finite" and second.rule == "serial" and second.batch is None
     assert b.ledger.attempts[first.slot - 1].id == b.selection.assignments["call0"].record
     assert len(b.winning_trials) == 2  # Exclude untuned controls and the repeated output.
