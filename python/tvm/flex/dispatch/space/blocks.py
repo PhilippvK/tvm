@@ -59,7 +59,7 @@ def check_kernel(block, kernel, state):
         raise ValueError(f"{block.name_hint} metadata disagrees with the frozen kernel")
     op = kernel.instruction.op
     extents = tuple(int(iv.dom.extent) for iv in block.iter_vars)
-    if op.reduction == "initialize" and extents[-1:] != (op.k,):
+    if op.reduction == "initialize" and (not extents or not kernel.accepts_reduction(extents[-1])):
         raise ValueError(f"{kernel.id} requires the entire reduction")
     layout = kernel.instruction.layout
     if layout.lhs_order == "km":

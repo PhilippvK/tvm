@@ -39,7 +39,7 @@ def _check(array, kernel, rank):
         if list(implementation_checks(kernel)):
             raise ValueError("invalid broadcast packing contract")
         reduction = array.shape[1] * (array.shape[3] if rank == 4 else 1)
-        if op.reduction == "initialize" and reduction != op.k:
+        if op.reduction == "initialize" and not kernel.accepts_reduction(reduction):
             raise ValueError("fresh broadcast weights require exactly one K tile")
         # A KN tile is a sequence of K contiguous output-channel vectors.
         # Keep Relay's [N/n,K/k,n,k] type by using storage tiles of k=1.

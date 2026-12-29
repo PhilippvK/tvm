@@ -414,6 +414,22 @@ class Kernel(Record):
     object_sha256: Optional[str] = field(default=None, metadata={"omit_none": True})
     leaf: Optional[Leaf] = field(default=None, metadata={"omit_none": True})
 
+    def accepts_reduction(self, length):
+        """Check static K against the operation and its calling convention.
+
+        An initializing tile without a K argument has to cover the whole
+        reduction in one invocation. A full-span ABI takes K at run time
+        and iterates over complete, possibly unrolled, instruction steps.
+        """
+        op = self.instruction.op
+        if type(length) is not int or length < 1:
+            return False
+        if "k" in self.abi.order:
+            return length % (op.k * (self.options.unroll or 1)) == 0
+        if op.reduction == "initialize":
+            return length == op.k
+        return length % op.k == 0
+
     def _check(self):
         if self.version != VERSION:
             raise ValueError(f"unsupported kernel version {self.version}")

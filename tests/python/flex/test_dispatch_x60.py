@@ -133,6 +133,22 @@ def test_grouped_panel(tmp_path, p, workers, m, n, k, g):
     assert f.flex_manifest == again.flex_manifest
 
 
+@pytest.mark.parametrize("panel", [M, V])
+def test_full_k_uses_abi_length_and_requires_complete_unroll(tmp_path, panel):
+    entry = x60.kernel(panel)
+    flags = target(tmp_path, entry)
+    quantum = panel.step * panel.unroll
+    fixed = replace(entry, abi=replace(entry.abi, order=("a", "b", "acc")))
+    assert fixed.accepts_reduction(panel.step)
+    assert not fixed.accepts_reduction(quantum)
+    assert not any(entry.accepts_reduction(k) for k in (0, -quantum, None, True))
+    # The leaf initializes once over runtime K. Its native step is not K.
+    for k in (quantum, 3 * quantum):
+        assert extract(graph(64, 64, k), flags).assessment.layers[0].selected == entry.id
+    for k in (panel.step, 3 * quantum - 1):
+        assert extract(graph(64, 64, k), flags).assessment.layers[0].selected is None
+
+
 def test_rejects_bad_runtime_and_replay(tmp_path):
     entry = x60.kernel(V)
     flags = target(tmp_path, entry)

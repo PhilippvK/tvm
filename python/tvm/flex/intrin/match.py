@@ -308,14 +308,10 @@ def _match(entry, resolution, work, occurrence, layer):
             or product.k % op.k
         ):
             reasons.append(Rejection("shape", f"requires full {op.m}x{op.n}x{op.k} tiles"))
-        elif op.reduction == "initialize" and product.k != op.k:
-            reasons.append(Rejection("shape", "initializing tile must cover the entire reduction"))
-        if entry.implementation.provider in ("x60_panel_v1", "x60_import_v1") and not reasons:
-            group = entry.options.row_group
-            if product.m % (op.m * group) or product.k % (op.k * entry.options.unroll):
-                reasons.append(
-                    Rejection("shape", "requires complete row groups and unrolled reductions")
-                )
+        elif not entry.accepts_reduction(product.k):
+            reasons.append(Rejection("shape", "tile cannot cover the entire reduction"))
+        if entry.options.row_group and product.m and product.m % (op.m * entry.options.row_group):
+            reasons.append(Rejection("shape", "requires complete row groups"))
         if work.outputs[0].dtype != op.accumulator:
             reasons.append(Rejection("dtype", f"requires {op.accumulator} accumulation"))
         for index, dest in enumerate((op.lhs, op.rhs)):

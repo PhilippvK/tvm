@@ -63,8 +63,7 @@ def packed_dense(data, weight, state, entry_id):
     channels = kernel.instruction.layout.rhs_order == "kn"
     if (
         m % op.m
-        or reduction % op.k
-        or (op.reduction == "initialize" and reduction != op.k)
+        or not kernel.accepts_reduction(reduction)
         or (data.dtype, weight.dtype, n, k, reduction)
         != (
             op.lhs,
