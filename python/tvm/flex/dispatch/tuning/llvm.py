@@ -17,7 +17,7 @@
 
 """An isolated LLVM MetaSchedule optimizer for one physical NT dense task."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import math
 import random
 
@@ -31,7 +31,8 @@ from .evolution import BATCH, WARMUP, population_limit, streams
 class Native:
     """Generate an ordered population, then learn from its checked subset.
 
-    Each instance has its own TuneContext, XGBModel, memory database and RNG state.
+    Each stream owns a TuneContext, memory database and RNG state. A deployed
+    group can share one XGB model over distinct physical workloads.
     The persisted native database belongs to the measured session. It is never
     passed to the optimizer, even for an interrupted session.
     """
@@ -63,6 +64,52 @@ class Native:
         The caller owns cross-compilation, correctness, timing and the aggregate
         submission budget. Each physical stream owns its population and model.
         """
+        return cls._physical(extraction, task_id, seed, budget, None)
+
+    @classmethod
+    @contextmanager
+    def deployed_group(cls, extraction, task_ids, *, seed, budget):
+        """Share ordinary XGB feedback over compatible variants of one logical call.
+
+        Distinct input TIRs keep separate TuneContexts, workload keys, records
+        and populations. XGB normalizes its labels per physical workload.
+        The caller allocates the same submission limit (budget) to each task.
+        """
+        ids = tuple(task_ids)
+        tasks = {t.id: t for t in extraction.study.tasks if t.id in extraction.search_tasks}
+        if (
+            not extraction.tune_dense
+            or not ids
+            or len(ids) != len(set(ids))
+            or set(ids) - tasks.keys()
+            or type(seed) is not int
+        ):
+            raise ValueError("invalid deployed task set")
+        catalog = extraction.assessment.resolution.profile.catalog
+
+        def scope(task):
+            return (
+                task.schedule,
+                task.execution.family,
+                task.execution.cpu_ids,
+                catalog.get(task.kernel.id).is_panel if task.kernel else False,
+                tuple(sorted(l.calls for l in extraction.links if l.task == task.id)),
+            )
+
+        if len({scope(tasks[k]) for k in ids}) != 1:
+            raise ValueError("incompatible deployment or search mode")
+        with ExitStack() as stack:
+            result = {}
+            first = None
+            for index, key in enumerate(ids):
+                stream = cls._physical(extraction, key, seed + index, budget, first)
+                result[key] = stack.enter_context(stream)
+                if first is None:
+                    first = stream
+            yield result
+
+    @classmethod
+    def _physical(cls, extraction, task_id, seed, budget, shared):
         from ..compiler.auto_dense import dense_context
 
         if (
@@ -90,10 +137,11 @@ class Native:
         from ..features.arithmetic import ArithmeticStores
 
         task = next(t for t in extraction.study.tasks if t.id == task_id)
-        obj._start(context, seed, budget, ArithmeticStores(bool(task.kernel)))
+        extractor = ArithmeticStores(bool(task.kernel)) if shared is None else shared._features
+        obj._start(context, seed, budget, extractor, None if shared is None else shared.model)
         return obj
 
-    def _start(self, context, seed, budget, extractor=None):
+    def _start(self, context, seed, budget, extractor=None, model=None):
         self._features = extractor
         self.scored = 0
         order = tvm.get_global_func(
@@ -113,10 +161,14 @@ class Native:
             self.weights = tuple(float(masses[m]) for m in order(self.ctx.search_strategy))
             if not self.weights or self.weights != tuple(sorted(self.weights, reverse=True)):
                 raise ValueError("unexpected native mutator order")
-            self.model = ms.cost_model.XGBModel(
-                extractor=extractor if extractor is not None else "per-store-feature",
-                config=XGBConfig(seed=seed, nthread=1),
-                num_warmup_samples=WARMUP,
+            self.model = (
+                model
+                if model is not None
+                else ms.cost_model.XGBModel(
+                    extractor=extractor if extractor is not None else "per-store-feature",
+                    config=XGBConfig(seed=seed, nthread=1),
+                    num_warmup_samples=WARMUP,
+                )
             )
             self.db = ms.database.MemoryDatabase()
             self.workload = self.db.commit_workload(self.ctx.mod)

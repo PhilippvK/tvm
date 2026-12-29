@@ -67,3 +67,28 @@ def test_native_evolution_feedback(tmp_path):
             assert search.trained == 1 and not search.learned
             assert len(search.db) == 1
             assert search.db.get_all_tuning_records()[0].trace.as_json() == c.sch.trace.as_json()
+
+
+def test_share_ranker_only_within_one_deployed_cell(tmp_path):
+    ex = make(tmp_path)
+
+    def panel(t):
+        return t.kernel and ex.assessment.resolution.profile.catalog.get(t.kernel.id).is_panel
+
+    same = [t.id for t in tasks(ex) if panel(t) and t.execution.family == "rvv"]
+    assert len(same) == 2
+    for other in tasks(ex):
+        if other.id not in same:
+            with pytest.raises(ValueError):
+                with Native.deployed_group(ex, [*same, other.id], seed=13, budget=100):
+                    pytest.fail("different search controls must not exchange feedback")
+    with Native.deployed_group(ex, same, seed=13, budget=100) as streams:
+        a, b = [streams[t] for t in same]
+        assert a.model is b.model
+        assert not tvm.ir.structural_equal(a.ctx.mod, b.ctx.mod)
+        assert not a.db.same_as(b.db)
+        for i, s in enumerate((a, b), 1):
+            assert s.ask()
+            s.tell({0: [0.001]})
+            assert a.trained == b.trained == i
+        assert len(a.db) == len(b.db) == 1
