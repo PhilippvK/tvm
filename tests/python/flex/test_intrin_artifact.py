@@ -73,6 +73,8 @@ def test_c_cache_and_integrity():
     "spec,name", [(HOST, "i8_dot4"), (HOST, "f32_dot4"), (HOST, "i8_multi4"), (M4, "arm_dot2")]
 )
 def test_llvm_contract(spec, name):
+    if spec == M4 and "thumb" not in tvm.target.codegen.llvm_get_targets():
+        pytest.skip("LLVM was built without thumb")
     state = resolve("llvm " + spec)
     a = artifact(state, name)
     assert a.pragma == "import_llvm" and a.payload != a.source
@@ -86,9 +88,16 @@ def test_llvm_contract(spec, name):
     assert a.symbol != artifact(resolve("c " + spec), name).symbol
     if name == "arm_dot2":
         assert "llvm.arm.smlad" in a.payload
-    assembler = shutil.which("llvm-as-18")
-    if assembler:
-        subprocess.run([assembler, "-o", "/dev/null"], input=a.payload, text=True, check=True)
+    # Parse the emitted dialect with the same LLVM major as the TVM backend.
+    # Upstream binary distributions do not always install a versioned llvm-as.
+    major = tvm.target.codegen.llvm_version_major()
+    assembler = shutil.which(f"llvm-as-{major}")
+    tool = (
+        [assembler]
+        if assembler
+        else [f"clang-{major}", "-x", "ir", "-c", "-emit-llvm", "-target", a.context.triple, "-"]
+    )
+    subprocess.run([*tool, "-o", "/dev/null"], input=a.payload, text=True, check=True)
     for old, new, reason in (
         (a.symbol, "unexpected", "symbol"),
         (a.context.layout, "e-p:16:16", "layout"),
