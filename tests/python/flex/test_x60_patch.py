@@ -51,28 +51,36 @@ def example(
     layout=None,
     tail=None,
     rounding=False,
+    independent=False,
+    padding=None,
+    dilation=(1, 1),
+    activation_zp=-17,
+    source_layout="NHWC",
 ):
     p = x60.Panel(family, 4, 16, 2)
     entry = x60.kernel(p, 1)
     profile = tmp_path / "patch.json"
     profile.write_text(x60.profile("muse_pi_pro", [entry]).to_json())
     target = f"llvm -device=flex_cpu -profile={profile} -intrinsics={family} -mabi=lp64d -mattr=+m,+a,+f,+d,+c,+v,+zvl256b -num-cores=8 -flex-rvv-vlen=256 -opt-level=3"
-    x = relay.var("image", shape=(1, h, h, channels), dtype="int8")
+    image_shape = (1, h, h, channels) if source_layout == "NHWC" else (1, channels, h, h)
+    x = relay.var("image", shape=image_shape, dtype="int8")
     w = np.arange(kh * kh * channels * n).astype("int8").reshape(kh, kh, channels, n)
     pad = (kh - 1) // 2
     op = relay.qnn.op.conv2d(
         x,
         relay.const(w),
-        relay.const(-17, "int32"),
+        relay.const(activation_zp, "int32"),
         relay.const(bias_zp, "int32"),
         relay.const(0.5, "float32"),
         relay.const(0.1, "float32"),
         channels=n,
         kernel_size=(kh, kh),
-        padding=(pad, pad, pad, pad),
+        padding=padding if padding is not None else (pad, pad, pad, pad),
+        dilation=dilation,
         strides=(stride, stride),
-        data_layout="NHWC",
+        data_layout=source_layout,
         kernel_layout="HWIO",
+        out_layout="NHWC" if source_layout != "NHWC" else "",
         out_dtype="int32",
     )
     if tail:
@@ -88,6 +96,17 @@ def example(
         work = checked.report.workloads[checked.report.occurrences[0].workload_id]
         layout = conv_layout(work, *layout)
     contract = fc.PatchPanel(entry_name or entry.id, mode, order, layout)
+    choices = (
+        dict(
+            per_call={layer: [fc.Implementation(patch=contract, cpu_ids=cpus)]},
+            affinity_timing="inclusive",
+        )
+        if independent
+        else dict(
+            patch_panels={layer: contract},
+            call_cpu_ids={"call0": cpus} if deploy else None,
+        )
+    )
     return (
         fc.extract(
             mod,
@@ -101,9 +120,8 @@ def example(
             )
             if deploy
             else None,
-            patch_panels={layer: contract},
-            call_cpu_ids={"call0": cpus} if deploy else None,
             tune_panels=mode_search,
+            **choices,
         ),
         p,
         w,

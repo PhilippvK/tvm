@@ -191,12 +191,17 @@ def _bind(
             if policy:
                 options["q31"] = policy
     if patch:
-        from .patch_panel import scratch as panel_scratch, _entry
+        from ..layouts import physical_workload
+        from .patch_panel import _entry, fixed_gather, scratch as panel_scratch
 
-        _, panel = _entry(assessment.resolution, kernel)
-        scratch, private = panel_scratch(
-            assessment.report.workloads[occurrence.workload_id], impl.im2col, panel
-        )
+        entry, panel = _entry(assessment.resolution, kernel)
+        work = assessment.report.workloads[occurrence.workload_id]
+        if impl.layout:
+            work = physical_workload(work, impl.layout)
+        scratch, private = panel_scratch(work, impl.im2col, panel)
+        version = fixed_gather(entry, work, impl.im2col)
+        if version:
+            options["patch_gather"] = version
     if grouped:
         if mode == "auto_llvm":
             from .auto_dense import ordinary_plan

@@ -26,7 +26,7 @@ from math import prod
 import tvm
 from tvm import tir
 
-from . import crt_lower
+from . import crt_lower, patch_panel
 from .auto_dense import _drop_overwritten_zero
 from .convolution_rules import symbols
 from .convolution_tile import PATCH, PRODUCT, STORE
@@ -158,10 +158,7 @@ def _instantiate(ib, s, fn, v, finish):
         views[y.data] = (v.y, v.first * s.n)
         if s.access == "local":
             patch = ib.allocate("int8", s.m * s.k, name="image_patch", scope="local")
-            with ib.for_range(0, s.m, name="row") as row:
-                with ib.for_range(0, s.k, name="tap") as tap:
-                    index = row * s.k + tap
-                    patch[index] = v.load(index)
+            patch_panel.emit_patch(ib, s.work, s.spec, v.x, patch, v.first, s.m)
             views[a.data] = (patch.asobject(), 0)
         else:
             views[a.data] = (v.x, v.first * s.k)

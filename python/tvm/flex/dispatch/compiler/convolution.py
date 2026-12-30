@@ -30,6 +30,7 @@ from .convolution_tile import arithmetic, register_stages
 from .extraction import _tir_digest
 from .history import _trace_value
 from .native_records import NativeRecords
+from .patch_panel import GATHER_VERSION
 
 
 @dataclass(frozen=True)
@@ -82,10 +83,13 @@ class ConvolutionSpace(NativeRecords):
         self._ex = extraction
         self._regions = {r.task.id: register_stages(r) for r in regions}
         self.task_ids = tuple(sorted(self._regions))
-        self.contract = _digest(
-            "conv.group",
-            (physical, tuple((key, self._regions[key].identity) for key in self.task_ids)),
-        )
+        members = tuple((key, self._regions[key].identity) for key in self.task_ids)
+        identity = (physical, members)
+        # Native records time the complete operator, including the patch
+        # materialized outside the arithmetic trace. Preserve unrelated groups.
+        if regions[0].geometry is None and regions[0].access == "local":
+            identity += (GATHER_VERSION,)
+        self.contract = _digest("conv.group", identity)
         mod = arithmetic(regions[0], self.contract)
         for region in regions[1:]:
             if not tvm.ir.structural_equal(mod, arithmetic(region, self.contract)):

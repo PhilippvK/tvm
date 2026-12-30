@@ -191,14 +191,7 @@ def cpu_region(state, task, work, p, spec, identity):
     """Assign the same physical layout to an update and its fixed control."""
     entry = state.profile.catalog.get(task.kernel.id)
     (m, k), _ = spec.storage(work)
-    a = work.attributes
-    view = (
-        a["data_layout"] == "NHWC"
-        and prod(a["kernel_size"]) == 1
-        and not any(a["padding"])
-        and tuple(a["strides"]) == (1, 1)
-        and work.inputs[0].shape[-1] == k
-    )
+    view = patch_panel.direct_view(work, k)
     private = task.private_bytes - (p.m * k if view else 0)
     if entry.is_panel:
         name, imported = register_panel(entry, k), None

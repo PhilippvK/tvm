@@ -22,6 +22,7 @@ implementation. The direct dense/pointwise matcher is never relaxed.
 """
 
 from dataclasses import replace
+from math import prod
 from typing import Mapping
 
 from tvm import ir, relay, tir
@@ -33,6 +34,31 @@ from ..layouts import conv_geometry
 from .choices import Alternative, Implementation
 from .parallel import group_plan
 from .spatial import Im2Col, PatchPanel, zero_point
+
+
+# Version the measured lowering separately from the operand/ISA contract.
+# Full-K fixed panels already used these loops. Fixed updates and native
+# schedules previously decomposed a flat reduction index for every byte.
+GATHER_VERSION = "spatial-loops-v1"
+
+
+def direct_view(work, k):
+    """Can each row read its exact K bytes directly from this physical image?"""
+    attrs = work.attributes
+    return (
+        attrs["data_layout"] == "NHWC"
+        and prod(attrs["kernel_size"]) == 1
+        and not any(attrs["padding"])
+        and tuple(attrs["strides"]) == (1, 1)
+        and work.inputs[0].shape[-1] == k
+    )
+
+
+def fixed_gather(entry, work, spec):
+    """Only materialized fixed updates changed code alongside the native schedules."""
+    if not entry.is_panel and not direct_view(work, spec.storage(work)[0][1]):
+        return GATHER_VERSION
+    return None
 
 
 def requests(source, entries, deployment, tune):
@@ -142,6 +168,8 @@ def validate(resolution, task, work):
         != ("int8", "int8", "int32")
     ):
         raise ValueError("expected ordinary signed INT8 convolution")
+    if task.options.get("patch_gather") != fixed_gather(entry, work, spec):
+        raise ValueError("stale fixed patch gather")
     attr = work.attributes
     zero = zero_point(work)
     if (
@@ -200,6 +228,56 @@ def lower(ex, task, original, cpus):
     return ir.IRModule({"main": program(original["main"], work, p, spec, cpus)})
 
 
+def emit_patch(ib, work, spec, x, dst, start, count):
+    """Emit the declared tap/channel order before any optional leaf-specific packing.
+
+    Local buffers start at zero for every position group. Global storage
+    includes earlier rows. Only the image boundary uses the activation
+    zero point. Lanes beyond the logical reduction are always zero.
+    """
+    (_, k), _ = spec.storage(work)
+    image = ib.buffer_ptr(x)
+    local = spec.mode == "local"
+    attrs = work.attributes
+    _, oh, ow, _ = work.outputs[0].shape
+    hwc = attrs["data_layout"] == "NHWC"
+    shape = work.inputs[0].shape
+    _, ih, iw, c = shape if hwc else (shape[0], *shape[2:], shape[1])
+    top, left, _, _ = attrs["padding"]
+    sy, sx = attrs["strides"]
+    dy, dx = attrs["dilation"]
+    kh, kw = attrs["kernel_size"]
+    pad = tir.const(zero_point(work), "int8")
+    with ib.for_range(0, count, name="patch_row") as ii:
+        row = start + ii
+        batch = row // (oh * ow)
+        ty = row // ow % oh * sy - top
+        tx = row % ow * sx - left
+
+        def emit(ry, rx, ch, j):
+            iy = ty + ry * dy
+            ix = tx + rx * dx
+            item = image[batch, iy, ix, ch] if hwc else image[batch, ch, iy, ix]
+            if any(attrs["padding"]):
+                # An invalid border access must not be evaluated eagerly.
+                item = tir.if_then_else(tir.all(iy >= 0, iy < ih, ix >= 0, ix < iw), item, pad)
+            dst[(ii if local else row) * k + j] = item
+
+        if spec.order == "HWI":
+            with ib.for_range(0, kh, name="ry") as ry:
+                with ib.for_range(0, kw, name="rx") as rx:
+                    with ib.for_range(0, c, name="channel") as ch:
+                        emit(ry, rx, ch, (ry * kw + rx) * c + ch)
+        else:
+            with ib.for_range(0, c, name="channel") as ch:
+                with ib.for_range(0, kh, name="ry") as ry:
+                    with ib.for_range(0, kw, name="rx") as rx:
+                        emit(ry, rx, ch, (ch * kh + ry) * kw + rx)
+        if k > kh * kw * c:
+            with ib.for_range(0, k - kh * kw * c, name="tail") as j:
+                dst[(ii if local else row) * k + kh * kw * c + j] = tir.const(0, "int8")
+
+
 def program(func, work, p, spec, cpus, *, finish=None):
     """Emit the full-K panel, optionally consuming its tile before the final INT8 store."""
     buffers = [func.buffer_map[v] for v in func.params]
@@ -216,50 +294,12 @@ def program(func, work, p, spec, cpus, *, finish=None):
         )
     ):
         raise ValueError("unexpected patch buffers")
-    attrs = work.attributes
     _, oh, ow, _ = shapes[-1]
-    hwc = attrs["data_layout"] == "NHWC"
-    _, ih, iw, c = shapes[0] if hwc else (shapes[0][0], *shapes[0][2:], shapes[0][1])
-    top, left, _, _ = attrs["padding"]
-    sy, sx = attrs["strides"]
-    dy, dx = attrs["dilation"]
-    kh, kw = attrs["kernel_size"]
-    pad = tir.const(zero_point(work), "int8")
     workers = len(cpus)
     span = p.m * k
     tiles = m // p.m // workers
     ib = tir.ir_builder.create()
-    image, offset, result = map(ib.buffer_ptr, (x, correction, y))
-
-    def gather(dst, start, count):
-        with ib.for_range(0, count, name="patch_row") as ii:
-            row = start + ii
-            batch = row // (oh * ow)
-            ty = row // ow % oh * sy - top
-            tx = row % ow * sx - left
-
-            def emit(ry, rx, ch, j):
-                iy = ty + ry * dy
-                ix = tx + rx * dx
-                item = image[batch, iy, ix, ch] if hwc else image[batch, ch, iy, ix]
-                if any(attrs["padding"]):
-                    # An invalid border access must not be evaluated eagerly.
-                    item = tir.if_then_else(tir.all(iy >= 0, iy < ih, ix >= 0, ix < iw), item, pad)
-                dst[(ii if local else row) * k + j] = item
-
-            if spec.order == "HWI":
-                with ib.for_range(0, kh, name="ry") as ry:
-                    with ib.for_range(0, kw, name="rx") as rx:
-                        with ib.for_range(0, c, name="channel") as ch:
-                            emit(ry, rx, ch, (ry * kw + rx) * c + ch)
-            else:
-                with ib.for_range(0, c, name="channel") as ch:
-                    with ib.for_range(0, kh, name="ry") as ry:
-                        with ib.for_range(0, kw, name="rx") as rx:
-                            emit(ry, rx, ch, (ch * kh + ry) * kw + rx)
-            if k > kh * kw * c:
-                with ib.for_range(0, k - kh * kw * c, name="tail") as j:
-                    dst[(ii if local else row) * k + kh * kw * c + j] = tir.const(0, "int8")
+    offset, result = map(ib.buffer_ptr, (correction, y))
 
     local = spec.mode == "local"
     if not local:
@@ -267,7 +307,7 @@ def program(func, work, p, spec, cpus, *, finish=None):
         with ib.for_range(0, workers, name="prep", kind="parallel") as tid:
             with ib.for_range(0, tiles, name="block") as block:
                 row = (tid * tiles + block) * p.m
-                gather(patch, row, p.m)
+                emit_patch(ib, work, spec, x, patch, row, p.m)
 
     with ib.for_range(0, workers, name="worker", kind="parallel") as tid:
         if local:
@@ -279,7 +319,7 @@ def program(func, work, p, spec, cpus, *, finish=None):
         with ib.for_range(0, tiles, name="block") as block:
             base = (tid * tiles + block) * p.m
             if local:
-                gather(patch, base, p.m)
+                emit_patch(ib, work, spec, x, patch, base, p.m)
             lhs = patch.asobject().access_ptr("r", offset=0 if local else base * k)
             length = tir.const(k, "int64")
             if p.pack_symbol:
