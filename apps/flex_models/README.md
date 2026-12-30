@@ -180,3 +180,99 @@ See `tests/python/flex/test_native_{leaf,profile}.py` for renamed choices,
 custom extensions, disjoint capabilities, a 6×10×4 example, and
 fresh-process and tamper checks. All K1 implementations in this example
 use the shared CPU dispatch key.
+
+## Replaying a convolution through MetaSchedule
+
+This standalone host example builds one padded INT8 convolution. It
+requires the LLVM build and external toolchain described above. Put
+`apps` on `PYTHONPATH`. Both available panel implementations see the
+same arithmetic, packed operands, output ABI and eight-worker mask.
+Changing the leaf unroll factor creates a distinct choice in one union.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import numpy as np
+import tvm
+from tvm import relay
+from tvm.flex.dispatch import compiler as fc, Resources
+from flex_models import k1, x60
+
+x = relay.var("data", shape=(1, 8, 8, 16), dtype="int8")
+w = np.arange(3 * 3 * 16 * 32).astype("int8").reshape(3, 3, 16, 32)
+y = relay.qnn.op.conv2d(
+    x, relay.const(w), relay.const(-7, "int32"), relay.const(0, "int32"),
+    relay.const(0.1, "float32"), relay.const(0.5, "float32"),
+    channels=32, kernel_size=(3, 3), padding=(1, 1),
+    data_layout="NHWC", kernel_layout="HWIO", out_dtype="int32",
+)
+cpus = tuple(range(8))
+kernels = [x60.kernel(x60.Panel("rvv", 4, 16, u)) for u in (1, 2)]
+profile = x60.profile("muse_pi_pro", kernels)
+with TemporaryDirectory() as folder:
+    path = Path(folder, "profile.json")
+    path.write_text(profile.to_json())
+    k1.install(path)
+    name = str(path).replace("\\", "\\\\").replace("'", "\\'")
+    target = (
+        f"llvm -device=flex_cpu -profile='{name}' -intrinsics=rvv -mabi=lp64d"
+        " -num-cores=8 -opt-level=3 -mattr=+m,+a,+f,+d,+c,+v,+zvl256b -flex-rvv-vlen=256"
+    )
+    ex = fc.extract(
+        tvm.IRModule.from_expr(y), target, affinity_timing="inclusive",
+        resources=Resources("native", 8, 20480, {"all": cpus}, True),
+        deployment=fc.CPUDeployment(
+            {"rvv": cpus}, 32, cpu_vector_bytes=dict.fromkeys(cpus, 32)
+        ),
+        per_call={"call0": [
+            fc.Implementation(patch=fc.PatchPanel(k.id), cpu_ids=cpus)
+            for k in kernels
+        ]},
+        numerical="signed-exact", protocol="compile-only", toolchain="llvm22",
+    )
+
+(space,) = fc.convolution_spaces(ex, "call0", seed=37)
+points = space.candidates()
+assert len({p.task for p in points}) == 2
+point = points[0]  # Illustrate one trace without ranking it.
+op = space.lower(point)
+mapping = {"call0": point.task}
+scheduled = fc.build_convolution_candidate(ex, mapping, schedules={"call0": point})
+fixed = fc.build_spatial_candidate(ex, mapping)
+```
+
+The example cross-compiles both deployments. It never executes them.
+Keep the named entries of `scheduled.flex_objects` and pair the selected
+graph with its own parameters. The fixed version preserves the selected
+implementation and worker policy. A graph assembled with its original
+default tasks is a separate baseline.
+
+* `fc.convolution_spaces` returns one `TuneContext` wrapper per compatible
+  physical workload. Supply a factory such as
+  `search_strategy=lambda: tvm.meta_schedule.search_strategy.EvolutionarySearch()`
+  to create an independent strategy in each context. Use the existing
+  MetaSchedule lifecycle on `space.context`. Validate each returned
+  schedule with `space.resolve(candidate.sch)`.
+* `space.candidates()` returns a seeded example from each generated
+  sketch. The tuning program covers one position group. Use
+  `space.lower(point)` for the whole operator with real patch accesses,
+  worker launch, corrections and stores. Use the graph to account for
+  any external layout conversions and affinity transitions.
+* After checking the output, use `space.commit(db, point, seconds)` with
+  positive trial times and one record per trace. In a new process install
+  the same trusted catalog and reconstruct **all** spaces represented in
+  a JSON database before opening it. The JSON reader resolves TensorIntrin
+  names eagerly. `space.ranked(db)` returns median seconds and the verified
+  schedule for each trace. `space.best(db)` ranks within one physical
+  workload only. Use separate confirmation measurements across shortlisted
+  alternatives, including fixed controls, before assigning a graph.
+* Keep the default mapping for unselected calls. Map every covered call in
+  a fused region to the chosen task ID and pass the lead occurrence's
+  point in `schedules`. Use `fc.build_crt_candidate` as the matched fixed
+  control for a CRT graph. Current admission covers signed ordinary and
+  pointwise convolutions. Depthwise needs a different reduction contract.
+
+See `tests/python/flex/test_convolution_space.py` for CRT and Linux,
+multiple matching implementations, independent stages, reversed order
+and reloading native records. `test_convolution_update.py` checks
+partial reduction tiles alongside full-K panels.
