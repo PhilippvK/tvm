@@ -211,7 +211,9 @@ def _bind(
             execution = group_plan(assessment.resolution, resources, kernel, cpu_ids)
         if "affinity_timing" in options:
             work = assessment.report.workloads[occurrence.workload_id]
-            if work.op in ("cast", "transpose"):
+            if work.op in ("cast", "transpose") or (
+                options.get("spatial_graph") and work.op != "conv2d"
+            ):
                 options["caller_only"] = True
         if patch and scratch + private * execution.threads > resources.scratch_bytes:
             raise ValueError("insufficient scratch for gathered patches")
@@ -495,6 +497,12 @@ def extract(
     per_call, with tune_panels=False. Set affinity_timing to "separate"
     for operator bodies timed after binding or "inclusive" for observations timed with
     a specific incoming binding. Both require a measured final pool reset.
+
+    Fixed spatial assignments can also span a graph starting with a convolution.
+    Use inclusive timing and build_spatial_candidate or build_convolution_candidate.
+    Other supported operations execute their default serial program on the common
+    caller. Their inputs and the exact executor order are checked during lowering.
+    Measured placement selection remains restricted to linear chains.
     """
     target = target if isinstance(target, tvm.target.Target) else tvm.target.Target(target)
     if target.device_name != "flex_cpu":
@@ -577,10 +585,13 @@ def extract(
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
     bindings = {}
+    spatial_graph = False
     if placed:
-        from .affinity import check_chain
+        from .affinity import check_placement
 
-        check_chain(a, specs, resources, spatial=spatial)
+        spatial_graph = check_placement(a, specs, resources, spatial=spatial)
+        if spatial_graph and affinity_timing != "inclusive":
+            raise ValueError("fixed spatial graphs require inclusive affinity timing")
         if spatial:
             from .patch_panel import resolve_columns
 
@@ -625,6 +636,8 @@ def extract(
         options_for_task["dense_search"] = "native-v1"
     if placed:
         options_for_task["affinity_timing"] = affinity_timing
+        if spatial_graph:
+            options_for_task["spatial_graph"] = "serial-companions-v1"
     if source.folded:
         options_for_task["original_source"] = source.digest
     calls = {

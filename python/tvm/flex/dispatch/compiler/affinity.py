@@ -152,8 +152,14 @@ class Affinity(_Node):
             raise ValueError("unknown placement transition")
 
 
-def check_chain(assessment, specs, resources, *, spatial=False):
-    """Serial casts and transposes run on worker zero without changing the pool."""
+def check_placement(assessment, specs, resources, *, spatial=False):
+    """Return whether a spatial graph needs serial companions beyond a linear chain.
+
+    A binding follows the executing thread pool. Preserve the executor order
+    across both branches of a fork and through residual joins.
+    """
+    from .choices import Implementation
+
     state = assessment.resolution
     report = assessment.report
     ((region, columns),) = specs
@@ -161,20 +167,27 @@ def check_chain(assessment, specs, resources, *, spatial=False):
     calls = {c.id: c for c in report.occurrences}
     previous = None
     requested = False
+    extended = False
     anchor = "conv2d" if spatial else "dense"
     for name, implementations in zip(region.calls, zip(*(c.implementations for c in columns))):
         call = calls[name]
         work = report.workloads[call.workload_id]
         op = work.op
-        if (
-            op not in (anchor, "cast", "transpose")
-            or (previous is None and op != anchor)
-            or (previous is not None and call.arguments[0].source != previous)
+        if previous is None and op != anchor:
+            raise ValueError(f"placement requires a {anchor} binding at chain entry")
+        if op not in (anchor, "cast", "transpose") or (
+            previous is not None and (not call.arguments or call.arguments[0].source != previous)
         ):
-            raise ValueError(
-                f"placement requires one connected {anchor} chain with explicit conversions"
-            )
+            if not spatial:
+                raise ValueError(
+                    f"placement requires one connected {anchor} chain with explicit conversions"
+                )
+            extended = True
+        if spatial and not work.supported:
+            raise ValueError(f"unsupported operation in spatial placement at {name}")
         for column, impl in zip(columns, implementations):
+            if spatial and op != anchor and impl != Implementation():
+                raise ValueError(f"{name} requires the default serial caller implementation")
             if impl.layout or impl.im2col or impl.activation or impl.qnn or impl.fuse:
                 raise ValueError("use a panel descriptor for placed computations")
             if impl.patch:
@@ -202,6 +215,7 @@ def check_chain(assessment, specs, resources, *, spatial=False):
         previous = name
     if not requested:
         raise ValueError(f"expected at least one requested {anchor} panel")
+    return extended
 
 
 def check_lowered(ex, factory):
@@ -214,14 +228,17 @@ def check_lowered(ex, factory):
     if tuple(ex.source.preserved.get(i.call) for i in invocations if i.call is not None) != tuple(
         c.id for c in report.occurrences
     ):
-        raise ValueError("executor reordered the priced placement chain")
+        raise ValueError("executor reordered the placement graph")
     calls = {c.id: c for c in report.occurrences}
     active = None
     seen = set()
 
     def serial(node):
-        if isinstance(node, tir.For) and node.kind == tir.ForKind.PARALLEL:
-            raise ValueError("caller-only conversions must be serial")
+        if (
+            isinstance(node, tir.For)
+            and node.kind in (tir.ForKind.PARALLEL, tir.ForKind.THREAD_BINDING)
+        ) or (isinstance(node, tir.AttrStmt) and node.attr_key == "thread_extent"):
+            raise ValueError("caller-only work must be serial")
 
     for row in invocations:
         (prim,) = factory.function_metadata[row.symbol].tir_primfuncs.values()
@@ -237,8 +254,14 @@ def check_lowered(ex, factory):
         op = report.workloads[call.workload_id].op
         task = tasks[row.task]
         cpus = task.execution.cpu_ids
-        if op in ("cast", "transpose"):
-            if not task.options.get("caller_only") or actual or not active or cpus != active[:1]:
+        if op in ("cast", "transpose") or (task.options.get("spatial_graph") and op != "conv2d"):
+            if (
+                not task.options.get("caller_only")
+                or task.kernel
+                or actual
+                or not active
+                or cpus != active[:1]
+            ):
                 raise ValueError(f"unexpected caller affinity for {row.call}")
             tir.stmt_functor.post_order_visit(prim.body, serial)
         elif op not in ("dense", "conv2d") or task.options.get("caller_only") or actual != cpus:

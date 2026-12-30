@@ -229,21 +229,15 @@ def group_plan(state, resources, kernel, cpu_ids=None):
     return plan
 
 
-def _scalar_operands(ex, assessment, graph, call, args):
-    """Regenerate lifted QNN correction constants for a scalar control."""
+def _scalar_operands(ex, assessment, graph, call, op, args):
+    """Regenerate lifted QNN operands, including per-axis rescaling and offsets."""
     from tvm import relay, ir, transform
     from .choices import Implementation
     from .extraction import _infer_one
     from .materialize import primitive
 
-    work = assessment.report.workloads[call.workload_id]
-    if work.op != "conv2d" or not work.quantization:
+    if not str(op.op.name).startswith("qnn."):
         return all(type(i) is int for i in args) and args == tuple(range(len(call.arguments)))
-    op = next(
-        node
-        for node, ref in graph.refs.items()
-        if isinstance(node, relay.Call) and getattr(ref, "source", None) == call.id
-    )
     with ex.target, transform.PassContext(opt_level=0, config=dict(ex.config)):
         original = primitive(
             op, call, assessment, graph, {}, Implementation(), ex.target, ex.runtime, ex.config
@@ -265,6 +259,12 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
     constants = {}
     report = assessment.report
     layers = {layer.occurrence_id: layer for layer in assessment.layers}
+    if placed:
+        calls = {
+            ref.source: node
+            for node, ref in graph.refs.items()
+            if isinstance(node, relay.Call) and hasattr(ref, "source")
+        }
     for call in report.occurrences:
         _, args, _, _, use = bindings[call.id]
         task = tasks[use.task]
@@ -279,7 +279,8 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
             raise ValueError(f"stale group selection for {call.id}")
         if key is None:
             if placed and (
-                task.packing or not _scalar_operands(placed, assessment, graph, call, args)
+                task.packing
+                or not _scalar_operands(placed, assessment, graph, call, calls[call.id], args)
             ):
                 raise ValueError(f"stale scalar operands for {call.id}")
             continue
