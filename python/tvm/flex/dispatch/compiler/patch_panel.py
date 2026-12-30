@@ -27,7 +27,7 @@ from typing import Mapping
 from tvm import ir, relay, tir
 
 from ...intrin.match import target_checks
-from ...intrin.native import panel_for
+from ...intrin.native import RegisterPanel, panel_for
 from ...target.execution import GroupResolution
 from ..layouts import conv_geometry
 from .choices import Alternative, Implementation
@@ -55,19 +55,30 @@ def _entry(resolution, key):
     except (KeyError, StopIteration) as err:
         raise ValueError(f"unknown panel {key}") from err
     if (
-        not entry.is_panel
+        not entry.native
         or entry.family not in resolution.requested
-        or entry.options.row_group != 1
+        or (entry.is_panel and entry.options.row_group != 1)
     ):
         raise ValueError("expected an enabled native single-group panel")
     errors = list(target_checks(entry, resolution))
     if errors:
         raise ValueError(f"unavailable panel {key}: {errors[0].code}")
-    return entry, panel_for(entry)
+    if entry.is_panel:
+        return entry, panel_for(entry)
+    # The update advances by op.k. Preserve the declared full-span bounds
+    # and keep the import symbol separate from its optional object dependency.
+    op = entry.instruction.op
+    shape = (op.m, op.n, op.k)
+    blocking = tuple(d // unit for d, unit in zip(shape, entry.native.tile))
+    return entry, RegisterPanel(
+        *shape, 1, blocking, None, None, entry.leaf.minimum, entry.leaf.maximum
+    )
 
 
 def implementation(resolution, resources, request, cpus):
-    _, p = _entry(resolution, request.kernel)
+    entry, p = _entry(resolution, request.kernel)
+    if not entry.is_panel and request.mode != "local":
+        raise ValueError("native updates require local patches")
     threads = group_plan(resolution, resources, request.kernel, cpus).threads
     local = request.mode == "local"
     spec = Im2Col(
@@ -120,6 +131,7 @@ def validate(resolution, task, work):
         or entry.implementation.provider != ref.provider
         or entry.family != task.execution.family
         or (spec.n_block, spec.k_block) != (p.n, p.step)
+        or (not entry.is_panel and spec.mode != "local")
         or (spec.mode == "local" and (spec.rows != p.m or spec.workers != task.execution.threads))
     ):
         raise ValueError("invalid patch task, CPU group or ABI")
@@ -180,6 +192,11 @@ def lower(ex, task, original, cpus):
         > ex.study.snapshot.resources.scratch_bytes
     ):
         raise ValueError("insufficient scratch for gathered patches")
+    if not ex.assessment.resolution.profile.catalog.get(task.kernel.id).is_panel:
+        from .convolution_lower import fixed_update
+        from .convolution_plan import cpu_region
+
+        return fixed_update(ex, cpu_region(ex.assessment.resolution, task, work, p, spec, None))
     return ir.IRModule({"main": program(original["main"], work, p, spec, cpus)})
 
 

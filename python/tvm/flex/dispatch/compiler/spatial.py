@@ -29,10 +29,11 @@ from ..model import VERSION, ConvLayout, KernelRef, _Document
 
 @dataclass(frozen=True)
 class PatchPanel(_Node):
-    """Call-specific HWI or IHW gather and one full-K GEMM panel from the profile.
+    """Call-specific HWI or IHW gather and one native contraction from the profile.
 
     Local mode gathers one private M tile at a time. Global mode materializes
-    all the patches in parallel before the first contraction. Output is NHWC.
+    all the patches in parallel for a full-K panel. Partial updates require
+    a local tile. Output is NHWC.
     """
 
     kernel: str

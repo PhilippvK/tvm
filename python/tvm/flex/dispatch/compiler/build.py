@@ -477,7 +477,11 @@ def _build(
             check_lowered(ex, factory)
         if ex.deployment is not None:
             selected = None
-            if ex.tune_dense or convolutions:
+            if (
+                ex.tune_dense
+                or convolutions
+                or (ex.affinity_timing and any("im2col" in t.options for t in ex.study.tasks))
+            ):
                 invoked = {r.task for r in factory.flex_manifest.invocations}
                 selected = {t.kernel.id for t in ex.study.tasks if t.id in invoked and t.kernel}
             factory.flex_objects = ex.deployment.link_objects(

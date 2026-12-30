@@ -98,6 +98,20 @@ def _postprocess(sch, regions):
         raise ValueError("unexpected unroll annotation")
     for attribute in (AUTO, UNROLL):
         sch.unannotate(block, attribute)
+    if s.update and not s.geometry:
+        inner = sch.get(sch.get_block(PRODUCT))
+        structure = str(inner.annotations.get(TILING, ""))
+        if structure not in STRUCTURES:
+            raise ValueError("unrecognized update rule")
+        loops = sch.get_loops(block)
+        first = 2 * structure.index("R")
+        if unroll:
+            sch.unroll(loops[-1])
+        sch.decompose_reduction(block, loops[first])
+        sch.tensorize(block, s.name)
+        if symbols(sch.mod) != s.symbols:
+            raise ValueError("unexpected partial reduction call")
+        return s
     spatial, reductions = _order(sch, block, s)
     if s.finish and s.finish.scatter:
         whole = sch.fuse(*spatial)

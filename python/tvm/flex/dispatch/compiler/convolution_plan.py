@@ -55,7 +55,7 @@ class Region:
 
     @property
     def product(self):
-        return self.entry.native.symbol if self.entry.native else self.artifact.symbol
+        return self.entry.native.symbol if self.entry.is_panel else self.artifact.symbol
 
     @property
     def columns(self):
@@ -180,34 +180,45 @@ def bind(ex, task, call):
         p, spec = patch_panel.validate(state, task, work)
         if spec.mode != "local":
             raise ValueError("only bounded local patches are schedulable")
-        entry = state.profile.catalog.get(task.kernel.id)
-        (m, k), _ = spec.storage(work)
-        a = work.attributes
-        view = (
-            a["data_layout"] == "NHWC"
-            and prod(a["kernel_size"]) == 1
-            and not any(a["padding"])
-            and tuple(a["strides"]) == (1, 1)
-            and work.inputs[0].shape[-1] == k
-        )
-        private = task.private_bytes - (p.m * k if view else 0)
-        region = Region(
-            task,
-            work,
-            entry,
-            register_panel(entry, k),
-            m // p.m,
-            p.m,
-            work.outputs[0].shape[-1],
-            k,
-            "view" if view else "local",
-            private,
-            identity,
-            spec,
-        )
+        region = cpu_region(state, task, work, p, spec, identity)
     if region.private * task.execution.threads > resources.scratch_bytes:
         raise ValueError("convolution exceeds the private memory budget")
     return _physical(ex, task, call, work, region), region
+
+
+def cpu_region(state, task, work, p, spec, identity):
+    """Assign the same physical layout to an update and its fixed control."""
+    entry = state.profile.catalog.get(task.kernel.id)
+    (m, k), _ = spec.storage(work)
+    a = work.attributes
+    view = (
+        a["data_layout"] == "NHWC"
+        and prod(a["kernel_size"]) == 1
+        and not any(a["padding"])
+        and tuple(a["strides"]) == (1, 1)
+        and work.inputs[0].shape[-1] == k
+    )
+    private = task.private_bytes - (p.m * k if view else 0)
+    if entry.is_panel:
+        name, imported = register_panel(entry, k), None
+    else:
+        binding = register(state, entry.id, embed_import=False)
+        name, imported = binding.name, binding.artifact
+    return Region(
+        task,
+        work,
+        entry,
+        name,
+        m // p.m,
+        p.m,
+        work.outputs[0].shape[-1],
+        k,
+        "view" if view else "local",
+        private,
+        identity,
+        spec,
+        artifact=imported,
+    )
 
 
 def groups(ex, call, task_ids=None):

@@ -139,6 +139,8 @@ def fuse(ex, report, source, values, bindings, programs):
     if layout:
         work = physical_workload(work, layout)
     panel, spec = patch_panel.validate(ex.assessment.resolution, task, work)
+    if not ex.assessment.resolution.profile.catalog.get(task.kernel.id).is_panel:
+        raise ValueError("the fixed epilogue requires a full reduction")
     if spec.mode != "local" or work.attributes["data_layout"] != "NHWC":
         raise ValueError("epilogue requires a local NHWC register panel")
     bias = _successor(report, conv, "nn.bias_add")

@@ -144,8 +144,8 @@ class RegisterPanel:
     step: int
     unroll: int
     blocking: Tuple[int, ...]
-    symbol: str
-    pack_symbol: str
+    symbol: Optional[str]
+    pack_symbol: Optional[str]
     minimum: int
     maximum: int
 

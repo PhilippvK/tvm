@@ -201,7 +201,14 @@ def _instantiate(ib, s, fn, v, finish):
         if isinstance(node, tir.BufferStore):
             (index,) = node.indices
             if node.buffer.data.same_as(y.data):
-                return v.store(index, node.value, finish)
+                if g:
+                    return v.store(index, node.value, finish)
+                # The update has been decomposed. This is the unique zero
+                # initialization of each accumulator before its first K tile.
+                if not isinstance(node.value, tir.IntImm) or int(node.value) != 0:
+                    raise ValueError("unexpected partial reduction initializer")
+                dest = (*v.position(v.first + index // s.n), index % s.n)
+                return tir.BufferStore(v.y, node.value, dest)
             buf, base = views[node.buffer.data]
             return tir.BufferStore(buf, node.value, [index + base])
         if not isinstance(node, tir.Call):
@@ -297,6 +304,13 @@ def lower(ex, s, mod):
                 annotations={"tir.parallel_num_tasks": launch},
             )
         body = crt_lower._imports(body, g, s.pad, s.artifact)
+    elif s.update:
+        body = tir.AttrStmt(
+            tir.const(0, "int32"),
+            "pragma_" + s.artifact.pragma,
+            tir.StringImm(s.artifact.payload),
+            body,
+        )
     func = func.with_body(body)
     if not g:
         func = func.with_cpu_affinity(task.execution.cpu_ids)
@@ -304,3 +318,26 @@ def lower(ex, s, mod):
     if symbols(result) != s.symbols:
         raise ValueError("unexpected bound symbols")
     return result
+
+
+def fixed_update(ex, s):
+    """Deterministic OC-major tiling of partial sums without a tuning record."""
+    from .convolution_tile import arithmetic
+
+    if s.geometry or not s.update:
+        raise ValueError("expected a native patch update")
+    sch = tir.Schedule(arithmetic(s, "fixed"))
+    op = s.entry.instruction.op
+    block = sch.get_block(PRODUCT)
+    i, j, r = sch.get_loops(block)
+    oc, ni = sch.split(j, [None, op.n])
+    ro, ri = sch.split(r, [None, op.k])
+    if op.m == 1:
+        sch.reorder(i, oc, ro, ni, ri)
+        tile = sch.blockize(ni)
+    else:
+        sch.reorder(oc, ro, i, ni, ri)
+        tile = sch.blockize(i)
+    sch.decompose_reduction(tile, ro)
+    sch.tensorize(tile, s.name)
+    return lower(ex, s, sch.mod)

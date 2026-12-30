@@ -191,7 +191,7 @@ def check_chain(assessment, specs, resources, *, spatial=False):
             else:
                 continue
             entry = state.profile.catalog.get(key)
-            if not entry.is_panel:
+            if not entry.is_panel and not (spatial and entry.native and impl.patch):
                 raise ValueError("placement requires native panels")
             if impl.cpu_ids and impl.cpu_ids[0] != caller:
                 raise ValueError("all panels must share the same caller CPU")
