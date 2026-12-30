@@ -408,3 +408,36 @@ def test_convolution_history_rejects_mismatched_trials(tmp_path, kind):
     db.commit_tuning_record(record)
     with pytest.raises(ValueError, match="duplicate|unmatched"):
         space.best(db)
+
+
+@pytest.mark.parametrize(
+    "scheduled_call,default_first", [("call0", False), ("call2", False), ("call2", True)]
+)
+def test_fixed_control_survives_beside_native_occurrence(tmp_path, scheduled_call, default_first):
+    """Selecting a trace for one convolution must preserve its fixed sibling and layout edge."""
+    from test_x60_spatial_placement import candidate
+
+    ex = linux_graph(tmp_path)
+    mapping = candidate(ex)
+    if default_first:
+        first = next(i for i in fc.build_default(ex).flex_manifest.invocations if i.call == "call0")
+        mapping["call0"] = first.task
+    fixed = fc.build_spatial_candidate(ex, mapping)
+    task = mapping[scheduled_call]
+    (space,) = fc.convolution_spaces(ex, scheduled_call, task_ids=[task])
+    point = space.candidates()[0]
+    mixed = fc.build_convolution_candidate(ex, mapping, schedules={scheduled_call: point})
+    before = fixed.flex_manifest.invocations
+    after = mixed.flex_manifest.invocations
+    assert {step.call for step in after} == {None, "call0", "call1", "call2"}
+    assert mixed.flex_objects == fixed.flex_objects
+    assert len(before) == len(after) == 4
+    for a, b in zip(before, after):
+        assert (a.call, a.task) == (b.call, b.task)
+        if b.call == scheduled_call:
+            assert b.candidate == point.key and b.candidate != a.candidate
+            continue
+        assert b.candidate == a.candidate
+        (left,) = fixed.function_metadata[a.symbol].tir_primfuncs.values()
+        (right,) = mixed.function_metadata[b.symbol].tir_primfuncs.values()
+        assert tvm.ir.structural_equal(left.body, right.body, map_free_vars=True)
