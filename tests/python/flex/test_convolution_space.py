@@ -318,3 +318,24 @@ def test_standalone_lowering_is_the_deployed_program(tmp_path):
     tvm.ir.assert_structural_equal(after_passes.body, deployed.body, map_free_vars=True)
     with pytest.raises(ValueError):
         space.lower(replace(p, private_bytes=1))
+
+
+def test_transform_registration_precedes_native_history_loading(tmp_path):
+    """JSONDatabase eagerly reconstructs Tensorize instructions before query."""
+    from tvm.flex.dispatch.compiler.convolution_plan import groups
+
+    mod, _, _ = conv(16, 3, 1, (1, 1, 0, 2), -7, point=-113, n=24)
+    menu = menu_for(mod, qacc_reduction="initialize")
+    impl = option(menu, "positions", 2)
+    spec = replace(impl.crt, pack_input="pie_zip", requantize="pie_vector")
+    ex = extract(tmp_path, mod, menu, [replace(impl, crt=spec)])
+    (space,) = fc.convolution_spaces(ex, "call0")
+    # Do not generate any postprocessed candidates before the lookup.
+    (region,) = next(iter(groups(ex, "call0").values()))
+    for name in (
+        region.name,
+        f"flex_pack_{region.pack.digest}_144_16_15",
+        "flex_rescale_" + region.finish.digest,
+        f"flex_scatter_{region.finish.digest}_24",
+    ):
+        assert tir.TensorIntrin.get(name, allow_missing=True) is not None

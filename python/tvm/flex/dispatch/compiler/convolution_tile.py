@@ -21,6 +21,8 @@ The logical position view is row-major, including border values. Only the
 chosen private panel and one output tile need storage at the deployment ABI.
 """
 
+from dataclasses import replace
+
 from tvm import ir, te, tir
 from tvm.script.ir_builder import IRBuilder, tir as T
 
@@ -184,3 +186,13 @@ def rescale(s):
         *(p.vload([j]) for j in range(4)),
     )
     return _install("flex_rescale_" + t.digest, desc, call)
+
+
+def register_stages(s):
+    """Make this space self-contained before native database deserialization."""
+    return replace(
+        s,
+        gather_name=transpose(s, scatter=False) if s.pack else "",
+        rescale_name=rescale(s) if s.finish else "",
+        scatter_name=transpose(s, scatter=True) if s.finish and s.finish.scatter else "",
+    )

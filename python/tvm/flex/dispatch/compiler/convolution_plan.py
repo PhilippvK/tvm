@@ -52,6 +52,9 @@ class Region:
     spec: object
     geometry: object = None
     artifact: object = None
+    gather_name: str = ""
+    rescale_name: str = ""
+    scatter_name: str = ""
 
     @property
     def product(self):

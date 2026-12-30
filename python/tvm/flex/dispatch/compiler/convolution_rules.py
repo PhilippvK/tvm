@@ -22,7 +22,7 @@ from tvm.meta_schedule.postproc import PyPostproc
 from tvm.meta_schedule.utils import derived_object
 
 from .auto_dense import AUTO, STRUCTURES, _size
-from .convolution_tile import PRODUCT, PATCH, STORE, SCATTER, transpose, rescale
+from .convolution_tile import PRODUCT, PATCH, STORE, SCATTER
 
 OWNER = "flex.convolution_task"
 UNROLL = "flex.unroll_columns"
@@ -127,9 +127,9 @@ def _postprocess(sch, regions):
             transpose_out = sch.get_block(SCATTER)
             sch.reverse_compute_at(transpose_out, group, preserve_unit_loops=True)
             out = sch.get_loops(transpose_out)[-2]
-            sch.tensorize(out, transpose(s, scatter=True), preserve_unit_iters=False)
+            sch.tensorize(out, s.scatter_name, preserve_unit_iters=False)
         if s.finish:
-            sch.tensorize(sch.get_loops(store)[-1], rescale(s), preserve_unit_iters=False)
+            sch.tensorize(sch.get_loops(store)[-1], s.rescale_name, preserve_unit_iters=False)
     if reductions:
         sch.decompose_reduction(block, reductions[0])
     sch.tensorize(block, s.name, preserve_unit_iters=bool(reductions))
@@ -138,7 +138,7 @@ def _postprocess(sch, regions):
         chunk, i = sch.split(r, [None, s.pack.columns])
         part, j = sch.split(lane, [None, s.pack.rows])
         sch.reorder(chunk, part, i, j)
-        sch.tensorize(i, transpose(s, scatter=False), preserve_unit_iters=False)
+        sch.tensorize(i, s.gather_name, preserve_unit_iters=False)
     if s.entry.native and s.entry.native.pack_symbol:
         row = sch.get_loops(sch.get_block(PATCH))[0]
         sch.tensorize(row, s.name + "_pack", preserve_unit_iters=False)

@@ -28,7 +28,7 @@ from ..model import _digest
 from .auto_dense import _same_decisions
 from .convolution_plan import groups
 from .convolution_rules import _postprocess, generator
-from .convolution_tile import arithmetic
+from .convolution_tile import arithmetic, register_stages
 from .crt_schedule import _CRTRecords
 from .extraction import _tir_digest
 from .history import _trace_value
@@ -77,7 +77,7 @@ class ConvolutionSpace(_CRTRecords):
 
     def __init__(self, physical, regions, extraction, seed, strategy):
         self._ex = extraction
-        self._regions = {r.task.id: r for r in regions}
+        self._regions = {r.task.id: register_stages(r) for r in regions}
         self.task_ids = tuple(sorted(self._regions))
         self.contract = _digest(
             "conv.group",
@@ -94,7 +94,7 @@ class ConvolutionSpace(_CRTRecords):
             rand_state=seed,
             num_threads=1,
             search_strategy=strategy,
-            space_generator=generator(regions),
+            space_generator=generator(tuple(self._regions.values())),
         )
         self._sketches = tuple(self.context.generate_design_space())
 
@@ -201,6 +201,8 @@ def convolution_spaces(extraction, call, *, task_ids=None, seed=1, search_strate
     Specify task_ids to require particular legal contracts. Automatic admission
     excludes unaligned panels. Keep fixed implementations as separate controls.
     A strategy factory, when provided, returns a fresh strategy per context.
+    Create spaces for every call stored in a native JSON database before
+    opening it. TVM reconstructs its Tensorize instructions eagerly.
     """
     partitions = groups(extraction, call, task_ids)
     return tuple(
