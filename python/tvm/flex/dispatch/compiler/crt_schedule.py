@@ -38,7 +38,7 @@ from .extraction import _tir_digest
 _CONTRACT = "flex.crt_contract"
 
 
-def _identity(ex, task, call):
+def _operands(ex, task, call):
     """Match an isolated cut to its use in a graph, including all constant values."""
     live = ex.source.preserved.get(call)
     uses = [
@@ -69,6 +69,14 @@ def _identity(ex, task, call):
     arguments = {inputs(key) for key in uses}
     if len(arguments) != 1:
         raise ValueError("ambiguous CRT constants")
+    return arguments.pop()
+
+
+def _identity(ex, task, call):
+    arguments = _operands(ex, task, call)
+    occurrence = next(
+        c for c in ex.assessment.report.occurrences if c.id == ex.source.preserved[call]
+    )
     snapshot = ex.study.snapshot.to_dict()
     snapshot.pop("source")
     # Stack thresholds are graph-wide. The allocation size, number of workers
@@ -84,7 +92,7 @@ def _identity(ex, task, call):
             task.packing,
             options,
             task.private_bytes,
-            arguments.pop(),
+            arguments,
         ),
     )
 

@@ -150,7 +150,7 @@ def _replay_finish(ex, task, original, work, spec):
     return finish
 
 
-def lower(ex, task, original):
+def _check_input(ex, task, original):
     from .extraction import _tir_digest
 
     if (
@@ -163,6 +163,10 @@ def lower(ex, task, original):
         or ex.target.kind.name != "c"
     ):
         raise ValueError("stale CRT input TIR or parallel codegen policy")
+
+
+def lower(ex, task, original):
+    _check_input(ex, task, original)
     if "crt_residual" in task.options:
         from .residual import lower as lower_residual
 
@@ -480,6 +484,10 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
             body.body,
             annotations={"tir.parallel_num_tasks": spec.launch},
         )
+    return fn.with_body(_imports(body, g, pad, dot))
+
+
+def _imports(body, g, pad, dot):
     # Resolve only the transformations selected in the physical plan.
     transforms = []
     if g.gather or g.epilogue:
@@ -496,4 +504,4 @@ def _program(fn, work, spec, g, dot, tile, *, finish=None, fresh=False):
     )
     if payload:
         body = tir.AttrStmt(tir.const(0, "int32"), "pragma_import_c", tir.StringImm(payload), body)
-    return fn.with_body(body)
+    return body

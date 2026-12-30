@@ -21,7 +21,9 @@ from dataclasses import replace
 from typing import Mapping
 
 
-def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None, residual_providers=None):
+def build_candidate(
+    ex, tasks, name, mod_name, *, crt_schedules=None, residual_providers=None, convolutions=None
+):
     """Check all calls and edges again before installing any fixed implementation."""
     from types import MappingProxyType
     from ..eligibility import check_variant
@@ -81,6 +83,17 @@ def build_candidate(ex, tasks, name, mod_name, *, crt_schedules=None, residual_p
         ex.study, regions=(replace(region, fallback=proposal.id),), variants=(proposal,)
     )
     selected = replace(ex, study=study, _primitives=MappingProxyType(bodies))
+    if convolutions is not None:
+        from .build import _build
+
+        anchors = {source[s.calls[0]]: s.task for s in steps}
+        if (
+            crt_schedules is not None
+            or not convolutions
+            or any(anchors.get(k) != p.task for k, (p, _) in convolutions.items())
+        ):
+            raise ValueError("invalid native convolution assignments")
+        return _build(selected, None, {}, mod_name, convolutions=convolutions)
     if crt_schedules is not None:
         from .build import _build
 

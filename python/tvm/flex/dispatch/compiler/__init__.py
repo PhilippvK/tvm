@@ -37,3 +37,9 @@ from .spatial import Im2Col, SpatialBinding, spatial_binding, im2col_trace, im2c
 from .affinity import UNBOUND, Transition, observe_transition
 from .graph import GraphSelection, select_graph
 from .auto_dense import dense_context, build_dense_candidate
+from .convolution import (
+    ConvolutionSpace,
+    ConvolutionSchedule,
+    convolution_spaces,
+    build_convolution_candidate,
+)

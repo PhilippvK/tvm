@@ -93,7 +93,7 @@ def _matrix_description(op):
     return builder.get()
 
 
-def _broadcast_description(op):
+def _broadcast_description(op, *, compact=False):
     """A K-vector times contiguous groups of independent signed lanes."""
     k = op.k
     channels = op.n > 1
@@ -105,12 +105,14 @@ def _broadcast_description(op):
             a = T.arg("a", T.Buffer((k,) if channels else (k, width), op.lhs, offset_factor=1))
             # Retain Relay's trailing unit axis for KN weights. This avoids
             # an external buffer remap and an IndexMap in the replay trace.
-            b = T.arg("b", T.Buffer((k, width, 1) if channels else (k,), op.rhs, offset_factor=1))
+            shape = (k, width) if compact else (k, width, 1)
+            b = T.arg("b", T.Buffer(shape if channels else (k,), op.rhs, offset_factor=1))
             c = T.arg("c", T.Buffer((width,), op.accumulator, offset_factor=1))
             with T.block("root"):
                 partial = [] if fresh else [c[0:width]]
                 if channels:
-                    T.reads(*partial, a[0:k], b[0:k, 0:width, 0])
+                    region = b[0:k, 0:width] if compact else b[0:k, 0:width, 0]
+                    T.reads(*partial, a[0:k], region)
                 else:
                     T.reads(*partial, a[0:k, 0:width], b[0:k])
                 T.writes(c[0:width])
@@ -120,7 +122,7 @@ def _broadcast_description(op):
                         vj = T.axis.spatial(width, j)
                         vr = T.axis.reduce(k, r) if k > 1 or fresh else 0
                         left = a[vr] if channels else a[vr, vj]
-                        right = b[vr, vj, 0] if channels else b[vr]
+                        right = (b[vr, vj] if compact else b[vr, vj, 0]) if channels else b[vr]
                         if fresh:
                             T.reads(left, right)
                         else:
@@ -167,8 +169,12 @@ def _description(op):
 
 
 @lru_cache(maxsize=64)
-def _pair(binding):
-    desc = _tile_description(binding.kernel)
+def _pair(binding, compact=False):
+    desc = (
+        _broadcast_description(binding.kernel.instruction.op, compact=True)
+        if compact
+        else _tile_description(binding.kernel)
+    )
     if binding.kernel.instruction.op.reduction == "initialize":
         # Match the exact single block produced by TIR. Blockize lifts
         # the zero init into the outer block and marks the inner update
@@ -207,6 +213,19 @@ def register(resolution, entry_id, *, compiler=None, embed_import=True):
     binding = Binding(resolution.profile.catalog.get(entry_id), imported, embed_import)
     publish(binding.name, *_pair(binding))
     return binding
+
+
+def register_compact(binding):
+    """Match a contiguous KN view with its trailing singleton axis squeezed.
+
+    MLTWithIntrin requires variable-only indices. A trailing literal zero
+    is legal for the regular Tensorize comparator but not for that rule.
+    """
+    if binding.kernel.instruction.layout.rhs_order != "kn":
+        raise ValueError("compact view requires KN channel lanes")
+    name = binding.name + "_compact"
+    publish(name, *_pair(binding, True))
+    return name
 
 
 def publish(name, desc, impl):

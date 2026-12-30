@@ -46,6 +46,7 @@ class _Materializer:
         preflight=None,
         crt_schedules=None,
         residual_providers=None,
+        convolutions=None,
     ):
         saved = {}
         if fixed is not None:
@@ -147,7 +148,12 @@ class _Materializer:
                 crt_point = None
                 original = ex.tasks[task.id].dispatched[0]
                 program = None
-                if ex.deployment is not None:
+                if convolutions and source_names[name] in convolutions:
+                    crt_point, program = convolutions[source_names[name]]
+                    if crt_point.task != task.id or _tir_digest(original) != task.tir:
+                        raise ValueError("stale convolution task or program")
+                    scheduled = _tir_digest(program)
+                elif ex.deployment is not None:
                     if _tir_digest(original) != task.tir:
                         raise ValueError(f"stale input program for {task.id}")
                     ids = (
@@ -408,6 +414,7 @@ def _build(
     preflight=None,
     crt_schedules=None,
     residual_providers=None,
+    convolutions=None,
 ):
     grouped = isinstance(ex.assessment.resolution, GroupResolution)
     if grouped != (ex.deployment is not None) or (
@@ -442,6 +449,7 @@ def _build(
         preflight=preflight,
         crt_schedules=crt_schedules,
         residual_providers=residual_providers,
+        convolutions=convolutions,
     )
     config = dict(ex.config)
     targets = target.Target.canon_multi_target_and_host(ex.target, None)
@@ -469,7 +477,7 @@ def _build(
             check_lowered(ex, factory)
         if ex.deployment is not None:
             selected = None
-            if ex.tune_dense:
+            if ex.tune_dense or convolutions:
                 invoked = {r.task for r in factory.flex_manifest.invocations}
                 selected = {t.kernel.id for t in ex.study.tasks if t.id in invoked and t.kernel}
             factory.flex_objects = ex.deployment.link_objects(

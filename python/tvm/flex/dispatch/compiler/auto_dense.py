@@ -477,13 +477,13 @@ def checked_dense_trace(ex, task, trace):
     return sch.mod
 
 
-def _drop_overwritten_zero(func):
+def _drop_overwritten_zero(func, block_name=BLOCK):
     """Remove only the init of the verified single full-K overwrite block."""
     count = 0
 
     def rewrite(b):
         nonlocal count
-        if b.name_hint != BLOCK + "_o":
+        if b.name_hint != block_name + "_o":
             return None
         reductions = [i for i in b.iter_vars if i.iter_type == tir.IterVar.CommReduce]
         if (
