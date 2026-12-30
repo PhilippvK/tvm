@@ -102,3 +102,17 @@ def test_unaffected_group_identity(tmp_path, kind):
     assert space.contract == old_group(ex, task)
     assert "patch_gather" not in task.options
     assert space.candidates()[0].access == ("local" if kind == "crt" else "view")
+
+
+def test_strided_local_panel_rejects_an_earlier_span_contract(tmp_path):
+    ex, _, _ = example(tmp_path, n=32, independent=True, stride=2)
+    (task,) = [t for t in ex.study.tasks if t.kernel]
+    (space,) = fc.convolution_spaces(ex, "call0")
+    physical, region = convolution_plan.bind(ex, task, "call0")
+    previous = _digest(
+        "conv.group", (physical, ((task.id, region.identity),), patch_panel.GATHER_VERSION)
+    )
+    assert space.contract != previous
+    candidate = space.candidates()[0]
+    with pytest.raises(ValueError):
+        space.lower(replace(candidate, contract=previous))

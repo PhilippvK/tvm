@@ -61,6 +61,11 @@ class Region:
         return self.entry.native.symbol if self.entry.is_panel else self.artifact.symbol
 
     @property
+    def local_panel(self):
+        """A native full-K panel consuming a materialized private image patch."""
+        return self.geometry is None and self.access == "local" and self.entry.is_panel
+
+    @property
     def columns(self):
         return self.n // self.entry.instruction.op.n
 

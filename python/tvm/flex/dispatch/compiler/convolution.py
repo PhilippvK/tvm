@@ -89,6 +89,8 @@ class ConvolutionSpace(NativeRecords):
         # materialized outside the arithmetic trace. Preserve unrelated groups.
         if regions[0].geometry is None and regions[0].access == "local":
             identity += (GATHER_VERSION,)
+            if any(r.local_panel for r in regions):
+                identity += ("strided-output-v1",)
         self.contract = _digest("conv.group", identity)
         mod = arithmetic(regions[0], self.contract)
         for region in regions[1:]:

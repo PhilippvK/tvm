@@ -217,9 +217,17 @@ def _instantiate(ib, s, fn, v, finish):
             if data not in views:
                 raise ValueError("undeclared tensorized memory access")
             buf, base = views[data]
+            if s.local_panel and data.same_as(y.data):
+                # The last row ends at this tile's last column. A whole
+                # row stride here would extend beyond the final group.
+                length = tir.const((s.m - 1) * s.n + s.entry.instruction.op.n, "int64")
             return tir.Call(node.dtype, node.op, [typ, buf.data, base + index, length, mask])
         if node.op.name == "tir.call_extern":
             symbol, *args = node.args
+            if s.local_panel and symbol.value == s.product:
+                # Match-buffer compaction may narrow a constant ldc to
+                # the index type. Restore the declared panel ABI.
+                args[-1] = args[-1].astype("int64")
             if s.pack and symbol.value == s.pack.function(s.pad):
                 if len(args) != s.pack.rows + 2:
                     raise ValueError("unexpected gather ABI")

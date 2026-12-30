@@ -144,3 +144,29 @@ def test_fixed_and_scheduled_patch_bytes(
         loops = patch_nest(func)
         assert tuple(int(k.extent) for k in loops[3:]) == inner
         tvm.ir.assert_structural_equal(patch_nest(fixed)[2], loops[2], map_free_vars=True)
+
+
+@pytest.mark.parametrize("family", ["ime1", "rvv"])
+def test_strided_panel_has_bounded_region_and_declared_stride(tmp_path, family):
+    """The last tile starts inside a row. Its final row stops at the last output."""
+    _, _, panel, _, _, scheduled = setup(tmp_path, family=family, channels=16, stride=2)
+    for func in scheduled:
+        calls = []
+
+        def collect(node):
+            if isinstance(node, tir.Call) and node.op.name == "tir.call_extern":
+                if node.args[0].value == panel.symbol:
+                    calls.append(node.args)
+
+        tir.stmt_functor.post_order_visit(func.body, collect)
+        assert calls
+        result = func.buffer_map[func.params[-1]]
+        channels = int(result.shape[-1])
+        for _, _, _, dest, reduction, stride in calls:
+            assert dest.op.name == "tir.tvm_access_ptr"
+            assert dest.args[1].same_as(result.data) and int(dest.args[4]) == 2
+            span = int(dest.args[3])
+            assert span == (panel.m - 1) * channels + panel.n
+            assert channels - panel.n + span == panel.m * channels
+            assert int(stride) == channels
+            assert reduction.dtype == stride.dtype == "int64"
