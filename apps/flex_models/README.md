@@ -258,6 +258,19 @@ default tasks is a separate baseline.
   `space.lower(point)` for the whole operator with real patch accesses,
   worker launch, corrections and stores. Use the graph to account for
   any external layout conversions and affinity transitions.
+* On native CPUs, materialized local patches share the fixed spatial
+  emitter. HWI visits channels inside each spatial tap. IHW visits taps
+  inside each channel. Image padding uses the signed activation zero point,
+  and alignment lanes use zero. A provider may pack the resulting patch
+  before the product. A local full-K product declares the strided output
+  span as `(tile_rows - 1) * ldc + tile_columns` elements.
+* A trace describes the arithmetic tile. Its measurement also includes
+  the lowering around that tile. Rebuild the spaces when changing compiler
+  revisions. Local gather and panel ABI changes version the affected native
+  workloads. Materialized fixed updates carry the gather version in their
+  task identity. A prior decision may still be legal, but it needs a fresh
+  measurement before ranking. Keep independently built fixed controls
+  separate from native schedule records.
 * After checking the output, use `space.commit(db, point, seconds)` with
   positive trial times and one record per trace. In a new process install
   the same trusted catalog and reconstruct **all** spaces represented in
@@ -275,4 +288,6 @@ default tasks is a separate baseline.
 See `tests/python/flex/test_convolution_space.py` for CRT and Linux,
 multiple matching implementations, independent stages, reversed order
 and reloading native records. `test_convolution_update.py` checks
-partial reduction tiles alongside full-K panels.
+partial reduction tiles alongside full-K panels. The two
+`test_convolution_gather*.py` files check patch contents, strided output
+bounds, correction vectors and stale database rejection.
