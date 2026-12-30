@@ -339,3 +339,72 @@ def test_transform_registration_precedes_native_history_loading(tmp_path):
         f"flex_scatter_{region.finish.digest}_24",
     ):
         assert tir.TensorIntrin.get(name, allow_missing=True) is not None
+
+
+def test_mixed_update_and_overwrite_in_one_union(tmp_path):
+    """The same physical reduction can use different matching rules and pack stages."""
+    from leaf_fixtures import pie
+
+    mod, x, y = conv(16, 3, 1, (1, 1, 1, 1), -5, n=16, point=19)
+    menu = menu_for(mod, qacc_reduction="update")
+    impl = option(menu, "positions", 2)
+    entries = [
+        replace(pie.qacc(144, "positions", reduction=mode), id="contract_" + mode)
+        for mode in ("update", "initialize")
+    ]
+    plans = [
+        replace(impl, crt=replace(impl.crt, kernel=e.id, pack_input=mode))
+        for e in entries
+        for mode in (None, "pie_zip")
+    ]
+    ex = extract(tmp_path, mod, menu, plans, profile=pie.profile(entries, workers=2))
+    ids = [t.id for t in ex.study.tasks if t.kernel]
+    assert len(ids) == 4
+    (forward,) = fc.convolution_spaces(ex, "call0", task_ids=ids)
+    (reverse,) = fc.convolution_spaces(ex, "call0", task_ids=ids[::-1])
+    assert forward.contract == reverse.contract
+    for pool in (forward, reverse):
+        assert len(pool.context.space_generator.postprocs) == 1
+        found = {}
+        for point in pool.candidates():
+            update = "meta_schedule.tiling_structure" in str(point.trace)
+            found.setdefault(point.task, set()).add((update, len(point.symbols)))
+        assert set(found) == set(ids)
+        assert sorted(tuple(v) for v in found.values()) == [
+            ((False, 1),),
+            ((False, 2),),
+            ((True, 1),),
+            ((True, 2),),
+        ]
+    db = ms.database.MemoryDatabase()
+    for i, task in enumerate(ids):
+        selected = next(p for p in forward.candidates() if p.task == task)
+        forward.commit(db, selected, [4 - i])
+        fresh = reverse.best(db)
+        assert fresh.key == selected.key and fresh.task == task
+        factory = fc.build_convolution_candidate(
+            ex, dict.fromkeys(ex.source.preserved, task), schedules={"call0": fresh}
+        )
+        compiled(tmp_path, factory, x, y, 2)
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "arguments", "target", "missing", "duration"])
+def test_convolution_history_rejects_mismatched_trials(tmp_path, kind):
+    ex, _, _, _, _ = layer(tmp_path)
+    (space,) = fc.convolution_spaces(ex, "call0")
+    db = ms.database.MemoryDatabase()
+    p = space.candidates()[0]
+    mod = space.context.mod
+    if kind == "missing":
+        with pytest.raises(ValueError, match="missing matching convolution"):
+            space.best(db)
+        return
+    if kind == "duplicate":
+        space.commit(db, p, [0.1])
+    target = tvm.target.Target("llvm") if kind == "target" else space.context.target
+    params = [] if kind == "arguments" else ms.arg_info.ArgInfo.from_prim_func(mod["main"])
+    times = [0.0001, -0.0001] if kind == "duration" else [0.002]
+    record = ms.database.TuningRecord(p.trace, db.commit_workload(mod), times, target, params)
+    db.commit_tuning_record(record)
+    with pytest.raises(ValueError, match="duplicate|unmatched"):
+        space.best(db)

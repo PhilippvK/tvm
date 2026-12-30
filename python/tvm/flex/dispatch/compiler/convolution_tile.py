@@ -94,7 +94,8 @@ def _broadcast(s):
             (n, w), lambda j, i: _rescale(c[j, i], [params[j, q] for q in range(4)]), name=STORE
         )
         if s.finish.scatter:
-            store = te.compute((w, n), lambda i, j: store[j, i], name=SCATTER)
+            source = store
+            store = te.compute((w, n), lambda i, j: source[j, i], name=SCATTER)
     else:
         # The original checked Relay epilogue consumes this signed tile.
         store = te.compute((n, w), lambda j, i: c[j, i], name=STORE)

@@ -94,10 +94,14 @@ class Extraction:
         if link not in self.links:
             raise ValueError("foreign extraction link")
         live = self.source.preserved[link.calls[0]]
-        call = next(c for c in self.assessment.report.occurrences if c.id == live)
         task = next(t for t in self.study.tasks if t.id == link.task)
+        return self._constant_operands(link.variant, live, task)
+
+    def _constant_operands(self, variant, live, task):
+        """Resolve an original or newly composed deployment variant."""
+        call = next(c for c in self.assessment.report.occurrences if c.id == live)
         args = []
-        for arg in self._primitives[link.variant, live].arguments:
+        for arg in self._primitives[variant, live].arguments:
             if isinstance(arg, relay.Constant):
                 args.append(arg.data.numpy())
                 continue

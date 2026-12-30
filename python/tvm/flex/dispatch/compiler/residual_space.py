@@ -29,8 +29,8 @@ from ...intrin import ResidualKernel
 from ...intrin.match import residual_checks
 from ..model import _digest
 from .crt_lower import lower
-from .crt_schedule import _CRTRecords
 from .extraction import _tir_digest
+from .native_records import FiniteRecords
 from .residual import ResidualArithmetic, distribute, inline_join, receipt
 
 _CONTRACT = "flex.crt_residual_contract"
@@ -69,7 +69,7 @@ def _point(contract, binding, sch):
 
 
 @dataclass(frozen=True)
-class ResidualSpace(_CRTRecords):
+class ResidualSpace(FiniteRecords):
     """Scalar plus every admissible add tile, scheduled in one TuneContext."""
 
     contract: str

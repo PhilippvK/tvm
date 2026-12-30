@@ -29,8 +29,8 @@ from ...intrin.tensorize import register, register_compact
 from ..layouts import physical_workload
 from ..model import _digest
 from . import crt, patch_panel
-from .crt_schedule import _identity
 from .extraction import _tir_digest
+from .native_records import implementation_signature, operand_signature
 from .spatial import zero_point
 
 
@@ -97,8 +97,6 @@ class Region:
 
 def _physical(ex, task, call, work, region):
     """Model the view, representation and ABI, independently of leaf identity."""
-    from .crt_schedule import _operands
-
     op = region.entry.instruction.op
     g = region.geometry
     return _digest(
@@ -115,7 +113,7 @@ def _physical(ex, task, call, work, region):
             task.options.get("fusion"),
             task.options.get("direct_qnn"),
             task.options.get("affinity_timing"),
-            _operands(ex, task, call),
+            operand_signature(ex, task, call),
             region.entry.abi,
             region.entry.instruction.layout,
             (op.m, op.n, op.k),
@@ -153,7 +151,7 @@ def bind(ex, task, call):
         raise ValueError("depthwise convolution needs a channel-wise reduction")
     if work.op != "conv2d" or not task.kernel:
         raise ValueError("expected a signed convolution kernel")
-    identity = _identity(ex, task, call)
+    identity = implementation_signature(ex, task, call)
     if "crt" in task.options:
         spec, g, entry = crt.validate(state, resources, task, work)
         if not g.lanes:

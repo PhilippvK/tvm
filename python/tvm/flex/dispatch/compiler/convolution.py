@@ -18,8 +18,6 @@
 """Native convolution search and replay per logical occurrence."""
 
 from dataclasses import dataclass
-from math import isfinite
-from statistics import median
 
 import tvm
 from tvm import meta_schedule as ms, tir
@@ -29,9 +27,9 @@ from .auto_dense import _same_decisions
 from .convolution_plan import groups
 from .convolution_rules import _postprocess, generator
 from .convolution_tile import arithmetic, register_stages
-from .crt_schedule import _CRTRecords
 from .extraction import _tir_digest
 from .history import _trace_value
+from .native_records import NativeRecords
 
 
 @dataclass(frozen=True)
@@ -68,12 +66,17 @@ def _point(contract, ids, region, sch):
     )
 
 
-class ConvolutionSpace(_CRTRecords):
+class ConvolutionSpace(NativeRecords):
     """One TuneContext per compatible set of operands and worker constraints.
 
     The native database contains the actual arithmetic and full trace. No
     decision is reconstructed from the ordinal of a candidate or its timing.
     """
+
+    record_kind = "convolution"
+
+    def _trace_reader(self):
+        return self._checked
 
     def __init__(self, physical, regions, extraction, seed, strategy):
         self._ex = extraction
@@ -172,27 +175,6 @@ class ConvolutionSpace(_CRTRecords):
 
         checked = self._verify(point)
         return lower(self._ex, self._regions[checked.task], checked.mod)
-
-    def ranked(self, db):
-        if not db.has_workload(self.context.mod):
-            return ()
-        args = ms.arg_info.ArgInfo.from_prim_func(self.context.mod["main"])
-        found = {}
-        for record in db.get_top_k(db.commit_workload(self.context.mod), len(db)):
-            times = [float(t) for t in (record.run_secs or ())]
-            if (
-                not times
-                or not all(isfinite(t) and t > 0 for t in times)
-                or not tvm.ir.structural_equal(record.workload.mod, self.context.mod)
-                or not tvm.ir.structural_equal(record.target, self.context.target)
-                or [i.as_json() for i in (record.args_info or ())] != [i.as_json() for i in args]
-            ):
-                raise ValueError("unmatched convolution record")
-            checked = self._checked(record.trace)
-            if checked.key in found:
-                raise ValueError("duplicate convolution measurement")
-            found[checked.key] = (median(times), checked)
-        return tuple(sorted(found.values(), key=lambda x: (x[0], x[1].key)))
 
 
 def convolution_spaces(extraction, call, *, task_ids=None, seed=1, search_strategy=None):
