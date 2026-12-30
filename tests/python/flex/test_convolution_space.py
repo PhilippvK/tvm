@@ -302,3 +302,19 @@ def test_each_stage_is_independent(tmp_path, pack, finish):
     assert len(p.symbols) == 1 + int(pack) + int(finish is not None) + int(finish == "pie_vector")
     result = fc.build_convolution_candidate(ex, mapping, schedules={"call0": p})
     compiled(tmp_path, result, x, y, 2)
+
+
+def test_standalone_lowering_is_the_deployed_program(tmp_path):
+    ex, _, mapping, _, _ = layer(tmp_path)
+    (space,) = fc.convolution_spaces(ex, "call0")
+    p = space.candidates()[0]
+    mod = space.lower(p)
+    assert tuple(operators(mod)) == p.symbols
+    f = fc.build_convolution_candidate(ex, mapping, schedules={"call0": p})
+    (inv,) = f.flex_manifest.invocations
+    (deployed,) = f.function_metadata[inv.symbol].tir_primfuncs.values()
+    with tvm.transform.PassContext(opt_level=0, config=dict(ex.config)):
+        after_passes = tvm.lower(mod)["main"]
+    tvm.ir.assert_structural_equal(after_passes.body, deployed.body, map_free_vars=True)
+    with pytest.raises(ValueError):
+        space.lower(replace(p, private_bytes=1))

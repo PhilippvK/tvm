@@ -75,7 +75,8 @@ class ConvolutionSpace(_CRTRecords):
     decision is reconstructed from the ordinal of a candidate or its timing.
     """
 
-    def __init__(self, physical, regions, target, seed, strategy):
+    def __init__(self, physical, regions, extraction, seed, strategy):
+        self._ex = extraction
         self._regions = {r.task.id: r for r in regions}
         self.task_ids = tuple(sorted(self._regions))
         self.contract = _digest(
@@ -88,7 +89,7 @@ class ConvolutionSpace(_CRTRecords):
                 raise ValueError("incompatible convolution programs")
         self.context = ms.TuneContext(
             mod=mod,
-            target=target,
+            target=extraction.target,
             task_name="conv_" + self.contract,
             rand_state=seed,
             num_threads=1,
@@ -161,6 +162,17 @@ class ConvolutionSpace(_CRTRecords):
             raise ValueError("stale convolution schedule")
         return checked
 
+    def lower(self, point):
+        """Return the checked complete operator, including the graph's ABI and worker policy.
+
+        The cost model sees the smaller arithmetic region. Deployment and
+        measurement must account for all position groups and view bindings.
+        """
+        from .convolution_lower import lower
+
+        checked = self._verify(point)
+        return lower(self._ex, self._regions[checked.task], checked.mod)
+
     def ranked(self, db):
         if not db.has_workload(self.context.mod):
             return ()
@@ -193,7 +205,7 @@ def convolution_spaces(extraction, call, *, task_ids=None, seed=1, search_strate
     partitions = groups(extraction, call, task_ids)
     return tuple(
         ConvolutionSpace(
-            key, items, extraction.target, seed, search_strategy() if search_strategy else None
+            key, items, extraction, seed, search_strategy() if search_strategy else None
         )
         for key, items in partitions.items()
     )
@@ -202,7 +214,6 @@ def convolution_spaces(extraction, call, *, task_ids=None, seed=1, search_strate
 def build_convolution_candidate(extraction, tasks, *, schedules, mod_name="default"):
     """Build verified native schedules and explicit fixed choices in the same graph."""
     from .fixed import build_candidate
-    from .convolution_lower import lower
 
     if not schedules:
         raise ValueError("supply at least one native convolution schedule")
@@ -214,7 +225,5 @@ def build_convolution_candidate(extraction, tasks, *, schedules, mod_name="defau
         if len(spaces) != 1:
             raise ValueError("incompatible physical workloads in record")
         space = spaces[0]
-        checked = space._verify(point)
-        region = space._regions[point.task]
-        programs[call] = (checked, lower(extraction, region, checked.mod))
+        programs[call] = (point, space.lower(point))
     return build_candidate(extraction, tasks, "graph.convolution", mod_name, convolutions=programs)
