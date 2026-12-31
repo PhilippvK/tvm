@@ -215,7 +215,7 @@ def im2col_trace(extraction, task_id):
     return patch_schedule(extraction, task).trace
 
 
-def check_initializer(mod):
+def check_initializer(mod, *, fused=False):
     """Refuse an older native library that discarded the per-output correction."""
     from tvm import tir
 
@@ -223,7 +223,7 @@ def check_initializer(mod):
     sch = tir.Schedule(mod, seed=1)
     init = sch.get(sch.get_block("flex_patch_conv")).init
     if not (
-        len(fn.params) == 4
+        (len(fn.params) > 4 if fused else len(fn.params) == 4)
         and isinstance(init, tir.BufferStore)
         and isinstance(init.value, tir.BufferLoad)
         and init.value.buffer.same_as(fn.buffer_map[fn.params[2]])

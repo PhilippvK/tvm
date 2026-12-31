@@ -114,7 +114,7 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 expected = policy(assessment.report, [calls[n] for n in step.calls], task.layout)
                 if (
                     task.options["fusion"] != expected
-                    or (task.kernel and "crt" not in task.options)
+                    or (task.kernel and "crt" not in task.options and "im2col" not in task.options)
                     or task.activation
                     or step.count != 1
                     or bool(task.options.get("tir.tflite_double_rounding"))
@@ -141,6 +141,8 @@ def check_variant(assessment, available, region, variant, tasks, calls, layers):
                 except (TypeError, ValueError, KeyError) as err:
                     yield f"crt: {err}"
             elif task.kernel is not None:
+                if not anchor:
+                    continue
                 if task.layout:
                     from ..target.legality import _layer
 

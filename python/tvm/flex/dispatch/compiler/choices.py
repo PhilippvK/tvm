@@ -66,14 +66,12 @@ class Implementation(_Node):
             )
         ):
             raise ValueError("CRT accepts only its descriptor and an optional direct QNN epilogue")
-        if self.patch and any(
-            (self.kernel, self.layout, self.im2col, self.activation, self.qnn, self.fuse)
-        ):
+        if self.patch and any((self.kernel, self.layout, self.im2col, self.activation, self.qnn)):
             raise ValueError("use the patch descriptor for the whole spatial implementation")
         if self.fuse is not None and (
-            self.fuse != "bias_requantize" or self.kernel or self.im2col or self.activation
+            self.fuse != "bias_requantize" or self.kernel or self.activation
         ):
-            raise ValueError("fusion requires a scalar QNN anchor and bias_requantize")
+            raise ValueError("fusion requires a QNN anchor and bias_requantize")
         if self.qnn is not None and (
             self.qnn != "direct" or self.kernel or self.im2col or self.activation
         ):
@@ -158,6 +156,13 @@ def groups_for(assessment, groups, numerical, desired_layout, names):
     state = assessment.resolution
     layers = {layer.occurrence_id: layer for layer in assessment.layers}
     explicit = {name for group in groups for name in group.calls}
+    if any(
+        impl.im2col and impl.fuse
+        for g in groups
+        for opt in g.alternatives
+        for impl in opt.implementations
+    ):
+        raise ValueError("use a patch panel for fused im2col")
     if sum(len(g.calls) for g in groups) != len(explicit):
         raise ValueError("overlapping groups")
     pending = list(groups)

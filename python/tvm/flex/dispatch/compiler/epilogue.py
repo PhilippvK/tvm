@@ -15,7 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Join a fixed native patch and its exclusive, constant-parameter INT8 epilogue."""
+"""Recognize and lower exclusive, constant-parameter INT8 epilogues on native panels."""
+from dataclasses import dataclass, replace
+from typing import Optional, Tuple
+
 from tvm import ir, relay, tir
 from tvm.meta_schedule.relay_integration import _extract_flex_primitives
 
@@ -23,6 +26,7 @@ from ...workload import Edge
 from ..layouts import physical_workload
 from ..model import _digest
 from .audit import PatchEpilogue
+from .choices import Implementation
 from .extraction import _ROUNDING, _tir_digest
 from . import patch_panel
 
@@ -38,6 +42,105 @@ def _successor(report, producer, operator):
     if edge in report.outputs or len(uses) != 1 or uses[0][1] or uses[0][0].operator != operator:
         raise ValueError(f"{producer.id} requires an exclusive {operator} consumer")
     return uses[0][0]
+
+
+@dataclass(frozen=True)
+class PatchEpilogueOffer:
+    """One assessed implementation. An empty reason denotes an admitted task."""
+
+    call: str
+    implementation: Implementation
+    covered: Tuple[str, ...] = ()
+    reason: str = ""
+    task: Optional[str] = None
+
+
+def _chain(report, conv, impl, graph, config):
+    from .fusion import policy, _check_bound
+
+    if not config.get(_ROUNDING) or not report.tflite_double_rounding:
+        raise ValueError("patch epilogue requires TFLite double rounding")
+    if conv.operator != "qnn.conv2d":
+        raise ValueError("expected a signed QNN convolution")
+    bias = _successor(report, conv, "nn.bias_add")
+    req = _successor(report, bias, "qnn.requantize")
+    chain = (conv, bias, req)
+    q = report.workloads[req.workload_id]
+    axis = report.workloads[conv.workload_id].attributes["out_layout"].index("C")
+    if not q.quantization or q.quantization[0].axis != axis or not q.inputs[1].shape:
+        raise ValueError("expected per-axis requantization on the output channel axis")
+    info = policy(report, chain, impl.patch.layout)
+    _check_bound(report, chain, graph.arrays[bias.arguments[1 - info["bias_data"]].source])
+    return chain
+
+
+def _panel(assessment, resources, conv, impl):
+    state = assessment.resolution
+    entry, p = patch_panel._entry(state, impl.patch.kernel)
+    work = assessment.report.workloads[conv.workload_id]
+    if impl.patch.layout:
+        work = physical_workload(work, impl.patch.layout)
+    if not entry.is_panel:
+        raise ValueError("patch epilogue requires a full reduction")
+    if (
+        impl.patch.mode != "local"
+        or work.attributes["data_layout"] != "NHWC"
+        or work.attributes["out_layout"] != "NHWC"
+    ):
+        raise ValueError("patch epilogue requires a local NHWC panel")
+    (physical,) = patch_panel.implementation(
+        state, resources, impl.patch, impl.cpu_ids
+    ).implementations
+    spec = physical.im2col
+    (m, k), _ = spec.storage(work)
+    if not p.fits(m, work.outputs[0].shape[-1], k) or (m // p.m) % spec.workers:
+        raise ValueError("patches require full panels and balanced worker tiles")
+    shared, private = patch_panel.scratch(work, spec, p, fused=True)
+    if shared + private * spec.workers > resources.scratch_bytes:
+        raise ValueError("insufficient scratch for the private INT32 epilogue tile")
+
+
+def expand(assessment, resources, specs, source, graph, config, discover):
+    """Offer fused siblings in linear-sized columns without selecting a graph policy."""
+    ((region, columns),) = specs
+    if not discover and not any(i.fuse for c in columns for i in c.implementations):
+        return specs, {}
+    calls = {c.id: c for c in assessment.report.occurrences}
+    names = {live: name for name, live in source.preserved.items()}
+    explicit = {
+        (name, i.to_json())
+        for c in columns
+        for name, i in zip(region.calls, c.implementations)
+        if i.fuse
+    }
+    offers = {}
+    variants = list(columns)
+    for col in columns:
+        choices = []
+        for name, impl in zip(region.calls, col.implementations):
+            choices.append(Implementation())
+            if not impl.patch or not (impl.fuse or discover):
+                continue
+            fused = replace(impl, fuse="bias_requantize")
+            if not impl.fuse and (name, fused.to_json()) in explicit:
+                continue
+            key = (col.id if impl.fuse else "epilogue." + col.id, name)
+            offer = PatchEpilogueOffer(names[name], impl)
+            try:
+                chain = _chain(assessment.report, calls[name], impl, graph, config)
+                offer = replace(offer, covered=tuple(names[c.id] for c in chain))
+                _panel(assessment, resources, calls[name], impl)
+            except ValueError as err:
+                if impl.fuse:
+                    raise
+                offers[key] = replace(offer, reason=str(err))
+            else:
+                offers[key] = offer
+                if not impl.fuse:
+                    choices[-1] = fused
+        if any(c.fuse for c in choices):
+            variants.append(replace(col, id="epilogue." + col.id, implementations=tuple(choices)))
+    return [(region, tuple(variants))], offers
 
 
 def _compose(ex, chain, values, bindings):
@@ -70,7 +173,7 @@ def _compose(ex, chain, values, bindings):
     return typed, tuple(operands), task.dispatched[0]
 
 
-def _scalar(original):
+def panel_finish(original):
     """Inline only the pointwise tail. Keep TVM's shift, zero point, clamp and cast."""
     sch = tir.Schedule(original)
     blocks = list(sch.get_child_blocks(sch.get_block("root")))
@@ -153,7 +256,7 @@ def fuse(ex, report, source, values, bindings, programs):
     chain = (conv, bias, req)
     fn, operands, original = _compose(ex, chain, values, bindings)
     scheduled = patch_panel.program(
-        original["main"], work, panel, spec, task.execution.cpu_ids, finish=_scalar(original)
+        original["main"], work, panel, spec, task.execution.cpu_ids, finish=panel_finish(original)
     )
     module = ir.IRModule({"main": scheduled})
     uses = [bindings[c.id][-1] for c in chain]
@@ -164,4 +267,37 @@ def fuse(ex, report, source, values, bindings, programs):
     updated = use._replace(code=code, epilogue=PatchEpilogue(uses[1].call, uses[2].call, private))
     fn = fn.with_attr("flex.code", code).with_attr("flex.replay", 1)
     bindings[name] = (fn, operands, layout, region, updated)
+    return bias.id, req.id
+
+
+def validate_tail(ex, assessment, graph, calls, conv, use, args):
+    """Match lifted bias and fixed-point constants to the live graph before emitting code."""
+    from tvm import transform
+    from .materialize import primitive
+    from .extraction import _infer_one
+
+    report = assessment.report
+    bias = _successor(report, conv, "nn.bias_add")
+    req = _successor(report, bias, "qnn.requantize")
+    if not use.covered or tuple(ex.source.preserved[c] for c in use.covered) != (
+        conv.id,
+        bias.id,
+        req.id,
+    ):
+        raise ValueError("stale patch epilogue coverage")
+    expected = []
+    with ex.target, transform.PassContext(opt_level=0, config=dict(ex.config)):
+        for call in (bias, req):
+            op = calls[call.id]
+            part = primitive(
+                op, call, assessment, graph, {}, Implementation(), ex.target, ex.runtime, ex.config
+            )
+            data, *params = _infer_one(part).arguments
+            if type(data) is not int or data != 0:
+                raise ValueError("invalid patch epilogue input")
+            expected.extend(op.args[p] if isinstance(p, int) else p for p in params)
+    if len(args) != len(expected) or not all(
+        isinstance(a, relay.Constant) and ir.structural_equal(a, b) for a, b in zip(args, expected)
+    ):
+        raise ValueError(f"stale patch epilogue operands at {conv.id}")
     return bias.id, req.id

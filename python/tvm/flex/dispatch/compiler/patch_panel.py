@@ -131,16 +131,21 @@ def resolve_columns(state, resources, specs):
         for name, impl in zip(region.calls, option.implementations):
             if impl.patch:
                 bindings[option.id, name] = (impl.patch, impl.cpu_ids)
-                (impl,) = implementation(state, resources, impl.patch, impl.cpu_ids).implementations
+                (physical,) = implementation(
+                    state, resources, impl.patch, impl.cpu_ids
+                ).implementations
+                impl = replace(physical, fuse=impl.fuse)
             items.append(impl)
         result.append(replace(option, implementations=tuple(items)))
     return [(region, tuple(result))], bindings
 
 
-def scratch(work, spec, p):
+def scratch(work, spec, p, *, fused=False):
     shared, private = spec.scratch(work)
     if p.pack_symbol:
         private += p.m * spec.storage(work)[0][1]
+    if fused:
+        private += 4 * p.m * work.outputs[0].shape[-1]
     return shared, private
 
 
@@ -182,7 +187,17 @@ def validate(resolution, task, work):
     n = work.outputs[0].shape[-1]
     if not p.fits(m, n, k) or (m // p.m) % task.execution.threads:
         raise ValueError("patches require full panels and balanced worker tiles")
-    if (task.scratch_bytes, task.private_bytes) != scratch(work, spec, p):
+    fused = "fusion" in task.options
+    if fused and (
+        not entry.is_panel
+        or spec.mode != "local"
+        or attr["data_layout"] != "NHWC"
+        or not task.options.get("tir.tflite_double_rounding")
+        or len(task.bindings) != 3
+        or task.options["fusion"].get("kind") != "bias_requantize"
+    ):
+        raise ValueError("invalid fused patch contract")
+    if (task.scratch_bytes, task.private_bytes) != scratch(work, spec, p, fused=fused):
         raise ValueError("stale patch scratch")
     if k * 128 * (128 + abs(zero)) > 2 ** 31 - 1:
         raise ValueError("cannot prove signed int32 accumulation")
@@ -225,7 +240,12 @@ def lower(ex, task, original, cpus):
         from .convolution_plan import cpu_region
 
         return fixed_update(ex, cpu_region(ex.assessment.resolution, task, work, p, spec, None))
-    return ir.IRModule({"main": program(original["main"], work, p, spec, cpus)})
+    finish = None
+    if "fusion" in task.options:
+        from .epilogue import panel_finish
+
+        finish = panel_finish(original)
+    return ir.IRModule({"main": program(original["main"], work, p, spec, cpus, finish=finish)})
 
 
 def emit_patch(ib, work, spec, x, dst, start, count):

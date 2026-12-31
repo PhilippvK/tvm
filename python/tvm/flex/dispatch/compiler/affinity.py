@@ -188,7 +188,13 @@ def check_placement(assessment, specs, resources, *, spatial=False):
         for column, impl in zip(columns, implementations):
             if spatial and op != anchor and impl != Implementation():
                 raise ValueError(f"{name} requires the default serial caller implementation")
-            if impl.layout or impl.im2col or impl.activation or impl.qnn or impl.fuse:
+            if (
+                impl.layout
+                or impl.im2col
+                or impl.activation
+                or impl.qnn
+                or (impl.fuse and not impl.patch)
+            ):
                 raise ValueError("use a panel descriptor for placed computations")
             if impl.patch:
                 if not spatial or op != anchor:
@@ -225,9 +231,15 @@ def check_lowered(ex, factory):
     report = ex.assessment.report
     tasks = {t.id: t for t in ex.study.tasks}
     invocations = factory.flex_manifest.invocations
-    if tuple(ex.source.preserved.get(i.call) for i in invocations if i.call is not None) != tuple(
-        c.id for c in report.occurrences
-    ):
+    expanded = []
+    for row in invocations:
+        if row.call is None:
+            continue
+        task = tasks[row.task]
+        if bool(row.covered) != ("fusion" in task.options):
+            raise ValueError("unexpected placement graph coverage")
+        expanded.extend(ex.source.preserved.get(name) for name in (row.covered or (row.call,)))
+    if tuple(expanded) != tuple(c.id for c in report.occurrences):
         raise ValueError("executor reordered the placement graph")
     calls = {c.id: c for c in report.occurrences}
     active = None

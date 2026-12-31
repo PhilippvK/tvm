@@ -129,7 +129,13 @@ class _Materializer:
                 if len(step.calls) > 1:
                     if (
                         step.calls[0] != name
-                        or not (plan or choice or "crt" in task.options or residual)
+                        or not (
+                            plan
+                            or choice
+                            or "crt" in task.options
+                            or residual
+                            or (ex.affinity_timing and "im2col" in task.options)
+                        )
                         or "fusion" not in task.options
                     ):
                         raise ValueError("unsupported composite invocation")

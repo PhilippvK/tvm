@@ -41,6 +41,7 @@ from .parallel import CPUDeployment, group_plan, placements
 
 
 if TYPE_CHECKING:
+    from .epilogue import PatchEpilogueOffer
     from ..space.model import Manifest
 
 
@@ -84,6 +85,7 @@ class Extraction:
     llvm_admissions: Optional[Mapping[Tuple[str, str], str]] = None
     # Timing contract is also part of each placed task's digest.
     affinity_timing: Optional[str] = None
+    patch_epilogues: Tuple["PatchEpilogueOffer", ...] = ()
 
     def constant_inputs(self, link):
         """Return physical NumPy operands for this call site, or None for runtime inputs.
@@ -165,7 +167,7 @@ def _bind(
     if impl.im2col is not None:
         from .spatial import check_initializer
 
-        check_initializer(native.dispatched[0])
+        check_initializer(native.dispatched[0], fused=bool(expr.fusion))
         options["im2col"] = impl.im2col.to_dict()
         scratch, private = impl.im2col.scratch(assessment.report.workloads[occurrence.workload_id])
     execution = None
@@ -198,7 +200,7 @@ def _bind(
         work = assessment.report.workloads[occurrence.workload_id]
         if impl.layout:
             work = physical_workload(work, impl.layout)
-        scratch, private = panel_scratch(work, impl.im2col, panel)
+        scratch, private = panel_scratch(work, impl.im2col, panel, fused=bool(expr.fusion))
         version = fixed_gather(entry, work, impl.im2col)
         if version:
             options["patch_gather"] = version
@@ -445,6 +447,7 @@ def extract(
     tune_panels=False,
     tune_dense=False,
     patch_panels=None,
+    patch_epilogues=False,
     affinity_timing=None,
 ):
     """Extract unscheduled modules and source mappings without running a tuner.
@@ -500,6 +503,10 @@ def extract(
 
     Fixed spatial assignments can also span a graph starting with a convolution.
     Use inclusive timing and build_spatial_candidate or build_convolution_candidate.
+    Set patch_epilogues=True to retain each placed patch and also offer every legal
+    bias and signed per-axis requantization chain. Inspect Extraction.patch_epilogues
+    for the admitted task or a rejection reason per implementation. Explicit
+    Implementation(patch=..., fuse="bias_requantize") requests fail if invalid.
     Other supported operations execute their default serial program on the common
     caller. Their inputs and the exact executor order are checked during lowering.
     Measured placement selection remains restricted to linear chains.
@@ -526,6 +533,8 @@ def extract(
     spatial = any(
         impl.patch for group in groups for opt in group.alternatives for impl in opt.implementations
     )
+    if type(patch_epilogues) is not bool or (patch_epilogues and not spatial):
+        raise ValueError("patch_epilogues requires a placed spatial extraction")
     if spatial and not placed:
         raise ValueError("spatial patch choices require per_call and a CPU deployment")
     if placed:
@@ -585,6 +594,7 @@ def extract(
     names = {live: name for name, live in source.preserved.items()}
     specs = list(groups_for(a, tuple(source.translate(groups)), numerical, desired_layout, names))
     bindings = {}
+    epilogues = {}
     spatial_graph = False
     if placed:
         from .affinity import check_placement
@@ -595,6 +605,9 @@ def extract(
         if spatial:
             from .patch_panel import resolve_columns
 
+            from .epilogue import expand
+
+            specs, epilogues = expand(a, resources, specs, source, graph, config, patch_epilogues)
             specs, bindings = resolve_columns(a.resolution, resources, specs)
     elif tune_dense:
         from .auto_dense import alternatives
@@ -734,6 +747,9 @@ def extract(
                     programs.setdefault(t.id, native).dispatched[0], native.dispatched[0]
                 ):
                     raise ValueError(f"task collision for {t.id}")
+                if patch and p.fusion:
+                    key = (opt.id, name)
+                    epilogues[key] = replace(epilogues[key], task=t.id)
                 steps.append(Step(t.id, members))
                 primitives[vid, name] = p
                 sites[t.id].add(name)
@@ -774,6 +790,7 @@ def extract(
     return Extraction(
         source=source,
         independent=per_call is not None,
+        patch_epilogues=tuple(epilogues.values()),
         affinity_timing=affinity_timing,
         deployment=deployment,
         tune_panels=tune_panels,

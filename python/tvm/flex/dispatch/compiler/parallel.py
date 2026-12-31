@@ -265,7 +265,10 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
             for node, ref in graph.refs.items()
             if isinstance(node, relay.Call) and hasattr(ref, "source")
         }
+    absorbed = set()
     for call in report.occurrences:
+        if call.id in absorbed:
+            continue
         _, args, _, _, use = bindings[call.id]
         task = tasks[use.task]
         layer = layers[call.id]
@@ -273,6 +276,13 @@ def validate_weights(assessment, graph, bindings, tasks, *, placed=None):
         if key and "im2col" in task.options:
             from .patch_panel import validate_operands
 
+            if "fusion" in task.options:
+                from .epilogue import validate_tail
+
+                absorbed.update(
+                    validate_tail(placed, assessment, graph, calls, call, use, args[3:])
+                )
+                args = args[:3]
             validate_operands(task, report.workloads[call.workload_id], graph.arrays, call, args)
             continue
         if key != layer.selected and (not placed or use.variant == "graph.default"):
