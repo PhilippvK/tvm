@@ -291,3 +291,62 @@ and reloading native records. `test_convolution_update.py` checks
 partial reduction tiles alongside full-K panels. The two
 `test_convolution_gather*.py` files check patch contents, strided output
 bounds, correction vectors and stale database rejection.
+
+## Discovering a bias and requantization epilogue
+
+For a placed CPU graph, `patch_epilogues=True` asks the extractor to
+consider each local full-reduction panel at its use site. It retains
+the original choices. A legal sibling replaces three consecutive source
+operations with one executor call. The same workers gather and multiply,
+add the activation correction and bias, and rescale and store signed INT8.
+The compiler reuses the canonicalized Relay fixed-point expression.
+
+To try this with the preceding host example, insert the following lines
+immediately before `with TemporaryDirectory() as folder:`.
+
+```python
+biased = relay.nn.bias_add(y, relay.const(np.arange(32, dtype="int32")), axis=3)
+y = relay.qnn.op.requantize(
+    biased, relay.const(np.full(32, 0.05, dtype="float32")), relay.const(0),
+    relay.const(0.25), relay.const(-3), axis=3, out_dtype="int8",
+)
+```
+
+Pass `patch_epilogues=True` and
+`pass_config={"tir.tflite_double_rounding": True}` to `fc.extract`.
+Replace the code starting at `(space,) =` with the following.
+
+```python
+for offer in ex.patch_epilogues:
+    print(offer.call, offer.implementation.patch.kernel, offer.task or offer.reason)
+
+offer = next(item for item in ex.patch_epilogues if item.task)
+(space,) = fc.convolution_spaces(ex, offer.call, task_ids=[offer.task], seed=37)
+point = space.candidates()[0]
+mapping = dict.fromkeys(offer.covered, offer.task)
+fixed = fc.build_spatial_candidate(ex, mapping)
+scheduled = fc.build_convolution_candidate(ex, mapping, schedules={offer.call: point})
+(invocation,) = scheduled.flex_manifest.invocations
+assert invocation.covered == ("call0", "call1", "call2")
+assert invocation.candidate == point.key
+```
+
+This example has only three source calls. For a larger model, keep the
+other assignments and use `mapping.update(dict.fromkeys(offer.covered, offer.task))`.
+Choose at most one implementation per source call. Each fused option gets
+its own task and native workload identity, including the tail operands.
+The trace still schedules the INT32 arithmetic tile. Deploy through
+`space.lower(point)` or the graph builder to include the final store.
+Never assign the unfused trace, times or record to the fused task.
+
+The implementation requires an ordinary signed INT8 NHWC convolution
+with INT32 accumulation, constant per-channel INT32 bias, constant
+per-axis requantization to INT8, and TFLite double rounding. Each internal
+result has one consumer. The final INT8 result can have multiple consumers.
+The tile adds `4 * tile_rows * output_channels` bytes per worker. The team
+must fit the resource limit, including its original allocations. Partial
+updates, global gathers and NCHW inputs currently keep their original
+paths. An explicit `fc.Implementation(patch=..., fuse="bias_requantize")`
+requires a valid chain and raises a diagnostic when it cannot be lowered.
+The older single-call `fc.build_default(ex, patch_epilogue=...)` API
+remains available for its fixed graphs.

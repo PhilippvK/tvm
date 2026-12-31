@@ -59,6 +59,7 @@ def graph(*, defect=None, change=0, size=8, kernel=3):
         if defect in ("raw", "biased"):
             taps.append(conv if defect == "raw" else add)
         scales = np.linspace(0.001, 0.08, 16, dtype="float32")
+        wide = defect == "wide" and offset == 33
         out = relay.qnn.op.requantize(
             add,
             relay.const(scales),
@@ -66,9 +67,9 @@ def graph(*, defect=None, change=0, size=8, kernel=3):
             relay.const(0.25),
             relay.const(-3),
             axis=1 if defect == "axis" else 3,
-            out_dtype="int8",
+            out_dtype="int32" if wide else "int8",
         )
-        return out
+        return relay.cast(out, "int8") if wide else out
 
     a = block(image, 1)
     b = block(a, 33)
@@ -200,6 +201,7 @@ def test_auto_menu_keeps_original_tasks_and_contracts(tmp_path):
         ({"defect": "dynamic"}, "constant"),
         ({"defect": "axis", "size": 16}, "axis|metadata|axes"),
         ({"defect": "overflow"}, "overflow"),
+        ({"defect": "wide"}, "int32 to int8"),
         ({"rounding": False}, "rounding"),
         ({"mode": "global"}, "local"),
         ({"nchw": True}, "NHWC"),
