@@ -147,7 +147,7 @@ def _scratch(ib, s):
     return storage
 
 
-def _instantiate(ib, s, fn, v, finish):
+def _instantiate(ib, s, fn, v, finish, *, tile=None):
     inputs = [fn.buffer_map[x] for x in fn.params]
     a, b, *params, y = inputs
     g = s.geometry
@@ -155,7 +155,9 @@ def _instantiate(ib, s, fn, v, finish):
     analyzer = tvm.arith.Analyzer()
     views = {b.data: (v.b, 0)}
     if not g:
-        views[y.data] = (v.y, v.first * s.n)
+        # Full-K fusion writes the same strided INT32 panel to a private tile.
+        # The public graph output has a different dtype and remains untouched here.
+        views[y.data] = (v.y, v.first * s.n) if tile is None else (tile.asobject(), 0)
         if s.access == "local":
             patch = ib.allocate("int8", s.m * s.k, name="image_patch", scope="local")
             patch_panel.emit_patch(ib, s.work, s.spec, v.x, patch, v.first, s.m)
@@ -217,14 +219,14 @@ def _instantiate(ib, s, fn, v, finish):
             if data not in views:
                 raise ValueError("undeclared tensorized memory access")
             buf, base = views[data]
-            if s.local_panel and data.same_as(y.data):
+            if (s.local_panel or tile is not None) and data.same_as(y.data):
                 # The last row ends at this tile's last column. A whole
                 # row stride here would extend beyond the final group.
                 length = tir.const((s.m - 1) * s.n + s.entry.instruction.op.n, "int64")
             return tir.Call(node.dtype, node.op, [typ, buf.data, base + index, length, mask])
         if node.op.name == "tir.call_extern":
             symbol, *args = node.args
-            if s.local_panel and symbol.value == s.product:
+            if (s.local_panel or tile is not None) and symbol.value == s.product:
                 # Match-buffer compaction may narrow a constant ldc to
                 # the index type. Restore the declared panel ABI.
                 args[-1] = args[-1].astype("int64")
@@ -268,9 +270,18 @@ def lower(ex, s, mod):
         )
         if task.execution != expected or task.id != f"{task.kernel.id}.fixed.{task.digest[:16]}":
             raise ValueError("stale worker policy")
-        if len(buffers) != 4 or tuple(map(int, buffers[2].shape)) != (s.n,):
-            raise ValueError("expected an offline correction vector")
         finish = None
+        if "fusion" in task.options:
+            from .epilogue import panel_finish
+
+            finish = panel_finish(original)
+        if (
+            len(buffers) < 4
+            or (not finish and len(buffers) != 4)
+            or tuple(map(int, buffers[2].shape)) != (s.n,)
+            or buffers[2].dtype != "int32"
+        ):
+            raise ValueError("expected an offline correction vector")
         launch = task.execution.threads
         shape = s.spec.storage(s.work)[1]
     shapes = (s.work.inputs[0].shape, shape, s.work.outputs[0].shape)
@@ -288,10 +299,15 @@ def lower(ex, s, mod):
             _instantiate(ib, s, fn, _View(s, buffers, worker), finish)
         else:
             count = s.groups // launch
+            tile = ib.allocate("int32", s.m * s.n, name="accum", scope="local") if finish else None
             with ib.for_range(0, count, name="group") as group:
                 view = _View(s, buffers, worker * count + group)
-                _instantiate(ib, s, fn, view, None)
-                if s.pad:
+                _instantiate(ib, s, fn, view, None, tile=tile)
+                if finish:
+                    patch_panel.emit_epilogue(
+                        ib, s.work, s.m, view.first, tile, buffers[2], view.y, finish
+                    )
+                elif s.pad:
                     y, corr = map(ib.buffer_ptr, (view.y, buffers[2]))
                     with ib.for_range(0, s.m, name="position") as row:
                         with ib.for_range(0, s.n, name="channel") as ch:

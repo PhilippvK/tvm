@@ -298,6 +298,17 @@ def emit_patch(ib, work, spec, x, dst, start, count):
                 dst[(ii if local else row) * k + kh * kw * c + j] = tir.const(0, "int8")
 
 
+def emit_epilogue(ib, work, rows, base, tile, correction, y, finish):
+    """Apply the extracted expression to a completed panel before its only INT8 store."""
+    _, oh, ow, n = work.outputs[0].shape
+    offset, result = map(ib.buffer_ptr, (correction, y))
+    with ib.for_range(0, rows, name="row") as row:
+        pos = base + row
+        with ib.for_range(0, n, name="out_c") as ch:
+            index = (pos // (oh * ow), pos // ow % oh, pos % ow, ch)
+            result[index] = finish(tile[row * n + ch] + offset[ch], index)
+
+
 def program(func, work, p, spec, cpus, *, finish=None):
     """Emit the full-K panel, optionally consuming its tile before the final INT8 store."""
     buffers = [func.buffer_map[v] for v in func.params]
@@ -362,15 +373,14 @@ def program(func, work, p, spec, cpus, *, finish=None):
                         tir.const(n, "int64"),
                     )
                 )
-            if finish or zero_point(work):
+            if finish:
+                emit_epilogue(ib, work, p.m, base, accum, correction, y, finish)
+            elif zero_point(work):
                 with ib.for_range(0, p.m, name="row") as row:
                     pos = base + row
                     with ib.for_range(0, n, name="out_c") as ch:
                         index = (pos // (oh * ow), pos // ow % oh, pos % ow, ch)
-                        if finish:
-                            result[index] = finish(accum[row * n + ch] + offset[ch], index)
-                        else:
-                            result[index] = result[index] + offset[ch]
+                        result[index] = result[index] + offset[ch]
     return func.with_body(ib.get()).with_cpu_affinity(cpus)
 
 
